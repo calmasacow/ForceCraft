@@ -2356,6 +2356,8 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
     }
 
     let mut opened: HashMap<String, OpenedFile> = HashMap::new();
+    // Rows saved before opens were kept per workspace: (old key, new key).
+    let mut rekeyed: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
@@ -2413,7 +2415,15 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
             if record.file_type.is_empty() {
                 record.file_type = file_type;
             }
-            opened.insert(local, record);
+            let key = record.key();
+            if key == local {
+                // A leftover old row is newer: only an older server that ran
+                // after the upgrade writes one.
+                opened.entry(key).or_insert(record);
+            } else {
+                opened.insert(key.clone(), record);
+                rekeyed.push((local, key));
+            }
         }
     }
     let opened_migrated = opened.is_empty() && !legacy_opened.is_empty();
@@ -2421,6 +2431,10 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
         opened = legacy_opened;
     }
     state.opened = DirtyMap::from_inner(opened);
+    for (old, new) in rekeyed {
+        state.opened.drop_missing(old);
+        state.opened.get_mut(&new);
+    }
     if opened_migrated {
         state.opened.mark_all_dirty();
     }
@@ -3574,6 +3588,7 @@ pub fn blob_ids_from_db(path: &Path) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open_key;
     use crate::default_state;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -3849,10 +3864,10 @@ mod tests {
         state.changes.insert(8, change(8, "second pending change"));
         state
             .opened
-            .insert("/ws/a.txt".to_string(), opened_file("/ws/a.txt"));
+            .open(opened_file("/ws/a.txt"));
         state
             .opened
-            .insert("/ws/b.txt".to_string(), opened_file("/ws/b.txt"));
+            .open(opened_file("/ws/b.txt"));
 
         save(&root_s, &mut state).unwrap();
         assert!(state.changes.dirty_keys().is_empty());
@@ -3872,7 +3887,7 @@ mod tests {
         assert_eq!(seven.shelved[0].content_id, "e".repeat(64));
         assert_eq!(loaded.opened.len(), 2);
         assert!(loaded.opened.dirty_keys().is_empty());
-        let a = loaded.opened.get("/ws/a.txt").unwrap();
+        let a = loaded.opened.get(&open_key("ws", "/ws/a.txt")).unwrap();
         assert_eq!(a.depot_file, "//depot/a.txt");
         assert_eq!(a.change, 7);
         assert!(a.locked);
@@ -3893,7 +3908,7 @@ mod tests {
         assert!(change_body.contains(&"e".repeat(64)));
         let opened_body: String = conn
             .query_row(
-                "SELECT body FROM opened WHERE local = '/ws/a.txt'",
+                "SELECT body FROM opened WHERE local = 'ws' || char(1) || '/ws/a.txt'",
                 [],
                 |row| row.get(0),
             )
@@ -3904,8 +3919,8 @@ mod tests {
         let mut loaded = loaded;
         loaded.changes.get_mut(&7).unwrap().description = "edited".to_string();
         loaded.changes.remove(&8);
-        loaded.opened.get_mut(&"/ws/a.txt".to_string()).unwrap().change = 9;
-        loaded.opened.remove(&"/ws/b.txt".to_string());
+        loaded.opened.get_mut(&open_key("ws", "/ws/a.txt")).unwrap().change = 9;
+        loaded.opened.remove(&open_key("ws", "/ws/b.txt"));
         let report = save_reporting(&root_s, &mut loaded).unwrap();
         assert_eq!(report.changes, 1);
         assert_eq!(report.opened, 1);
@@ -3917,8 +3932,8 @@ mod tests {
         assert_eq!(reopened.changes.get(&7).unwrap().description, "edited");
         assert!(!reopened.changes.contains_key(&8));
         assert_eq!(reopened.opened.len(), 1);
-        assert_eq!(reopened.opened.get("/ws/a.txt").unwrap().change, 9);
-        assert!(!reopened.opened.contains_key("/ws/b.txt"));
+        assert_eq!(reopened.opened.get(&open_key("ws", "/ws/a.txt")).unwrap().change, 9);
+        assert!(!reopened.opened.contains_key(&open_key("ws", "/ws/b.txt")));
 
         let change_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM changes", [], |row| row.get(0))
@@ -3957,7 +3972,7 @@ mod tests {
         }
         for i in 0..OPENED {
             let local = format!("/ws/file{i:05}.txt");
-            state.opened.insert(local.clone(), opened_file(&local));
+            state.opened.open(opened_file(&local));
         }
 
         save(&root_s, &mut state).unwrap();
@@ -3974,7 +3989,7 @@ mod tests {
         state.changes.get_mut(&100).unwrap().description = "touched".to_string();
         state
             .opened
-            .get_mut(&"/ws/file00000.txt".to_string())
+            .get_mut(&open_key("ws", "/ws/file00000.txt"))
             .unwrap()
             .change = 9;
 
@@ -4006,11 +4021,49 @@ mod tests {
             2
         );
         assert_eq!(loaded.changes.get(&100).unwrap().description, "touched");
-        assert_eq!(loaded.opened.get("/ws/file00000.txt").unwrap().change, 9);
+        assert_eq!(loaded.opened.get(&open_key("ws", "/ws/file00000.txt")).unwrap().change, 9);
         assert!(loaded.files.dirty_keys().is_empty());
         assert!(loaded.changes.dirty_keys().is_empty());
         assert!(loaded.opened.dirty_keys().is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rows written before opens were kept per workspace use the bare path.
+    #[test]
+    fn opened_rows_from_older_versions_move_to_the_workspace_key() {
+        let root = scratch("opened-rekey");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.opened.open(opened_file("/ws/a.txt"));
+        save(&root_s, &mut state).unwrap();
+        let rows = || -> Vec<String> {
+            let conn = Connection::open(db_path(&root_s)).unwrap();
+            let mut stmt = conn.prepare("SELECT local FROM opened").unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        };
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        assert_eq!(conn.execute("UPDATE opened SET local = '/ws/a.txt'", []).unwrap(), 1);
+        drop(conn);
+
+        let key = open_key("ws", "/ws/a.txt");
+        let mut loaded = load(&root_s).expect("older db");
+        assert_eq!(loaded.opened.len(), 1);
+        assert_eq!(loaded.opened[&key].local_file, "/ws/a.txt");
+        assert_eq!(loaded.opened[&key].change, 7);
+        assert!(loaded.opened[&key].locked);
+        save(&root_s, &mut loaded).unwrap();
+        assert_eq!(rows(), [key], "the old row must not come back");
+        assert!(load(&root_s).unwrap().opened.dirty_keys().is_empty());
+
+        // Snapshots from an older primary carry the bare path as well.
+        let json = serde_json::to_string(&loaded).unwrap();
+        let old = json.replace("ws\\u0001/ws/a.txt", "/ws/a.txt");
+        assert_ne!(old, json);
+        let state: State = serde_json::from_str(&old).unwrap();
+        assert_eq!(state.opened.keys().collect::<Vec<_>>(), [&open_key("ws", "/ws/a.txt")]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4022,7 +4075,7 @@ mod tests {
         legacy.changes.insert(3, change(3, "legacy change"));
         legacy
             .opened
-            .insert("/ws/legacy.txt".to_string(), opened_file("/ws/legacy.txt"));
+            .open(opened_file("/ws/legacy.txt"));
 
         // Simulate a database written by the previous cutover: the core maps
         // still live in the JSON meta row and the new tables do not exist yet.
@@ -4049,7 +4102,7 @@ mod tests {
         assert!(loaded
             .opened
             .dirty_keys()
-            .contains("/ws/legacy.txt"));
+            .contains(&open_key("ws", "/ws/legacy.txt")));
 
         let report = save_reporting(&root_s, &mut loaded).unwrap();
         assert_eq!(report.changes, 1);
@@ -4078,7 +4131,7 @@ mod tests {
         let reopened = load(&root_s).expect("migrated db");
         assert_eq!(reopened.changes.get(&3).unwrap().description, "legacy change");
         assert_eq!(
-            reopened.opened.get("/ws/legacy.txt").unwrap().depot_file,
+            reopened.opened.get(&open_key("ws", "/ws/legacy.txt")).unwrap().depot_file,
             "//depot/legacy.txt"
         );
         assert!(reopened.changes.dirty_keys().is_empty());
@@ -4642,14 +4695,14 @@ mod tests {
         state.changes.insert(4, change(4, "wal change"));
         state
             .opened
-            .insert("/ws/a.txt".to_string(), opened_file("/ws/a.txt"));
+            .open(opened_file("/ws/a.txt"));
         save(&root_s, &mut state).unwrap();
         drop(state);
 
         let reopened = load(&root_s).expect("reopen");
         assert_eq!(reopened.files.len(), 1);
         assert_eq!(reopened.changes.get(&4).unwrap().description, "wal change");
-        assert_eq!(reopened.opened.get("/ws/a.txt").unwrap().change, 7);
+        assert_eq!(reopened.opened.get(&open_key("ws", "/ws/a.txt")).unwrap().change, 7);
 
         let conn = Connection::open(db_path(&root_s)).unwrap();
         let mode: String = conn
@@ -4681,7 +4734,7 @@ mod tests {
         state.changes.insert(11, change(11, "imported change"));
         state
             .opened
-            .insert("/ws/migrated.txt".to_string(), opened_file("/ws/migrated.txt"));
+            .open(opened_file("/ws/migrated.txt"));
         std::fs::create_dir_all(&root).unwrap();
         crate::store::save_primary(&root, &state).unwrap();
         assert!(!exists(&root_s));
@@ -4700,7 +4753,7 @@ mod tests {
         );
         assert_eq!(loaded.changes.get(&11).unwrap().description, "imported change");
         assert_eq!(
-            loaded.opened.get("/ws/migrated.txt").unwrap().depot_file,
+            loaded.opened.get(&open_key("ws", "/ws/migrated.txt")).unwrap().depot_file,
             "//depot/migrated.txt"
         );
         // The JSON snapshot remains as a read-only fallback/migration input.
@@ -4722,7 +4775,7 @@ mod tests {
         );
         assert_eq!(from_db.changes.get(&11).unwrap().description, "imported change");
         assert_eq!(
-            from_db.opened.get("/ws/migrated.txt").unwrap().change,
+            from_db.opened.get(&open_key("ws", "/ws/migrated.txt")).unwrap().change,
             7
         );
         assert!(from_db.changes.dirty_keys().is_empty());

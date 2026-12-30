@@ -246,8 +246,8 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   trust from `peer.ip().is_loopback()` alone.
 - `opened`/`have` operations are scoped to the session client: `-C` filtering,
   revert/reopen ownership, and default `diff` selection no longer expose another
-  workspace. The server-side `opened` key remains the local path, which is why
-  every mutation now verifies `OpenedFile.client`.
+  workspace. Open files are stored by workspace and local path, so workspaces
+  that use the same folder path on different machines keep their own.
 - The client confines reconcile, diff, check-file and release paths to the
   declared workspace root, rejects dangling final symlinks, and caps diff /
   reconcile reads.

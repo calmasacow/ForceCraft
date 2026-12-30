@@ -1207,6 +1207,38 @@ struct OpenedFile {
     epoch: u64,
 }
 
+impl OpenedFile {
+    fn key(&self) -> String {
+        open_key(&self.client, &self.local_file)
+    }
+}
+
+#[cfg(test)]
+impl DirtyMap<String, OpenedFile> {
+    fn open(&mut self, file: OpenedFile) {
+        self.insert(file.key(), file);
+    }
+}
+
+/// Read open files from a serialized state. States written before opens were
+/// kept per workspace used the local path alone as the key.
+fn opens_by_workspace<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<DirtyMap<String, OpenedFile>, D::Error> {
+    let saved = HashMap::<String, OpenedFile>::deserialize(deserializer)?;
+    Ok(DirtyMap::from_inner(
+        saved
+            .into_iter()
+            .map(|(local, mut open)| {
+                if open.local_file.is_empty() {
+                    open.local_file = local;
+                }
+                (open.key(), open)
+            })
+            .collect(),
+    ))
+}
+
 /// Server-owned merge/integrate conflict awaiting a resolve decision.
 ///
 /// The record references depots and revisions instead of duplicating file
@@ -3424,8 +3456,8 @@ struct State {
     files_loaded: bool,
     #[serde(default)]
     changes: DirtyMap<u32, ChangeRecord>,
-    #[serde(default)]
-    opened: DirtyMap<String, OpenedFile>,
+    #[serde(default, deserialize_with = "opens_by_workspace")]
+    opened: DirtyMap<String, OpenedFile>, // open_key(client, local path)
     #[serde(default)]
     have: DirtyMap<String, String>, // have_key(client, depot) -> local path
     #[serde(default)]
@@ -4454,6 +4486,7 @@ fn quota_violation(
 #[cfg(test)]
 fn submitted_sizes(
     st: &State,
+    client: &str,
     files: &[(String, String)],
     spools: &HashMap<String, Spool>,
 ) -> Vec<(String, u64)> {
@@ -4461,13 +4494,14 @@ fn submitted_sizes(
         .iter()
         .map(|(depot, spool)| (depot.clone(), spool.size))
         .collect();
-    submitted_sizes_from(st, files, &sizes)
+    submitted_sizes_from(st, client, files, &sizes)
 }
 
 /// Like [`submitted_sizes`] but takes finalized sizes, used by the commit-time
 /// quota re-check after spools have already been published.
 fn submitted_sizes_from(
     st: &State,
+    client: &str,
     files: &[(String, String)],
     sizes: &HashMap<String, u64>,
 ) -> Vec<(String, u64)> {
@@ -4476,7 +4510,7 @@ fn submitted_sizes_from(
         .map(|(depot, local)| {
             let action = st
                 .opened
-                .get(local)
+                .get(&open_key(client, local))
                 .map(|opened| opened.action.as_str())
                 .unwrap_or("add");
             let size = if action == "delete" || st.undo_delete.contains(depot) {
@@ -4494,10 +4528,10 @@ fn submitted_sizes_from(
 }
 
 /// The filetype a submit will store, including the exclusive-bit carry-over.
-fn submit_effective_type(st: &State, local: &str, depot: &str) -> String {
+fn submit_effective_type(st: &State, client: &str, local: &str, depot: &str) -> String {
     let mut ftype = st
         .opened
-        .get(local)
+        .get(&open_key(client, local))
         .map(|opened| opened.file_type.clone())
         .unwrap_or_default();
     let head_type = st
@@ -4528,26 +4562,27 @@ fn submit_effective_type(st: &State, local: &str, depot: &str) -> String {
 fn quota_sizes_with_expansion(
     st: &State,
     user: &str,
+    client: &str,
     files: &[(String, String)],
     uploaded: &HashMap<String, u64>,
     change: u32,
     now: i64,
     mut data_for: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> Vec<(String, u64)> {
-    let mut proposed = submitted_sizes_from(st, files, uploaded);
+    let mut proposed = submitted_sizes_from(st, client, files, uploaded);
     for (index, (depot, local)) in files.iter().enumerate() {
         let Some(entry) = proposed.get_mut(index) else {
             continue;
         };
         let action = st
             .opened
-            .get(local)
+            .get(&open_key(client, local))
             .map(|opened| opened.action.as_str())
             .unwrap_or("add");
         if action == "delete" || st.undo_delete.contains(depot) || entry.1 == 0 {
             continue;
         }
-        let kind = submit_effective_type(st, local, depot);
+        let kind = submit_effective_type(st, client, local, depot);
         if filetype_keyword_mode(&kind).is_none()
             || entry.1 > 64 * 1024 * 1024
         {
@@ -4673,6 +4708,7 @@ fn quota_for_submit(
     root: &str,
     st: &State,
     user: &str,
+    client: &str,
     files: &[(String, String)],
     spools: &HashMap<String, Spool>,
     change: u32,
@@ -4684,6 +4720,7 @@ fn quota_for_submit(
     let sizes = quota_sizes_with_expansion(
         st,
         user,
+        client,
         files,
         &uploaded,
         change,
@@ -9067,13 +9104,14 @@ fn normalize_legacy_opens(st: &mut State) -> usize {
             root_clients.into_iter().next()
         };
         if let Some(client) = client {
-            if let Some(opened) = st.opened.get_mut(&key) {
+            if let Some(mut opened) = st.opened.remove(&key) {
                 opened.client = client;
+                st.opened.insert(opened.key(), opened);
                 fixed += 1;
             }
         } else {
             st.opened.remove(&key);
-            dropped.push(format!("{key} ({local})"));
+            dropped.push(local);
         }
     }
     if fixed > 0 || !dropped.is_empty() {
@@ -13223,29 +13261,31 @@ fn transfer_opens_to_epoch(
         };
         if entry.depot_file.is_empty() || entry.local_file.is_empty() {
             refused.push(format!(
-                "open {key}: missing depot or local path; re-establish under epoch {epoch}"
+                "open {}@{}: missing depot or local path; re-establish under epoch {epoch}",
+                entry.local_file, entry.client
             ));
             remove_keys.push(key);
             continue;
         }
+        let name = format!("{}@{}", entry.local_file, entry.client);
         let holds_lock = opened_record_holds_lock(state, &entry);
         if holds_lock {
             if let Some(owner) = held_locks.get(&entry.depot_file) {
                 refused.push(format!(
                     "open {} ({}) and its lock: duplicate exclusive lock already held by {}; re-establish under epoch {}",
-                    key, entry.depot_file, owner, epoch
+                    name, entry.depot_file, owner, epoch
                 ));
                 remove_keys.push(key);
                 continue;
             }
-            held_locks.insert(entry.depot_file.clone(), key.clone());
-            transferred_locks.push(format!("{} ({})", entry.depot_file, key));
+            held_locks.insert(entry.depot_file.clone(), name.clone());
+            transferred_locks.push(format!("{} ({})", entry.depot_file, name));
         }
         let mut moved = entry;
         moved.epoch = epoch;
         transferred_opens.push(format!(
             "{} -> {} ({})",
-            key, moved.depot_file, moved.action
+            name, moved.depot_file, moved.action
         ));
         state.opened.insert(key, moved);
     }
@@ -19585,7 +19625,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     {
                         let mut st = state.write_ok();
                         st.opened.insert(
-                            local.clone(),
+                            open_key(&client, &local),
                             OpenedFile {
                                 epoch: server_epoch(root),
                                 depot_file: depot.clone(),
@@ -19770,7 +19810,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     {
                         let mut st = state.write_ok();
                         st.opened.insert(
-                            local.clone(),
+                            open_key(&client, &local),
                             OpenedFile {
                                 epoch: server_epoch(root),
                                 depot_file: depot.clone(),
@@ -20039,14 +20079,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if !request.preview {
                     let file_type = move_type;
                     let mut st = state.write_ok();
-                    if let Some(of) = st.opened.get_mut(&from_local) {
+                    if let Some(of) = st.opened.get_mut(&open_key(&client, &from_local)) {
                         of.action = "move/delete".to_string();
                         if request.change.is_some() {
                             of.change = change_number;
                         }
                     }
                     st.opened.insert(
-                        to_local.clone(),
+                        open_key(&client, &to_local),
                         OpenedFile {
                             epoch: server_epoch(root),
                             depot_file: to_depot.clone(),
@@ -20142,7 +20182,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     if !preview {
                         let mut st = state.write_ok();
-                        st.opened.remove(&local);
+                        st.opened.remove(&open_key(&client, &local));
                         st.resolves.remove(&resolve_key(&client, &depot));
                     }
                     if keep {
@@ -20416,7 +20456,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let st = state.read_ok();
                             // A file opened for add is not synced yet, and it
                             // may be the only copy.
-                            st.have.contains_key(&hk) || st.opened.contains_key(path)
+                            st.have.contains_key(&hk) || st.opened.contains_key(&open_key(&client, path))
                         };
                         if tracked {
                             continue;
@@ -20516,16 +20556,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let prefix = format!("{}\u{1}", client);
                         if let Some(depot) = st.have.iter().filter(|(k, _)| k.starts_with(&prefix)).find(|(_, l)| *l == local).map(|(k, _)| k[prefix.len()..].to_string()) {
                             let action = if status == "missing" || status == "deleted" { "delete" } else { "edit" };
-                            if st
-                                .opened
-                                .get(local)
-                                .map(|o| !o.client.is_empty() && o.client != client)
-                                .unwrap_or(false)
-                            {
-                                continue;
-                            }
                             st.opened.insert(
-                                local.clone(),
+                                open_key(&client, &local),
                                 OpenedFile {
                                     epoch: server_epoch(root),
                                     depot_file: depot,
@@ -20547,14 +20579,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if stored_get(&st.files, &depot).is_some() {
                             continue;
                         }
-                        if st
-                            .opened
-                            .get(path)
-                            .map(|o| !o.client.is_empty() && o.client != client)
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
                         // A typemap row wins over detection, matching `add`.
                         // Without a row, use the detector's report and fall
                         // back to plain text for clients that do not send one.
@@ -20566,7 +20590,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .unwrap_or_else(|| "text".to_string()),
                         };
                         st.opened.insert(
-                            path.clone(),
+                            open_key(&client, &path),
                             OpenedFile {
                                 epoch: server_epoch(root),
                                 depot_file: depot,
@@ -20895,7 +20919,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         );
                     }
                     st.opened.insert(
-                        local.clone(),
+                        open_key(&client, &local),
                         OpenedFile {
                             epoch: server_epoch(root),
                             depot_file: to_depot.clone(),
@@ -21476,7 +21500,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .map(|record| record.head_type.clone())
                                 .unwrap_or_else(|| "text".to_string());
                             state.write_ok().opened.insert(
-                                local.clone(),
+                                open_key(&client, &local),
                                 OpenedFile {
                                     epoch: server_epoch(root),
                                     depot_file: f.depot_file.clone(),
@@ -21774,7 +21798,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     of.file_type.as_str()
                                 },
                             );
-                            if let Some(o) = state.write_ok().opened.get_mut(&local) {
+                            if let Some(o) = state.write_ok().opened.get_mut(&open_key(&client, &local)) {
                                 o.file_type = type_arg.clone();
                                 if new_exclusive {
                                     o.locked = true;
@@ -21784,7 +21808,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 }
                             }
                         }
-                        if let Some(o) = state.write_ok().opened.get_mut(&local) {
+                        if let Some(o) = state.write_ok().opened.get_mut(&open_key(&client, &local)) {
                             o.change = new_change;
                         }
                         let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
@@ -22234,14 +22258,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                     let authority_epoch = server_epoch(root);
+                    let key = open_key(&client, &local);
                     let outcome = {
                         let mut st = state.write_ok();
                         let matches_open = st
                             .opened
-                            .get(&local)
+                            .get(&key)
                             .map(|o| {
-                                (o.client.is_empty() || o.client == client)
-                                    && o.depot_file == depot
+                                o.depot_file == depot
                             })
                             .unwrap_or(false);
                         if !matches_open {
@@ -22249,7 +22273,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         } else {
                             let open_epoch = st
                                 .opened
-                                .get(&local)
+                                .get(&key)
                                 .map(|o| o.epoch)
                                 .unwrap_or(0);
                             if open_epoch != authority_epoch {
@@ -22263,7 +22287,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 let mut conflict = None;
                                 if lock {
                                     for (other_key, other) in st.opened.iter() {
-                                        if other_key == &local
+                                        if other_key == &key
                                             || other.depot_file != depot
                                             || (!other.client.is_empty()
                                                 && other.client == client)
@@ -22286,7 +22310,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         owner,
                                         other_client,
                                     ))
-                                } else if let Some(o) = st.opened.get_mut(&local) {
+                                } else if let Some(o) = st.opened.get_mut(&key) {
                                     o.locked = lock;
                                     Ok(())
                                 } else {
@@ -22627,7 +22651,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         {
                             let mut st = state.write_ok();
                             st.opened.insert(
-                                local.clone(),
+                                open_key(&client, &local),
                                 OpenedFile {
                                     epoch: server_epoch(root),
                                     depot_file: to_depot.clone(),
@@ -23349,9 +23373,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let local = local_for(&cwd, &file);
                     let (opened, rev) = {
                         let st = state.write_ok();
-                        let opened = st.opened.get(&local).cloned().or_else(|| {
-                            if force { None } else { None }
-                        });
+                        let opened = st.opened.get(&open_key(&client, &local)).cloned();
                         let rev = stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1);
                         (opened, rev)
                     };
@@ -23503,7 +23525,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                         }
                         st.opened.insert(
-                            local.clone(),
+                            open_key(&client, &local),
                             OpenedFile {
                                 epoch: server_epoch(root),
                                 depot_file: depot.clone(),
@@ -25909,8 +25931,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     .map(|(key, _)| key.clone())
                                     .collect();
                                 for key in &open_keys {
-                                    if let Some(open) = st.opened.get_mut(key) {
+                                    if let Some(mut open) = st.opened.remove(key) {
                                         open.client = new.clone();
+                                        st.opened.insert(open.key(), open);
                                     }
                                 }
                                 let change_numbers: Vec<u32> = st
@@ -28752,7 +28775,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(kind) = msg.get_str("fileType") {
                             if let Ok(kind) = validate_filetype(kind) {
                                 let mut st = state.write_ok();
-                                let key = path.to_string();
+                                let key = open_key(&client, path);
                                 if let Some(opened) = st.opened.get_mut(&key) {
                                     if opened.action == "add" {
                                         opened.file_type = kind;
@@ -28857,15 +28880,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let submitted_files: Vec<String> =
                             opened.iter().map(|o| o.depot_file.clone()).collect();
                         let mut st = state.write_ok();
-                        let locals: Vec<String> =
-                            opened.iter().map(|o| o.local_file.clone()).collect();
-                        for key in st
-                            .opened
-                            .iter()
-                            .filter(|(_, of)| locals.contains(&of.local_file))
-                            .map(|(key, _)| key.clone())
-                            .collect::<Vec<_>>()
-                        {
+                        for key in opened.iter().map(OpenedFile::key) {
                             if let Some(of) = st.opened.get_mut(&key) {
                                 of.change = change_hint;
                             }
@@ -28953,14 +28968,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if let Err((trigger, result)) = trigger_result {
                     {
                         let mut st = state.write_ok();
-                        let locals: Vec<String> = opened.iter().map(|o| o.local_file.clone()).collect();
-                        let keys: Vec<String> = st
-                            .opened
-                            .iter()
-                            .filter(|(_, of)| locals.contains(&of.local_file))
-                            .map(|(key, _)| key.clone())
-                            .collect();
-                        for key in keys {
+                        for key in opened.iter().map(OpenedFile::key) {
                             if let Some(of) = st.opened.get_mut(&key) {
                                 of.change = change;
                             }
@@ -29323,7 +29331,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             for (depot, local) in &s.files {
                                 let action = st
                                     .opened
-                                    .get(local)
+                                    .get(&open_key(&client, local))
                                     .map(|o| o.action.clone())
                                     .unwrap_or_else(|| "edit".to_string());
                                 let snapshot = match spools.remove(depot) {
@@ -29418,7 +29426,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if let Some((change, checksum)) = commit {
                     let violation = submit.as_ref().and_then(|s| {
                         let st = state.read_ok();
-                        quota_for_submit(root, &st, &user, &s.files, &s.spools, change)
+                        quota_for_submit(root, &st, &user, &client, &s.files, &s.spools, change)
                     });
                     if let Some(message) = violation {
                         send_message_line(
@@ -29499,6 +29507,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let sizes = quota_sizes_with_expansion(
                             &st,
                             &user,
+                            &client,
                             &files,
                             &expected_sizes,
                             change,
@@ -29548,7 +29557,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             continue 'session;
                         }
                         for (depot, local) in &files {
-                            let opened = st.opened.get(local).cloned();
+                            let opened = st.opened.get(&open_key(&client, local)).cloned();
                             let mut action = opened
                                 .as_ref()
                                 .map(|o| o.action.clone())
@@ -29632,7 +29641,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let submitted_type = preserve_retention_token(&effective_type, &head_type);
                             let retention = filetype_retention(&submitted_type);
                             let referenced = resolve_referenced_revisions(&st, depot);
-                            let prune_blocked = retention_prune_blocked(&st, depot, local);
+                            let prune_blocked = retention_prune_blocked(&st, &client, depot, local);
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
                                 let rev = next_rev;
@@ -29704,7 +29713,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     },
                                 );
                             }
-                            st.opened.remove(local);
+                            st.opened.remove(&open_key(&client, local));
                             st.resolves.remove(&resolve_key(&client, depot));
                             let head_rev = st.files.get(depot).map(|r| r.head_rev).unwrap_or(1);
                             let hk = have_key(&client, depot);
@@ -29717,7 +29726,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     .map(|r| r.head_type.clone())
                                     .unwrap_or_else(|| "text".to_string());
                                 st.opened.insert(
-                                    local.clone(),
+                                    open_key(&client, &local),
                                     OpenedFile {
                                         epoch: server_epoch(root),
                                         depot_file: depot.clone(),
@@ -31096,6 +31105,12 @@ fn have_key(client: &str, depot: &str) -> String {
     format!("{}\u{1}{}", client, depot)
 }
 
+/// Key for an open file. Two workspaces may use the same folder path on
+/// different machines, so the local path alone does not name one open.
+fn open_key(client: &str, local: &str) -> String {
+    format!("{client}\u{1}{local}")
+}
+
 /// Key for a client's resolve record. Resolve state is per client+depot, just
 /// like the synced-revision table, so two workspaces never share a conflict.
 fn resolve_key(client: &str, depot: &str) -> String {
@@ -31232,6 +31247,7 @@ fn load_text_content(
 /// content has diverged (including a missing workspace file).
 fn target_blocks_integrate(
     st: &State,
+    client: &str,
     local: &str,
     target_depot: &str,
     allow_local_io: bool,
@@ -31253,7 +31269,7 @@ fn target_blocks_integrate(
         return true;
     }
     st.opened
-        .get(local)
+        .get(&open_key(client, local))
         .map(|opened| {
             opened.action == "edit"
                 && local_data
@@ -31411,7 +31427,7 @@ fn create_resolve_if_conflict(
     action: &str,
     allow_local_io: bool,
 ) -> bool {
-    if !target_blocks_integrate(st, local, target_depot, allow_local_io) {
+    if !target_blocks_integrate(st, client, local, target_depot, allow_local_io) {
         return false;
     }
     record_resolve_conflict(
@@ -37742,11 +37758,14 @@ fn resolve_referenced_revisions(st: &State, depot: &str) -> HashSet<u32> {
 
 /// True when pending state other than the open being submitted still names
 /// this path. Pruning waits until those opens or shelves are gone.
-fn retention_prune_blocked(st: &State, depot: &str, local: &str) -> bool {
+fn retention_prune_blocked(st: &State, client: &str, depot: &str, local: &str) -> bool {
     let other_open = st
         .opened
         .values()
-        .any(|entry| names_equal(&entry.depot_file, depot) && entry.local_file != local);
+        .any(|entry| {
+            names_equal(&entry.depot_file, depot)
+                && (entry.client != client || entry.local_file != local)
+        });
     let shelved = st
         .changes
         .values()
@@ -39598,19 +39617,16 @@ mod type_lock_tests {
         let mut st = default_state();
         st.clients
             .insert("w1".to_string(), "Client:\tw1\n\nOwner:\tu1\n".to_string());
-        st.opened.insert(
-            "/ws1/a.bin".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/a.bin".to_string(),
-                action: "edit".to_string(),
-                local_file: "/ws1/a.bin".to_string(),
-                change: 0,
-                locked: true,
-                client: "w1".to_string(),
-                file_type: "binary+l".to_string(),
-            },
-        );
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/a.bin".to_string(),
+            action: "edit".to_string(),
+            local_file: "/ws1/a.bin".to_string(),
+            change: 0,
+            locked: true,
+            client: "w1".to_string(),
+            file_type: "binary+l".to_string(),
+        });
         st.have.insert(have_key("w1", "//depot/a.bin"), "/ws1/a.bin".to_string());
         st.have_rev.insert(have_key("w1", "//depot/a.bin"), 1);
         assert!(client_has_open_files(&st, "w1"));
@@ -39628,19 +39644,16 @@ mod type_lock_tests {
             .insert("w1".to_string(), "Client:\tw1\n\nOwner:\tu1\n".to_string());
         st.clients
             .insert("w2".to_string(), "Client:\tw2\n\nOwner:\tu2\n".to_string());
-        st.opened.insert(
-            "/ws1/a.bin".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/a.bin".to_string(),
-                action: "edit".to_string(),
-                local_file: "/ws1/a.bin".to_string(),
-                change: 0,
-                locked: true,
-                client: "w1".to_string(),
-                file_type: "binary+l".to_string(),
-            },
-        );
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/a.bin".to_string(),
+            action: "edit".to_string(),
+            local_file: "/ws1/a.bin".to_string(),
+            change: 0,
+            locked: true,
+            client: "w1".to_string(),
+            file_type: "binary+l".to_string(),
+        });
         let conflict = exclusive_open_conflict(&st, "w2", "//depot/a.bin");
         assert_eq!(conflict, Some(("u1".to_string(), "w1".to_string())));
         assert_eq!(exclusive_open_conflict(&st, "w1", "//depot/a.bin"), None);
@@ -39885,10 +39898,7 @@ mod lock_enforcement_tests {
     #[test]
     fn move_refuses_a_source_locked_by_another_client() {
         let fixture = fixture("move-source", |state, ws1, _| {
-            state.opened.insert(
-                format!("{ws1}/a.bin"),
-                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"));
         });
         let mut move_request = message("user-move", "bob", "ws2", &fixture.ws2);
         move_request
@@ -39917,16 +39927,13 @@ mod lock_enforcement_tests {
                 "//depot/locked.bin".to_string(),
                 file_record("binary+l", "one"),
             );
-            state.opened.insert(
-                format!("{ws1}/locked.bin"),
-                opened_record(
+            state.opened.open(opened_record(
                     "//depot/locked.bin",
                     "ws1",
                     &format!("{ws1}/locked.bin"),
                     true,
                     "binary+l",
-                ),
-            );
+                ));
         });
         let mut move_request = message("user-move", "bob", "ws2", &fixture.ws2);
         move_request
@@ -39948,10 +39955,7 @@ mod lock_enforcement_tests {
     #[test]
     fn move_allows_the_lock_holder() {
         let fixture = fixture("move-holder", |state, ws1, _| {
-            state.opened.insert(
-                format!("{ws1}/a.bin"),
-                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"));
         });
         let mut move_request = message("user-move", "alice", "ws1", &fixture.ws1);
         move_request
@@ -39976,16 +39980,13 @@ mod lock_enforcement_tests {
     #[test]
     fn integrate_refuses_a_target_locked_by_another_client() {
         let fixture = fixture("integrate-target", |state, ws1, _| {
-            state.opened.insert(
-                format!("{ws1}/dst.bin"),
-                opened_record(
+            state.opened.open(opened_record(
                     "//depot/dst.bin",
                     "ws1",
                     &format!("{ws1}/dst.bin"),
                     true,
                     "binary+l",
-                ),
-            );
+                ));
         });
         let mut integrate = message("user-integrate", "bob", "ws2", &fixture.ws2);
         integrate.put("", "//depot/src.txt").put("", "//depot/dst.bin");
@@ -40052,10 +40053,7 @@ mod lock_enforcement_tests {
     #[test]
     fn integrate_allows_the_lock_holder_to_copy_from_its_file() {
         let fixture = fixture("integrate-holder", |state, ws1, _| {
-            state.opened.insert(
-                format!("{ws1}/a.bin"),
-                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"));
         });
         let mut integrate = message("user-integrate", "alice", "ws1", &fixture.ws1);
         integrate.put("", "//depot/a.bin").put("", "//depot/copy.bin");
@@ -40199,10 +40197,7 @@ mod lock_enforcement_tests {
     #[test]
     fn normal_unlock_only_changes_the_callers_own_lock() {
         let fixture = fixture("unlock", |state, ws1, _| {
-            state.opened.insert(
-                format!("{ws1}/a.bin"),
-                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"));
         });
         let mut unlock = message("user-unlock", "alice", "ws1", &fixture.ws1);
         unlock.put("", "//depot/a.bin");
@@ -40222,10 +40217,7 @@ mod lock_enforcement_tests {
     #[test]
     fn unlock_force_flag_without_a_reason_keeps_normal_unlock_semantics() {
         let fixture = fixture("unlock-force", |state, ws1, _| {
-            state.opened.insert(
-                format!("{ws1}/a.bin"),
-                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"));
         });
         let mut unlock = message("user-unlock", "alice", "ws1", &fixture.ws1);
         unlock.put("", "-f").put("", "//depot/a.bin");
@@ -40295,10 +40287,7 @@ mod lock_enforcement_tests {
             .unwrap_or_else(|error| error.into_inner());
         let fixture = fixture("admin-recover", |state, _, _| {
             state.protects = super_protects();
-            state.opened.insert(
-                "/old/orphan.bin".to_string(),
-                opened_record("//depot/a.bin", "orphan-ws", "/old/orphan.bin", true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "orphan-ws", "/old/orphan.bin", true, "binary+l"));
         });
         let audit = AuditGuard::install("admin-recover");
         let mut recover = message("user-unlock", "admin", "admin-ws", &fixture.ws2);
@@ -40334,10 +40323,7 @@ mod lock_enforcement_tests {
     fn non_admin_cannot_recover_an_orphaned_lock() {
         let fixture = fixture("non-admin", |state, _, _| {
             state.protects = super_protects();
-            state.opened.insert(
-                "/old/orphan.bin".to_string(),
-                opened_record("//depot/a.bin", "orphan-ws", "/old/orphan.bin", true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "orphan-ws", "/old/orphan.bin", true, "binary+l"));
         });
         let mut recover = message("user-unlock", "bob", "ws2", &fixture.ws2);
         recover
@@ -40361,10 +40347,7 @@ mod lock_enforcement_tests {
     fn admin_cannot_recover_a_live_lock() {
         let fixture = fixture("live-lock", |state, ws1, _| {
             state.protects = super_protects();
-            state.opened.insert(
-                format!("{ws1}/a.bin"),
-                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
-            );
+            state.opened.open(opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"));
         });
         let mut recover = message("user-unlock", "admin", "admin-ws", &fixture.ws2);
         recover
@@ -40387,16 +40370,13 @@ mod lock_enforcement_tests {
     #[test]
     fn lock_recovery_revalidates_against_live_clients_before_removing() {
         let mut st = default_state();
-        st.opened.insert(
-            "/old/orphan.bin".to_string(),
-            opened_record(
+        st.opened.open(opened_record(
                 "//depot/a.bin",
                 "orphan-ws",
                 "/old/orphan.bin",
                 true,
                 "binary+l",
-            ),
-        );
+            ));
         let depots = vec!["//depot/a.bin".to_string()];
 
         // The first pass sees an orphan, then the workspace record becomes
@@ -40411,7 +40391,7 @@ mod lock_enforcement_tests {
         assert_eq!(depot, "//depot/a.bin");
         assert!(reason.contains("still owned by alice@orphan-ws"), "{reason}");
         assert!(
-            st.opened.contains_key("/old/orphan.bin"),
+            st.opened.contains_key(&open_key("orphan-ws", "/old/orphan.bin")),
             "a live lock must survive the recovery pass"
         );
 
@@ -40419,7 +40399,7 @@ mod lock_enforcement_tests {
         st.clients.remove("orphan-ws");
         let removed = recover_orphaned_locks(&mut st, &depots).expect("orphan recoverable");
         assert_eq!(removed.len(), 1);
-        assert!(!st.opened.contains_key("/old/orphan.bin"));
+        assert!(!st.opened.contains_key(&open_key("orphan-ws", "/old/orphan.bin")));
     }
 }
 
@@ -42127,6 +42107,50 @@ mod stream_creation_tests {
 
     /// `a/same.txt` and `b/same.txt` share a name; every spelling of the first
     /// one must leave the second alone.
+    /// The same folder path on two machines is two workspaces.
+    #[test]
+    fn two_workspaces_at_one_path_keep_their_own_opens() {
+        let (root, state, ws) = case_workspace("same-path");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        let spec = state.read_ok().clients["wsa"].replace("wsa", "wsb");
+        state.write_ok().clients.insert("wsb".to_string(), spec);
+        let send = |func: &str, client: &str, args: &[&str]| {
+            let mut request = Message::new();
+            request.put("func", func).put("user", "alice").put("client", client).put("cwd", ws.as_str());
+            for arg in args {
+                request.put("", *arg);
+            }
+            format!("{:?}", run(&root, &state, &[request]))
+        };
+        let holders = || {
+            let st = state.read_ok();
+            let mut names: Vec<String> = st.opened.values().map(|o| o.client.clone()).collect();
+            names.sort();
+            names
+        };
+        let local = format!("{ws}/x.txt");
+        send("user-edit", "wsa", &["x.txt"]);
+        send("user-edit", "wsb", &["x.txt"]);
+        assert_eq!(holders(), ["wsa", "wsb"]);
+        send("user-reopen", "wsb", &["-t", "binary", "x.txt"]);
+        assert_eq!(state.read_ok().opened[&open_key("wsa", &local)].file_type, "text");
+        send("user-lock", "wsa", &["x.txt"]);
+        send("user-lock", "wsb", &["x.txt"]);
+        assert!(state.read_ok().opened[&open_key("wsa", &local)].locked);
+        assert!(!state.read_ok().opened[&open_key("wsb", &local)].locked);
+        send("user-revert", "wsb", &["x.txt"]);
+        assert_eq!(holders(), ["wsa"]);
+
+        // An exclusive type still allows one open only.
+        send("user-revert", "wsa", &["x.txt"]);
+        let depot = "//depot/x.txt".to_string();
+        state.write_ok().files.get_mut(&depot).unwrap().head_type = "text+l".to_string();
+        send("user-edit", "wsa", &["x.txt"]);
+        send("user-edit", "wsb", &["x.txt"]);
+        assert_eq!(holders(), ["wsa"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn an_operand_with_a_folder_never_selects_a_namesake() {
         let (root, state, ws) = case_workspace("namesake");
@@ -42474,20 +42498,17 @@ mod stream_creation_tests {
         assert!(blob_path(&root_s, &head_blob).unwrap().is_file(), "head blob was collected");
 
         let mut st = state.write_ok();
-        st.opened.insert(
-            format!("{workspace_s}/second.txt"),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/keep.txt".to_string(),
-                action: "edit".to_string(),
-                local_file: format!("{workspace_s}/second.txt"),
-                change: 0,
-                locked: false,
-                client: "other".to_string(),
-                file_type: "text".to_string(),
-            },
-        );
-        assert!(retention_prune_blocked(&st, "//depot/keep.txt", &local));
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/keep.txt".to_string(),
+            action: "edit".to_string(),
+            local_file: format!("{workspace_s}/second.txt"),
+            change: 0,
+            locked: false,
+            client: "other".to_string(),
+            file_type: "text".to_string(),
+        });
+        assert!(retention_prune_blocked(&st, "wsa", "//depot/keep.txt", &local));
         st.opened.clear();
         st.resolves.insert(
             have_key("wsa", "//depot/keep.txt"),
@@ -42532,19 +42553,16 @@ mod stream_creation_tests {
         let synced = format!("{workspace_s}/VARIANT.TXT");
         {
             let mut st = state.write_ok();
-            st.opened.insert(
-                pending.clone(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: "//depot/pending.txt".to_string(),
-                    action: "add".to_string(),
-                    local_file: pending.clone(),
-                    change: 0,
-                    locked: false,
-                    client: "wsa".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            st.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: "//depot/pending.txt".to_string(),
+                action: "add".to_string(),
+                local_file: pending.clone(),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
             st.have.insert(
                 have_key("wsa", "//depot/VARIANT.TXT"),
                 synced.clone(),
@@ -45349,35 +45367,29 @@ mod stability_tests {
             have_key("w", "//depot/a"),
             "/ws/a".to_string(),
         );
-        st.opened.insert(
-            "/ws/a".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/a".to_string(),
-                action: "edit".to_string(),
-                local_file: "/ws/a".to_string(),
-                change: 0,
-                locked: false,
-                client: String::new(),
-                file_type: String::new(),
-            },
-        );
-        st.opened.insert(
-            "/orphan/b".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/b".to_string(),
-                action: "edit".to_string(),
-                local_file: "/orphan/b".to_string(),
-                change: 0,
-                locked: false,
-                client: String::new(),
-                file_type: String::new(),
-            },
-        );
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/a".to_string(),
+            action: "edit".to_string(),
+            local_file: "/ws/a".to_string(),
+            change: 0,
+            locked: false,
+            client: String::new(),
+            file_type: String::new(),
+        });
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/b".to_string(),
+            action: "edit".to_string(),
+            local_file: "/orphan/b".to_string(),
+            change: 0,
+            locked: false,
+            client: String::new(),
+            file_type: String::new(),
+        });
         assert_eq!(normalize_legacy_opens(&mut st), 2);
-        assert_eq!(st.opened.get("/ws/a").unwrap().client, "w");
-        assert!(st.opened.get("/orphan/b").is_none());
+        assert_eq!(st.opened.get(&open_key("w", "/ws/a")).unwrap().client, "w");
+        assert_eq!(st.opened.len(), 1);
     }
 
     #[test]
@@ -46184,26 +46196,11 @@ mod quota_tests {
         st.files.insert("//depot/delete.txt".to_string(), head(9, 1));
         st.files.insert("//depot/undo.txt".to_string(), head(4, 1));
         st.undo_delete.insert("//depot/undo.txt".to_string());
-        st.opened.insert(
-            "/ws/edit.txt".to_string(),
-            opened("//depot/edit.txt", "/ws/edit.txt", "edit"),
-        );
-        st.opened.insert(
-            "/ws/add.txt".to_string(),
-            opened("//depot/add.txt", "/ws/add.txt", "add"),
-        );
-        st.opened.insert(
-            "/ws/add2.txt".to_string(),
-            opened("//depot/add2.txt", "/ws/add2.txt", "add"),
-        );
-        st.opened.insert(
-            "/ws/delete.txt".to_string(),
-            opened("//depot/delete.txt", "/ws/delete.txt", "delete"),
-        );
-        st.opened.insert(
-            "/ws/undo.txt".to_string(),
-            opened("//depot/undo.txt", "/ws/undo.txt", "edit"),
-        );
+        st.opened.open(opened("//depot/edit.txt", "/ws/edit.txt", "edit"));
+        st.opened.open(opened("//depot/add.txt", "/ws/add.txt", "add"));
+        st.opened.open(opened("//depot/add2.txt", "/ws/add2.txt", "add"));
+        st.opened.open(opened("//depot/delete.txt", "/ws/delete.txt", "delete"));
+        st.opened.open(opened("//depot/undo.txt", "/ws/undo.txt", "edit"));
 
         let mut spools = HashMap::new();
         let mut add_spool = Spool::create(&root_s).unwrap();
@@ -46224,7 +46221,7 @@ mod quota_tests {
             ("//depot/undo.txt".to_string(), "/ws/undo.txt".to_string()),
         ];
         assert_eq!(
-            submitted_sizes(&st, &files, &spools),
+            submitted_sizes(&st, "ws", &files, &spools),
             vec![
                 ("//depot/edit.txt".to_string(), 5),
                 ("//depot/add.txt".to_string(), 7),
@@ -46414,9 +46411,9 @@ mod quota_tests {
         assert!(body.len() < 1500, "the uploaded body must fit the limit");
         let mut st = default_state();
         st.opened
-            .insert("/ws/a.txt".to_string(), opened("//depot/a.txt", "/ws/a.txt", "add"));
+            .open(opened("//depot/a.txt", "/ws/a.txt", "add"));
         st.opened
-            .get_mut(&"/ws/a.txt".to_string())
+            .get_mut(&open_key("ws", "/ws/a.txt"))
             .unwrap()
             .file_type = "text+k".to_string();
         let mut spool = Spool::create(&root_s).unwrap();
@@ -46426,6 +46423,7 @@ mod quota_tests {
         let sizes = quota_sizes_with_expansion(
             &st,
             "alice",
+            "ws",
             &files,
             &uploaded,
             1,
@@ -46737,19 +46735,16 @@ mod resolve_tests {
         });
         rec.revisions[1].content = b"head2".to_vec();
         st.files.insert(depot.to_string(), rec);
-        st.opened.insert(
-            local.clone(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: depot.to_string(),
-                action: "edit".to_string(),
-                local_file: local.clone(),
-                change: 0,
-                locked: false,
-                client: "ws1".to_string(),
-                file_type: "text".to_string(),
-            },
-        );
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.clone(),
+            change: 0,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "text".to_string(),
+        });
         assert!(!sync_keeps_opened_file(
             &mut st,
             "ws1",
@@ -46827,19 +46822,16 @@ mod resolve_tests {
             format!("Client:\tws1\n\nRoot:\t{root}\n"),
         );
         st.files.insert(depot.to_string(), file_record(b"head3", 3));
-        st.opened.insert(
-            local.clone(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: depot.to_string(),
-                action: "edit".to_string(),
-                local_file: local.clone(),
-                change: 0,
-                locked: false,
-                client: "ws1".to_string(),
-                file_type: "text".to_string(),
-            },
-        );
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.clone(),
+            change: 0,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "text".to_string(),
+        });
 
         // Two head moves while the file stays open: #1 -> #2 -> #3.
         assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 1));
@@ -46899,19 +46891,16 @@ mod resolve_tests {
         }
         st.files
             .insert(depot.to_string(), file_record(head_content.as_bytes(), head_rev));
-        st.opened.insert(
-            local.clone(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: depot.to_string(),
-                action: "edit".to_string(),
-                local_file: local.clone(),
-                change: 0,
-                locked: false,
-                client: "ws1".to_string(),
-                file_type: "text".to_string(),
-            },
-        );
+        st.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.clone(),
+            change: 0,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "text".to_string(),
+        });
         (st, local, depot)
     }
 
@@ -47842,15 +47831,15 @@ mod legacy_open_tests {
             "alpha".to_string(),
             "Client:\talpha\n\nRoot:\t/ws\n".to_string(),
         );
-        let key = "/ws/f.txt".to_string();
-        st.opened.insert(key.clone(), open(&key));
+        st.opened.open(open("/ws/f.txt"));
         assert_eq!(normalize_legacy_opens(&mut st), 1);
-        assert_eq!(st.opened.get(&key).unwrap().client.as_str(), "alpha");
+        assert_eq!(st.opened[&open_key("alpha", "/ws/f.txt")].client, "alpha");
 
         // Reset the attribution and verify the same choice again.
-        st.opened.get_mut(&key).unwrap().client.clear();
+        st.opened.clear();
+        st.opened.open(open("/ws/f.txt"));
         assert_eq!(normalize_legacy_opens(&mut st), 1);
-        assert_eq!(st.opened.get(&key).unwrap().client.as_str(), "alpha");
+        assert_eq!(st.opened[&open_key("alpha", "/ws/f.txt")].client, "alpha");
     }
 
     #[test]
@@ -47866,10 +47855,9 @@ mod legacy_open_tests {
         );
         st.have
             .insert(have_key("zeta", "//depot/f.txt"), "/ws/f.txt".to_string());
-        let key = "/ws/f.txt".to_string();
-        st.opened.insert(key.clone(), open(&key));
+        st.opened.open(open("/ws/f.txt"));
         assert_eq!(normalize_legacy_opens(&mut st), 1);
-        assert_eq!(st.opened.get(&key).unwrap().client.as_str(), "zeta");
+        assert_eq!(st.opened[&open_key("zeta", "/ws/f.txt")].client, "zeta");
     }
 }
 
@@ -50321,10 +50309,10 @@ mod replication_tests {
             .insert(6, change_record(6, "//depot/b.txt"));
         snapshot
             .opened
-            .insert(have_key("ws", "//depot/a.txt"), opened_record("//depot/a.txt"));
+            .open(opened_record("//depot/a.txt"));
         snapshot
             .opened
-            .insert(have_key("ws", "//depot/b.txt"), opened_record("//depot/b.txt"));
+            .open(opened_record("//depot/b.txt"));
         snapshot
             .have
             .insert(have_key("ws", "//depot/a.txt"), "/ws/a.txt".to_string());
@@ -50369,7 +50357,7 @@ mod replication_tests {
             .insert(7, change_record(7, "//depot/c.txt"));
         snapshot
             .opened
-            .insert(have_key("ws", "//depot/a.txt"), opened_record("//depot/a.txt"));
+            .open(opened_record("//depot/a.txt"));
         snapshot
             .have
             .insert(have_key("ws", "//depot/a.txt"), "/ws/a.txt".to_string());
@@ -50445,7 +50433,7 @@ mod replication_tests {
         assert!(state.changes.contains_key(&7));
         assert!(!state.changes.contains_key(&6));
         assert_eq!(state.opened.len(), 1);
-        assert!(state.opened.contains_key(&have_key("ws", "//depot/a.txt")));
+        assert!(state.opened.contains_key(&opened_record("//depot/a.txt").key()));
         assert_eq!(state.have.len(), 1);
         assert_eq!(state.have_rev.len(), 1);
         assert!(state.resolves.is_empty());
@@ -53245,45 +53233,36 @@ mod metadata_read_tests {
         );
         // A pending add has no FileRecord; an existing record has an opened
         // entry that must be reported once, by the first matching client.
-        state.opened.insert(
-            "/ws/pending.bin".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/pending.bin".to_string(),
-                action: "add".to_string(),
-                local_file: "/ws/pending.bin".to_string(),
-                change: 0,
-                locked: false,
-                client: "ws".to_string(),
-                file_type: String::new(),
-            },
-        );
-        state.opened.insert(
-            "/ws/dir/b.txt".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/dir/b.txt".to_string(),
-                action: "edit".to_string(),
-                local_file: "/ws/dir/b.txt".to_string(),
-                change: 7,
-                locked: true,
-                client: "ws".to_string(),
-                file_type: String::new(),
-            },
-        );
-        state.opened.insert(
-            "/other/dir/b.txt".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/dir/b.txt".to_string(),
-                action: "edit".to_string(),
-                local_file: "/other/dir/b.txt".to_string(),
-                change: 8,
-                locked: false,
-                client: "ws2".to_string(),
-                file_type: "binary".to_string(),
-            },
-        );
+        state.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/pending.bin".to_string(),
+            action: "add".to_string(),
+            local_file: "/ws/pending.bin".to_string(),
+            change: 0,
+            locked: false,
+            client: "ws".to_string(),
+            file_type: String::new(),
+        });
+        state.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/dir/b.txt".to_string(),
+            action: "edit".to_string(),
+            local_file: "/ws/dir/b.txt".to_string(),
+            change: 7,
+            locked: true,
+            client: "ws".to_string(),
+            file_type: String::new(),
+        });
+        state.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/dir/b.txt".to_string(),
+            action: "edit".to_string(),
+            local_file: "/other/dir/b.txt".to_string(),
+            change: 8,
+            locked: false,
+            client: "ws2".to_string(),
+            file_type: "binary".to_string(),
+        });
         let (root, root_s) = persisted("fstat-cursor", &mut state);
         let flags = metadata::Flags {
             lazy_revisions: false,
@@ -53410,19 +53389,16 @@ mod metadata_read_tests {
             "//proj/dev/src/hello.txt".to_string(),
             HashMap::from([("note".to_string(), "kept".to_string())]),
         );
-        state.opened.insert(
-            "/ws/src/hello.txt".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//proj/dev/src/hello.txt".to_string(),
-                action: "edit".to_string(),
-                local_file: "/ws/src/hello.txt".to_string(),
-                change: 0,
-                locked: false,
-                client: "ws".to_string(),
-                file_type: String::new(),
-            },
-        );
+        state.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//proj/dev/src/hello.txt".to_string(),
+            action: "edit".to_string(),
+            local_file: "/ws/src/hello.txt".to_string(),
+            change: 0,
+            locked: false,
+            client: "ws".to_string(),
+            file_type: String::new(),
+        });
         state
     }
 
@@ -53894,19 +53870,16 @@ mod lazy_write_tests {
                     depot.to_string(),
                     file_with_blob(&root_s, "one", "add", 1),
                 );
-                state.opened.insert(
-                    local.to_string(),
-                    OpenedFile {
-                        epoch: 0,
-                        depot_file: depot.to_string(),
-                        action: "edit".to_string(),
-                        local_file: local.to_string(),
-                        change: 0,
-                        locked: false,
-                        client: "ws1".to_string(),
-                        file_type: "text".to_string(),
-                    },
-                );
+                state.opened.open(OpenedFile {
+                    epoch: 0,
+                    depot_file: depot.to_string(),
+                    action: "edit".to_string(),
+                    local_file: local.to_string(),
+                    change: 0,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                });
                 state.next_change = 5;
             });
             let mut submit = message("user-submit", "alice", "ws1", cwd);
@@ -53972,19 +53945,16 @@ mod lazy_write_tests {
             state.files.insert(depot.to_string(), record);
             // Simulate a stale or pre-fix open whose stored type dropped the
             // head marker. The submit guard must not publish it.
-            state.opened.insert(
-                local.to_string(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: depot.to_string(),
-                    action: "edit".to_string(),
-                    local_file: local.to_string(),
-                    change: 0,
-                    locked: false,
-                    client: "ws1".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            state.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.to_string(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            });
             state.next_change = 5;
         });
         let mut submit = message("user-submit", "alice", "ws1", cwd);
@@ -54127,19 +54097,16 @@ mod lazy_write_tests {
         }
         seed.files
             .insert(depot.to_string(), file_with_blob(&root_s, "one", "add", 1));
-        seed.opened.insert(
-            local.to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: depot.to_string(),
-                action: "edit".to_string(),
-                local_file: local.to_string(),
-                change: 0,
-                locked: false,
-                client: "ws1".to_string(),
-                file_type: "text".to_string(),
-            },
-        );
+        seed.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.to_string(),
+            change: 0,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "text".to_string(),
+        });
         metadata::save(&root_s, &mut seed).unwrap();
 
         let flags = metadata::Flags {
@@ -54221,19 +54188,16 @@ mod lazy_write_tests {
         }
         seed.files
             .insert(depot.to_string(), file_with_blob(&root_s, "one", "add", 1));
-        seed.opened.insert(
-            local.to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: depot.to_string(),
-                action: "edit".to_string(),
-                local_file: local.to_string(),
-                change: 7,
-                locked: false,
-                client: "ws1".to_string(),
-                file_type: "text".to_string(),
-            },
-        );
+        seed.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.to_string(),
+            change: 7,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "text".to_string(),
+        });
         seed.changes.insert(
             7,
             ChangeRecord {
@@ -54435,19 +54399,16 @@ mod lazy_write_tests {
                     depot.to_string(),
                     file_with_blob(&root_s, "one", "add", 1),
                 );
-                state.opened.insert(
-                    local.to_string(),
-                    OpenedFile {
-                        epoch: 0,
-                        depot_file: depot.to_string(),
-                        action: "edit".to_string(),
-                        local_file: local.to_string(),
-                        change: 7,
-                        locked: false,
-                        client: "ws1".to_string(),
-                        file_type: "text".to_string(),
-                    },
-                );
+                state.opened.open(OpenedFile {
+                    epoch: 0,
+                    depot_file: depot.to_string(),
+                    action: "edit".to_string(),
+                    local_file: local.to_string(),
+                    change: 7,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                });
                 state.changes.insert(
                     7,
                     ChangeRecord {
@@ -54545,9 +54506,9 @@ mod lazy_write_tests {
             "the nested depot path must write to its mapped local file"
         );
         let loaded = metadata::load(&root_s).expect("unshelve persisted");
-        assert!(loaded.opened.contains_key("/ws/src/a.txt"));
+        assert!(loaded.opened.contains_key(&open_key("ws1", "/ws/src/a.txt")));
         assert!(
-            !loaded.opened.contains_key("/ws/a.txt"),
+            !loaded.opened.contains_key(&open_key("ws1", "/ws/a.txt")),
             "the client root basename is not the workspace file"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -54774,7 +54735,7 @@ mod lazy_write_tests {
         assert_eq!(open.get_str("path"), Some("/ws/a.txt"));
 
         let loaded = metadata::load(&root_s).expect("unshelve persisted");
-        let opened = loaded.opened.get("/ws/a.txt").expect("opened by bob");
+        let opened = loaded.opened.get(&open_key("ws2", "/ws/a.txt")).expect("opened by bob");
         assert_eq!(opened.client, "ws2");
         assert_eq!(opened.depot_file, "//depot/a.txt");
         let _ = std::fs::remove_dir_all(&root);
@@ -54798,32 +54759,26 @@ mod lazy_write_tests {
                     file_with_blob(&root_s, "one", "edit", 7),
                 );
             }
-            state.opened.insert(
-                "/ws/a.txt".to_string(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: a.to_string(),
-                    action: "edit".to_string(),
-                    local_file: "/ws/a.txt".to_string(),
-                    change: 7,
-                    locked: false,
-                    client: "ws1".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
-            state.opened.insert(
-                "/ws/b.txt".to_string(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: b.to_string(),
-                    action: "edit".to_string(),
-                    local_file: "/ws/b.txt".to_string(),
-                    change: 7,
-                    locked: false,
-                    client: "ws1".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            state.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: a.to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/a.txt".to_string(),
+                change: 7,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            });
+            state.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: b.to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/b.txt".to_string(),
+                change: 7,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            });
             let mut rec = shelf_change(&root_s, "alice", false);
             rec.shelved.push(ShelvedFile {
                 depot_file: b.to_string(),
@@ -54921,8 +54876,8 @@ mod lazy_write_tests {
         assert_eq!(opened, vec!["/ws/a.txt"], "only a is restored");
 
         let loaded = metadata::load(&root_s).expect("state persisted");
-        assert!(loaded.opened.contains_key("/ws/a.txt"));
-        assert!(!loaded.opened.contains_key("/ws/b.txt"));
+        assert!(loaded.opened.contains_key(&open_key("ws1", "/ws/a.txt")));
+        assert!(!loaded.opened.contains_key(&open_key("ws1", "/ws/b.txt")));
         let change = loaded.changes.get(&7).expect("shelf is still there");
         assert_eq!(change.shelved.len(), 2, "the rest of the shelf is untouched");
         let _ = std::fs::remove_dir_all(&root);
@@ -55151,7 +55106,7 @@ mod lazy_write_tests {
                 .is_some_and(|text| text.contains("don't have permission"))
         }));
         let loaded = metadata::load(&root_s).expect("state persisted");
-        assert!(!loaded.opened.contains_key("/ws/a.txt"));
+        assert!(!loaded.opened.contains_key(&open_key("ws1", "/ws/a.txt")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -55520,19 +55475,16 @@ mod lazy_write_tests {
                 content_digest: md5_hex(b"two"),
             });
             state.files.insert(depot.to_string(), record);
-            state.opened.insert(
-                local.to_string(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: depot.to_string(),
-                    action: "edit".to_string(),
-                    local_file: local.to_string(),
-                    change: 0,
-                    locked: false,
-                    client: "ws1".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            state.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.to_string(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            });
             let key = have_key("ws1", depot);
             state.have.insert(key.clone(), local.to_string());
             state.have_rev.insert(key, 1);
@@ -55736,19 +55688,16 @@ mod lazy_write_tests {
                     depot.to_string(),
                     file_with_blob(&root_s, "one", "add", 1),
                 );
-                state.opened.insert(
-                    local.to_string(),
-                    OpenedFile {
-                        epoch: 0,
-                        depot_file: depot.to_string(),
-                        action: "edit".to_string(),
-                        local_file: local.to_string(),
-                        change: 0,
-                        locked: false,
-                        client: "ws1".to_string(),
-                        file_type: "text".to_string(),
-                    },
-                );
+                state.opened.open(OpenedFile {
+                    epoch: 0,
+                    depot_file: depot.to_string(),
+                    action: "edit".to_string(),
+                    local_file: local.to_string(),
+                    change: 0,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                });
             });
             let mut revert = message("user-revert", "alice", "ws1", "/ws");
             revert.put("", depot);
@@ -55920,19 +55869,16 @@ mod lazy_write_tests {
 
     fn quota_add_state(root: &str, depot: &str, local: &str) -> Arc<RwLock<State>> {
         loaded_for_write(root, false, |state| {
-            state.opened.insert(
-                local.to_string(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: depot.to_string(),
-                    action: "add".to_string(),
-                    local_file: local.to_string(),
-                    change: 0,
-                    locked: false,
-                    client: "ws1".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            state.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "add".to_string(),
+                local_file: local.to_string(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            });
         })
     }
 
@@ -57549,19 +57495,16 @@ mod download_resume_tests {
         }
         if opened {
             std::fs::write(&local, "local edit").unwrap();
-            state.opened.insert(
-                local.clone(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: "//depot/a.bin".to_string(),
-                    action: "edit".to_string(),
-                    local_file: local,
-                    change: 0,
-                    locked: false,
-                    client: "ws".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            state.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: "//depot/a.bin".to_string(),
+                action: "edit".to_string(),
+                local_file: local,
+                change: 0,
+                locked: false,
+                client: "ws".to_string(),
+                file_type: "text".to_string(),
+            });
         }
         let state = Arc::new(RwLock::new(state));
         let (persist, _batches) = spawn_persist_writer_with_window(
@@ -59193,19 +59136,16 @@ mod admin_surface_tests {
             st.clients.insert("ws1".to_string(), client_spec("ws1", "alice"));
             st.clients.insert("ws2".to_string(), client_spec("ws2", "bob"));
             st.files.insert("//depot/a.txt".to_string(), file_record("one"));
-            st.opened.insert(
-                "ws1|//depot/a.txt".to_string(),
-                OpenedFile {
-                    epoch: 0,
-                    depot_file: "//depot/a.txt".to_string(),
-                    action: "edit".to_string(),
-                    local_file: "/ws/ws1/a.txt".to_string(),
-                    change: 7,
-                    locked: false,
-                    client: "ws1".to_string(),
-                    file_type: "text".to_string(),
-                },
-            );
+            st.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: "//depot/a.txt".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/ws1/a.txt".to_string(),
+                change: 7,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            });
             st.changes.insert(
                 7,
                 ChangeRecord {
@@ -59293,7 +59233,7 @@ mod admin_surface_tests {
         assert_eq!(st.fixes["job000001"][0].client, "ws9");
         assert_eq!(st.archived_streams["//depot/dev"].record.client, "ws9");
         assert_eq!(st.files["//depot/a.txt"].client_file, "//ws9/a.txt");
-        assert_eq!(st.opened["ws1|//depot/a.txt"].client, "ws9");
+        assert_eq!(st.opened[&open_key("ws9", "/ws/ws1/a.txt")].client, "ws9");
         assert_eq!(st.changes[&7].client, "ws9");
         assert!(st.have.contains_key(&have_key("ws9", "//depot/a.txt")));
         assert!(!st.have.contains_key(&have_key("ws1", "//depot/a.txt")));
@@ -60090,19 +60030,16 @@ mod charset_protocol_tests {
         let mut initial = default_state();
         let original = record(&root_s, b"one\n", kind);
         initial.files.insert("//depot/a.txt".to_string(), original);
-        initial.opened.insert(
-            "/ws/a.txt".to_string(),
-            OpenedFile {
-                epoch: 0,
-                depot_file: "//depot/a.txt".to_string(),
-                action: "edit".to_string(),
-                local_file: "/ws/a.txt".to_string(),
-                change: 0,
-                locked: false,
-                client: "ws".to_string(),
-                file_type: kind.to_string(),
-            },
-        );
+        initial.opened.open(OpenedFile {
+            epoch: 0,
+            depot_file: "//depot/a.txt".to_string(),
+            action: "edit".to_string(),
+            local_file: "/ws/a.txt".to_string(),
+            change: 0,
+            locked: false,
+            client: "ws".to_string(),
+            file_type: kind.to_string(),
+        });
         initial.next_change = 5;
         metadata::save(&root_s, &mut initial).unwrap();
         let loaded = metadata::load(&root_s).unwrap();
