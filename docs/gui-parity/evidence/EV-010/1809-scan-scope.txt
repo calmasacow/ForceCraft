@@ -1,0 +1,43 @@
+EV-010 1809 — Fork #111 at 563ec84
+reconcile, status and clean keep to the files and options they are given.
+
+Live local server, before (925c662) and after. src and doc each hold one new,
+one changed and one missing file.
+
+                          before                      after
+  clean src/...           deleted the new files of    deletes src/n only
+                          src and of doc
+  clean -e                acted like clean            refused, nothing deleted
+  reconcile src/...       opened all six files        opens the three of src
+  reconcile -a, -e, -d    refused by fcc, ignored     only new, changed or
+                          by the server               missing files
+  reconcile -c N          refused by fcc              opens them in N
+  rec src/...             listed, opened nothing      acts like reconcile
+  open in change N        moved to the default        stays in N
+                          changelist
+  edited, then removed    opened for delete           same, keeps changelist
+  added after a delete    said "opened", was not      opened for add
+  synced to #1, head #2,  reported as changed         nothing to do
+  not touched
+  path outside, unknown   acted on everything         refused, exit 1
+  option
+  exclusive file open     opened a second time        refused, exit 1
+  elsewhere
+
+"*" stays within one folder in these commands. An operand that is not below the
+current folder is refused, as the client looks only there. Opening now needs the
+same permission as add and edit.
+
+10,000 synced files, 2,000 of them changed, one run each: reconcile -n of another
+folder took 2634 ms before and 12 ms after; of their own folder 2411 and 2179.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1759 passed, 2 ignored. Server 883, client 310, egui 566.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 42 passed.
+
+Limits: servers that ignore case do not check for operands outside the current
+folder; those then report no file. clean still leaves changed and missing files
+as they are. One scan still takes at most 10,000 new files.
+
+Not tried: the reference client, the reference parity suites, replicas, macOS,
+Windows by hand.
