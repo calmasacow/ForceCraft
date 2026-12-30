@@ -2,7 +2,7 @@
 //! edit and switch them.
 
 use crate::path_input::PathInput;
-use crate::{Browser, ACCENT, BORDER, HOVER, MUTED, PANEL, SELECTION, TEXT};
+use crate::{Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, TEXT};
 use forcecraft_client::net::ServerAddr;
 use forcecraft_client::session::Config;
 use gpui::{
@@ -136,17 +136,40 @@ pub fn labelled(label: &'static str, field: &Entity<PathInput>) -> Div {
         .child(field.clone())
 }
 
-/// Lists every connection that has answered in this window. Choosing one only
-/// fills in the fields; it never contacts the server.
-pub fn sidebar(
-    known: &[Connection],
-    current: &Connection,
-    cx: &mut Context<Browser>,
-) -> Stateful<Div> {
-    let items = known.iter().enumerate().map(|(ix, item)| {
-        let selected = item == current;
+/// Lists every connection that is remembered or has answered in this window.
+/// Choosing one only fills in the fields; it never contacts the server.
+pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
+    let current = browser.fields.read(cx);
+    let items = browser.known.iter().enumerate().flat_map(|(ix, item)| {
+        let selected = *item == current;
         let origin = format!("{} on {}", item.user, item.server);
-        div()
+        let keep = !browser.remembered.contains(item);
+        let label = if keep { "Remember" } else { "Forget" };
+        let change = item.clone();
+        let history = div()
+            .id(("history", ix))
+            .debug_selector(|| format!("history-{ix}"))
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(format!("{label} workspace {}, {origin}", item.workspace))
+            .flex_none()
+            .px_3()
+            .rounded_md()
+            .border_2()
+            .border_color(rgb(PANEL))
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .when(browser.syncing, |s| s.opacity(0.5))
+            .when(!browser.syncing, |s| {
+                s.cursor_pointer().hover(|s| s.bg(rgb(HOVER)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.sync_history(Some((change.clone(), keep)), cx)
+            }))
+            .child(label);
+        let switch = div()
             .id(("connection", ix))
             .debug_selector(|| format!("connection-{ix}"))
             .focusable()
@@ -178,7 +201,8 @@ pub fn sidebar(
                     .text_sm()
                     .text_color(rgb(if selected { TEXT } else { MUTED }))
                     .child(origin),
-            )
+            );
+        [switch, history]
     });
     div()
         .id("connections")
@@ -202,6 +226,18 @@ pub fn sidebar(
                 .text_color(rgb(MUTED))
                 .child("Connections"),
         )
+        .children(browser.history_error.clone().map(|error| {
+            div()
+                .id("history-error")
+                .debug_selector(|| "history-error".into())
+                .role(Role::Alert)
+                .aria_label(error.clone())
+                .flex_none()
+                .px_3()
+                .text_sm()
+                .text_color(rgb(ERROR))
+                .child(error)
+        }))
         .children(items)
 }
 

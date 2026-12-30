@@ -5,6 +5,7 @@
 //! Connection settings come from the same environment and settings files as
 //! `fcc`. Nothing is sent until the user asks for a listing.
 
+mod history;
 mod path_input;
 mod query;
 mod shell;
@@ -20,6 +21,7 @@ use path_input::{PathEvent, PathInput};
 use query::{Listing, Row};
 use shell::{Connection, Fields};
 use std::ops::Range;
+use std::path::PathBuf;
 
 actions!(
     forcecraft_gpui,
@@ -53,8 +55,15 @@ struct Browser {
     /// Startup settings. `fields` decides the server, user and workspace.
     cfg: Config,
     fields: Fields,
-    /// Connections to switch between: the first one and each that answered.
+    /// Connections to switch between: the first one, each remembered one and
+    /// each that answered.
     known: Vec<Connection>,
+    /// What the history file holds, as far as this window knows.
+    remembered: Vec<Connection>,
+    history: PathBuf,
+    history_error: Option<SharedString>,
+    /// Set while the history file is read or written; one change at a time.
+    syncing: bool,
     /// The connection `listing` was requested from.
     source: Connection,
     path: Entity<PathInput>,
@@ -93,6 +102,10 @@ impl Browser {
             cfg,
             fields,
             known: vec![first],
+            remembered: Vec::new(),
+            history: PathBuf::new(),
+            history_error: None,
+            syncing: false,
             source: Connection::default(),
             path,
             listed: String::new(),
@@ -145,6 +158,38 @@ impl Browser {
 
     fn switch(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.fields.write(&self.known[ix], window, cx);
+    }
+
+    /// Remembers (`true`) or forgets a connection, or with `None` only reads
+    /// the history. Never contacts a server and never touches the disk here.
+    fn sync_history(&mut self, change: Option<(Connection, bool)>, cx: &mut Context<Self>) {
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        let (path, cfg) = (self.history.clone(), self.cfg.clone());
+        let work = cx.background_spawn(async move { history::sync(&path, &cfg, change) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.syncing = false;
+                this.history_error = None;
+                match result {
+                    Ok(items) => {
+                        for item in &items {
+                            if !this.known.contains(item) {
+                                this.known.push(item.clone());
+                            }
+                        }
+                        this.remembered = items;
+                    }
+                    Err(error) => this.history_error = Some(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn refuse(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -406,7 +451,7 @@ impl Render for Browser {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(shell::sidebar(&self.known, &self.fields.read(cx), cx))
+                    .child(shell::sidebar(self, cx))
                     .child(
                         div()
                             .flex()
@@ -468,6 +513,7 @@ fn main() {
         eprintln!("forcecraft-gpui: {error}");
         std::process::exit(2);
     });
+    let history = forcecraft_client::net::home_file(".forcecraft_connections");
     gpui_platform::application().run(move |cx| {
         bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -486,7 +532,12 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| Browser::new(cfg, path, window, cx))
+            cx.new(|cx| {
+                let mut browser = Browser::new(cfg, path, window, cx);
+                browser.history = history;
+                browser.sync_history(None, cx);
+                browser
+            })
         })
         .detach_and_log_err(cx);
         cx.activate(true);
@@ -499,8 +550,9 @@ mod tests {
     use gpui::{Modifiers, TestAppContext};
     use query::tests::{file, send, serve, test_config};
 
-    /// From a new window: past the one connection and its three fields.
-    const TO_PATH: &str = "tab tab tab tab tab";
+    /// From a new window: past the one connection, its history button and its
+    /// three fields.
+    const TO_PATH: &str = "tab tab tab tab tab tab";
 
     #[gpui::test]
     fn a_click_loads_and_only_visible_rows_are_built(cx: &mut TestAppContext) {
@@ -669,7 +721,7 @@ mod tests {
         assert!(cx.debug_bounds("row-0").is_some());
 
         // The first edited character already drops the rows of the old identity.
-        cx.simulate_keystrokes("tab tab end x");
+        cx.simulate_keystrokes("tab tab tab end x");
         assert!(cx.debug_bounds("row-0").is_none());
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, CONNECTION_CHANGED);
@@ -745,5 +797,66 @@ mod tests {
             assert_eq!(this.status, CONNECTION_CHANGED);
             assert!(this.running.is_none() && !this.listing.truncated);
         });
+    }
+
+    #[gpui::test]
+    fn a_connection_is_remembered_only_when_asked(cx: &mut TestAppContext) {
+        let dir = history::tests::Dir::new("window");
+        let open = |workspace: &str, cx: &mut TestAppContext| {
+            let (path, workspace) = (dir.file(), workspace.to_string());
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                // Nothing listens here, and nothing may try to connect.
+                let mut cfg = test_config(1);
+                (cfg.user, cfg.client) = ("ann".into(), workspace);
+                let mut browser = Browser::new(cfg, "//...".into(), window, cx);
+                browser.history = path;
+                browser.sync_history(None, cx);
+                browser
+            });
+            cx.run_until_parked();
+            (view, cx.clone())
+        };
+        cx.update(bind_keys);
+        let (view, mut first) = open("ann-dev", cx);
+        first.simulate_accessibility_activation();
+        assert!(!dir.file().exists());
+
+        first.simulate_keystrokes("tab tab enter");
+        // Buttons act when the key is released.
+        first.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        first.run_until_parked();
+        view.read_with(&first, |this, _| {
+            assert_eq!(this.remembered, this.known);
+            assert!(!this.syncing && this.history_error.is_none());
+        });
+        let tree = first.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("Forget workspace ann-dev"), "{tree}");
+
+        // A later start lists it, without choosing it or contacting anyone.
+        let (view, mut second) = open("other", cx);
+        view.read_with(&second, |this, cx| {
+            assert_eq!(this.known.len(), 2);
+            assert_eq!(this.remembered, this.known[1..]);
+            assert_eq!(this.fields.read(cx), this.known[0]);
+            assert!(this.running.is_none());
+            assert_eq!(this.status, "Not loaded");
+        });
+        let forget = second.debug_bounds("history-1").unwrap().center();
+        second.simulate_click(forget, Modifiers::default());
+        second.run_until_parked();
+        view.read_with(&second, |this, _| assert!(this.remembered.is_empty()));
+        assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), "[]");
+
+        // A failure is shown and changes nothing.
+        std::fs::write(dir.file(), "not ours").unwrap();
+        second.simulate_click(forget, Modifiers::default());
+        second.run_until_parked();
+        view.read_with(&second, |this, _| {
+            assert!(this.history_error.is_some() && this.remembered.is_empty());
+        });
+        assert!(second.debug_bounds("history-error").is_some());
+        assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), "not ours");
     }
 }
