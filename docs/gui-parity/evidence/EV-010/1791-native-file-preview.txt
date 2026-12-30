@@ -1,0 +1,31 @@
+EV-010 1791 — Fork #61 at 3d88078
+
+The native window, driven by keyboard in an off-screen desktop against a live
+local server, release binaries. 43 listed files.
+
+source file, 394 lines       shown with line numbers in a fixed-width font
+400000 lines, 2.7 MB         first 20000 lines, marked as a part
+5000 random bytes            refused as not text
+server stopped               "Connection refused"; the file list stays
+server started again         the same key shows the file
+memory                       about 146 MB at start, 152 MB at the end
+
+Covered by tests: the exact listed revision is requested; at most 1 MiB,
+20000 lines and 1000 characters a line are kept; control characters are made
+visible; deleted files and names with wildcards are refused; a connection cut
+mid-file shows an error, not half a file; new rows or another connection drop
+the text; only the focused list names an active item to a screen reader.
+
+Every request opens its own connection, so there is no session to reconnect.
+Failed requests are never repeated without the user asking.
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1733 passed, 2 ignored. Server 866, client 301, egui 566.
+GPUI, 1.100.0 with ui-tests: 35 passed.
+cargo build --release --locked --workspace
+Passed. The opt-in desktop binary was built separately and passed.
+
+Limits: one request at a time. Long lines scroll sideways with the pointer
+only. No wrapping, search, copying or colours. Not tried with a real mouse, a
+screen reader, macOS or Windows. Reference parity suites were not run; their
+binaries are not on this host.
