@@ -1136,8 +1136,8 @@ mod tests {
             "{tree}"
         );
 
-        // The file action and the close button come first, then the text.
-        cx.simulate_keystrokes("tab tab tab end");
+        // The file actions and the close button come first, then the text.
+        cx.simulate_keystrokes("tab tab tab tab tab end");
         assert!(cx.debug_bounds("line-499").is_some() && cx.debug_bounds("line-0").is_none());
         assert!(cx.debug_bounds("row-2").is_some());
         cx.simulate_keystrokes("home down");
@@ -1324,6 +1324,15 @@ mod tests {
             list(),
             list(),
             list(),
+            workspace(),
+            act("user-sync", "318773589", "//depot/7.txt#4 - deleted as /ws/7.txt"),
+            workspace(),
+            Box::new(|command, stream| {
+                assert_eq!(command.args(), [&b"//..."[..]]);
+                let text = "/ws/a has local changes and was not removed";
+                let said = [("code0", "822220069"), ("fmt0", text), ("func", "client-Message")];
+                send(stream, &message(&said));
+            }),
         ]);
         cx.update(bind_keys);
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -1379,8 +1388,16 @@ mod tests {
         view.read_with(cx, |this, _| assert_eq!(this.status, "1 file"));
         cx.simulate_keystrokes("ctrl-r");
         cx.run_until_parked();
-        server.join().unwrap();
         says("1 file", false, cx);
+
+        // The newest of the file, then of everything below the listed folder.
+        for (button, said) in [("sync", "1 file removed"), ("sync-all", "/ws/a has local")] {
+            let at = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+            says(said, button == "sync-all", cx);
+        }
+        server.join().unwrap();
 
         // Another workspace has not been allowed, and its rows are not shown.
         view.update_in(cx, |this, window, cx| {

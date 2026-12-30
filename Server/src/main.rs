@@ -7280,6 +7280,30 @@ struct SyncDelete {
     quiet: bool,
 }
 
+/// A file on its way to a workspace: depot path, local path and revision.
+type SentFile = (String, String, u32);
+
+/// Record a sent file once the client says it is in the workspace. One that is
+/// never confirmed is fetched again by the next sync.
+fn confirm_synced(
+    state: &Arc<RwLock<State>>,
+    client: &str,
+    sent: &mut VecDeque<SentFile>,
+    reply: &Message,
+) {
+    let named = reply.get_str("depotFile");
+    let at = sent.iter().position(|(depot, ..)| named.is_none_or(|named| named == depot));
+    let Some((depot, local, rev)) = at.and_then(|at| sent.remove(at)) else {
+        return;
+    };
+    if reply.func() == Some("dm-TookFile") {
+        let hk = have_key(client, &depot);
+        let mut st = state.write_ok();
+        st.have.insert(hk.clone(), local);
+        st.have_rev.insert(hk, rev);
+    }
+}
+
 /// Ask the client whether its copy still is what the last sync put there.
 fn send_copy_check(stream: &mut impl Write, handle: &str, local: &str, digest: &str) -> std::io::Result<()> {
     let token = new_token();
@@ -15805,6 +15829,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut revert_pending: usize = 0;
     let mut diff_pending: usize = 0;
     let mut sync_pending: usize = 0;
+    let mut sync_sent: VecDeque<SentFile> = VecDeque::new();
     let mut sync_deletes: HashMap<String, SyncDelete> = HashMap::new(); // by local path
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
@@ -19247,15 +19272,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("confirm", "dm-TookFile")
                             .put("decline", "dm-SkippedFile")
                             .put("depotFile", depot.as_str())
-                            .put("hadRev", had_rev.to_string())
                             .put("handle", "sync")
                             .put("func", "client-Ack");
                         send(&mut stream, &ack)?;
-                        let mut st = state.write_ok();
-                        st.have.insert(hk.clone(), local.clone());
-                        st.have_rev.insert(hk, rv.rev);
-                        drop(st);
+                        sync_sent.push_back((depot.clone(), local.clone(), rv.rev));
                         sync_pending += 1;
+                        deferred.retain(|reply| {
+                            let done = matches!(reply.func(), Some("dm-TookFile" | "dm-SkippedFile"));
+                            if done {
+                                confirm_synced(state, &client, &mut sync_sent, reply);
+                                sync_pending -= 1;
+                            }
+                            !done
+                        });
                     }
                     if up_to_date && !quiet && !preview {
                         send_message_line(
@@ -19635,15 +19664,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("confirm", "dm-TookFile")
                             .put("decline", "dm-SkippedFile")
                             .put("depotFile", depot.as_str())
-                            .put("hadRev", had_rev.to_string())
                             .put("handle", "sync")
                             .put("func", "client-Ack");
                         send(&mut stream, &ack)?;
-                        let mut st = state.write_ok();
-                        st.have.insert(hk.clone(), local.clone());
-                        st.have_rev.insert(hk.clone(), target_rev);
-                        drop(st);
+                        sync_sent.push_back((depot.clone(), local.clone(), target_rev));
                         sync_pending += 1;
+                        deferred.retain(|reply| {
+                            let done = matches!(reply.func(), Some("dm-TookFile" | "dm-SkippedFile"));
+                            if done {
+                                confirm_synced(state, &client, &mut sync_sent, reply);
+                                sync_pending -= 1;
+                            }
+                            !done
+                        });
                     }
                 }
                 if up_to_date && !denied_any && !quiet && !preview {
@@ -30190,21 +30223,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-TookFile" | "dm-SkippedFile" => {
-                if sync_pending > 0 && msg.func() == Some("dm-SkippedFile") {
-                    // The file did not arrive, so the workspace still has what
-                    // it had before.
-                    let had = msg.get_str("hadRev").and_then(|rev| rev.parse::<u32>().ok());
-                    if let (Some(depot), Some(had)) = (msg.get_str("depotFile"), had) {
-                        let hk = have_key(&client, depot);
-                        let mut st = state.write_ok();
-                        if had == 0 {
-                            st.have.remove(&hk);
-                            st.have_rev.remove(&hk);
-                        } else if let Some(rev) = st.have_rev.get_mut(&hk) {
-                            *rev = had;
-                        }
-                    }
-                }
+                confirm_synced(state, &client, &mut sync_sent, &msg);
                 if sync_pending > 0 {
                     sync_pending -= 1;
                 }
@@ -42558,22 +42577,41 @@ mod stream_creation_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A file the client did not take is not recorded as synced.
+    /// Only a file the client confirms is recorded as synced.
     #[test]
     fn a_skipped_download_restores_what_the_workspace_had() {
         let (root, state, ws) = case_workspace("skipped");
         let depot = "//depot/x.txt".to_string();
         seed_source_file(&root, &state, &depot, b"one\n", "add");
         let hk = have_key("wsa", &depot);
-        for had in [0, 1] {
-            let mut skipped = cwd_args("dm-SkippedFile", &ws, &[]);
-            skipped.put("depotFile", depot.as_str()).put("hadRev", had.to_string());
-            let sync = cwd_args("user-sync", &ws, &["-f", "//depot/x.txt"]);
-            let frames = run(&root, &state, &[sync, skipped]);
+        // The row before, the client's answer, and the row after.
+        for (had, answer, row) in [
+            (0, "dm-SkippedFile", None),
+            (1, "dm-SkippedFile", Some(1)),
+            // Broke off before it said anything.
+            (0, "", None),
+            (0, "dm-TookFile", Some(1)),
+        ] {
+            {
+                let mut st = state.write_ok();
+                st.have.remove(&hk);
+                st.have_rev.remove(&hk);
+                if had > 0 {
+                    st.have.insert(hk.clone(), format!("{ws}/x.txt"));
+                    st.have_rev.insert(hk.clone(), had);
+                }
+            }
+            let mut talk = vec![cwd_args("user-sync", &ws, &["-f", "//depot/x.txt"])];
+            if !answer.is_empty() {
+                let mut reply = cwd_args(answer, &ws, &[]);
+                reply.put("depotFile", depot.as_str());
+                talk.push(reply);
+            }
+            let frames = run(&root, &state, &talk);
             assert!(frames.iter().any(|f| f.get_str("decline") == Some("dm-SkippedFile")));
-            assert_eq!(state.read_ok().have_rev.get(&hk).copied(), (had > 0).then_some(had));
-            assert_eq!(state.read_ok().have.get(&hk).is_some(), had > 0);
-            state.write_ok().have_rev.insert(hk.clone(), 1);
+            let st = state.read_ok();
+            assert_eq!(st.have_rev.get(&hk).copied(), row, "{had} {answer}");
+            assert_eq!(st.have.contains_key(&hk), row.is_some(), "{had} {answer}");
         }
         // Asked for the digest only where the client has to compare.
         state.write_ok().have_rev.remove(&hk);
@@ -43403,11 +43441,10 @@ mod stream_creation_tests {
         run(
             &root,
             &state,
-            &[cwd_args(
-                "user-sync",
-                &workspace_s,
-                &["//depot/mixed/case.txt"],
-            )],
+            &[
+                cwd_args("user-sync", &workspace_s, &["//depot/mixed/case.txt"]),
+                cwd_args("dm-TookFile", &workspace_s, &[]),
+            ],
         );
         assert!(
             state
@@ -43505,11 +43542,10 @@ mod stream_creation_tests {
         run(
             &root,
             &state,
-            &[cwd_args(
-                "user-sync",
-                &workspace_s,
-                &["//depot/mixed/case.txt"],
-            )],
+            &[
+                cwd_args("user-sync", &workspace_s, &["//depot/mixed/case.txt"]),
+                cwd_args("dm-TookFile", &workspace_s, &[]),
+            ],
         );
         assert!(
             state
@@ -55983,7 +56019,8 @@ mod lazy_write_tests {
 
         let mut sync = message("user-sync", "alice", "ws1", "/ws");
         sync.put("", "//depot/...");
-        let frames = decode_all(&run(&root_s, &state, &[sync]));
+        let took = message("dm-TookFile", "alice", "ws1", "/ws");
+        let frames = decode_all(&run(&root_s, &state, &[sync, took]));
         let paths: Vec<String> = frames
             .iter()
             .filter(|frame| frame.func() == Some("client-OpenFile"))
@@ -58131,6 +58168,9 @@ mod download_resume_tests {
         let mut input = Vec::new();
         input.extend(encode(&protocol_message(false)));
         input.extend(encode(&m));
+        let mut took = Message::new();
+        took.put("func", "dm-TookFile");
+        input.extend(encode(&took));
         let output = Arc::new(Mutex::new(Vec::new()));
         let stream = MemStream {
             input: Cursor::new(input),

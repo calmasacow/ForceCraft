@@ -1,10 +1,13 @@
-//! Checks out and reverts the chosen file.
+//! Checks out, reverts and gets the chosen file, or gets a whole folder.
 
 use crate::query::{self, Kind, Listing};
 use crate::shell::button;
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::workspace::{self, Action};
 use gpui::{div, prelude::*, rgb, Context, Div};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
@@ -18,8 +21,9 @@ pub enum Ask {
 
 enum Step {
     Folder(String),
-    /// What the server said, and the list as it is afterwards.
-    Done(Result<String, String>, Result<Listing, String>),
+    /// What the server said, and the list as it is afterwards. A sync does not
+    /// change the list.
+    Done(Result<String, String>, Option<Result<Listing, String>>),
 }
 
 impl Browser {
@@ -72,10 +76,15 @@ impl Browser {
         let status = match action {
             Action::Edit => "Checking out…",
             Action::Revert => "Reverting…",
+            Action::Sync => "Getting the newest…",
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
         self.acting = true;
         let (file, listed) = (path.clone(), self.listed.clone());
+        let seen = Arc::new(AtomicUsize::new(0));
+        if action == Action::Sync {
+            self.count(Arc::downgrade(&seen), cx);
+        }
         let work = cx.background_spawn(async move {
             let proxy = proxy.as_ref();
             // Read every time: someone may have moved the workspace.
@@ -83,13 +92,16 @@ impl Browser {
             if allowed.as_ref() != Some(&root) {
                 return Ok(Step::Folder(root));
             }
-            let said = workspace::act(&cfg, &root, action, &file, &cancel, proxy);
+            let said = workspace::act(&cfg, &root, action, &file, &seen, &cancel, proxy);
+            if action == Action::Sync {
+                return Ok(Step::Done(said, None));
+            }
             // Also after a failure: part of it may have been done.
             let listing = match listed {
                 Some(path) => query::list(&cfg, &path, &cancel, proxy),
                 None => query::open_files(&cfg, &cancel, proxy),
             };
-            Ok(Step::Done(said, listing))
+            Ok(Step::Done(said, Some(listing)))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -109,7 +121,7 @@ impl Browser {
                     }
                     Some(Step::Folder(_)) => this.say(crate::CONNECTION_CHANGED, cx),
                     Some(Step::Done(said, listing)) => {
-                        if same {
+                        if let Some(listing) = listing.filter(|_| same) {
                             this.relist(listing, cx);
                         }
                         match said {
@@ -118,6 +130,25 @@ impl Browser {
                         }
                     }
                     None => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows how many files a sync has seen, until its worker is gone.
+    fn count(&self, seen: std::sync::Weak<AtomicUsize>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let Some(files) = seen.upgrade().map(|seen| seen.load(Ordering::Relaxed)) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let wanted = this.running.as_ref().is_some_and(|t| !t.is_cancelled());
+                if this.acting && wanted && this.ask.is_none() && files > 0 {
+                    this.say(format!("Getting the newest… {files} files"), cx);
                 }
             });
         })
@@ -137,7 +168,14 @@ impl Browser {
     }
 }
 
-/// The button for the chosen row.
+/// Everything below the listed folder, also where the list stops at it.
+fn folder(browser: &Browser) -> Option<String> {
+    let listed = browser.listed.as_deref()?;
+    let folder = listed.strip_suffix("...").or(listed.strip_suffix('*'))?;
+    folder.ends_with('/').then(|| format!("{folder}..."))
+}
+
+/// The buttons for the chosen row and the listed folder.
 pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let kind = browser.listing.rows.get(browser.cursor).map(|row| row.kind);
     let label = match (&browser.ask, kind) {
@@ -147,9 +185,13 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         _ => "Check out",
     };
     let ready = browser.running.is_none() && kind.is_some_and(|k| k != Kind::Change);
+    let idle = browser.running.is_none();
+    let file = idle && kind == Some(Kind::Depot);
+    let folder = folder(browser).filter(|_| idle);
     div()
         .flex()
         .flex_none()
+        .gap_3()
         .px_4()
         .py_2()
         .bg(rgb(PANEL))
@@ -163,4 +205,23 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 }
             },
         )))
+        .when(browser.listed.is_some(), |s| {
+            s.child(
+                button("sync", "Get newest", file).on_click(cx.listener(|this, _, _, cx| {
+                    let row = this.listing.rows.get(this.cursor);
+                    if let Some(row) = row.filter(|row| row.kind == Kind::Depot) {
+                        this.act(Action::Sync, row.path.clone(), cx);
+                    }
+                })),
+            )
+            .child(
+                button("sync-all", "Get newest of whole folder", folder.is_some()).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(folder) = folder.clone() {
+                            this.act(Action::Sync, folder, cx);
+                        }
+                    }),
+                ),
+            )
+        })
 }

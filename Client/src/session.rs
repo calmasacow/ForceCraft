@@ -273,6 +273,8 @@ pub struct Outcome {
     pub error: bool,
     /// Raw bytes from a `client-DvcsData` stream, used by repository transfer.
     pub dvcs: Option<Vec<u8>>,
+    /// Files put into the workspace.
+    pub transferred: usize,
 }
 
 /// What a deliberate cancellation already applied before the connection was
@@ -787,6 +789,7 @@ impl<'a> Session<'a> {
 
         Ok(Outcome {
             spec: self.spec,
+            transferred: self.transferred.len(),
             error: self.error,
             dvcs: if self.dvcs_download.is_empty() {
                 None

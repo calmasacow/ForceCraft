@@ -4,12 +4,13 @@
 //! connection's workspace, whatever the form says. It neither checks the view
 //! nor notices that the workspace changed meanwhile, so both happen here.
 //!
-//! Also checks out and reverts single files of that workspace.
+//! Also gets files of that workspace, checks them out and reverts them.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
 use crate::ui::Ui;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The editable fields. Everything else keeps its bytes from `source`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,6 +339,9 @@ pub enum Action {
     Edit,
     /// Gives up the open file and puts the submitted text back.
     Revert,
+    /// Gets the newest revision of a file, or of all below a folder. Never
+    /// replaces local work.
+    Sync,
 }
 
 /// The workspace folder, if a program on this computer may change files in it.
@@ -371,21 +375,130 @@ pub fn local_root(spec: &Spec, host: &str) -> Result<String, String> {
     Ok(root.to_string())
 }
 
-/// Runs `action` on one file, named by its full depot path. Only files below
-/// `root`, which came from [`local_root`], can change. Never tries twice.
-/// Returns the server's answer.
+/// What a sync did. The server announces a file before it is written, so
+/// `seen` only tells how far it is.
+struct Synced<'a> {
+    seen: &'a AtomicUsize,
+    removed: usize,
+    open: usize,
+    failed: usize,
+    first: Option<String>,
+    note: Option<String>,
+}
+
+impl Ui for Synced<'_> {
+    fn line(&mut self, text: &str, error: bool) {
+        if error {
+            self.failed += 1;
+            self.first.get_or_insert_with(|| crate::query::display(text));
+        } else if text.contains(" - refreshing ") {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+        } else if text.contains(" - deleted as ") {
+            self.removed += 1;
+        } else if text.ends_with(" - is opened and not being changed") {
+            self.open += 1;
+        }
+    }
+
+    fn warning(&mut self, text: &str) {
+        self.note.get_or_insert_with(|| crate::query::display(text));
+    }
+
+    fn text(&mut self, _data: &[u8]) {}
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        Reply::default().password(prompt)
+    }
+}
+
+fn sync(
+    cfg: &Config,
+    path: &str,
+    seen: &AtomicUsize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    const AGAIN: &str = "Get the newest again for the rest";
+    let mut ui = Synced {
+        seen,
+        removed: 0,
+        open: 0,
+        failed: 0,
+        first: None,
+        note: None,
+    };
+    let result =
+        Session::open_with_proxy_and_cancel_report(cfg, &mut ui, Some(cancel.clone()), proxy)
+            .and_then(|session| session.run_cancellable("user-sync", &[path.to_string()]));
+    let files = |n: usize, what: &str| match n {
+        0 => None,
+        1 => Some(format!("1 file {what}")),
+        n => Some(format!("{n} files {what}")),
+    };
+    let did = |updated: usize| {
+        let parts = [
+            files(updated, "updated"),
+            files(ui.removed, "removed"),
+            files(ui.open, "open, to be resolved"),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    };
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(RunFailure::Cancelled(report)) => {
+            let did = did(report.transferred.len());
+            return Ok(match did.is_empty() {
+                true => "Stopped; nothing changed".into(),
+                false => format!("Stopped: {did}. {AGAIN}"),
+            });
+        }
+        Err(RunFailure::Transport(error)) if seen.load(Ordering::Relaxed) > 0 => {
+            return Err(format!("{error}. Some files are updated. {AGAIN}"));
+        }
+        Err(failure) => return Err(failure.message()),
+    };
+    let did = did(outcome.transferred);
+    if outcome.error || ui.failed > 0 {
+        let first = ui.first.or(ui.note);
+        let mut text = first.unwrap_or_else(|| "the server refused the request".into());
+        if ui.failed > 1 {
+            text.push_str(&format!(" (and {} more)", ui.failed - 1));
+        }
+        if !did.is_empty() {
+            text.push_str(&format!(" · {did}"));
+        }
+        return Err(text);
+    }
+    Ok(match did.is_empty() {
+        true => ui.note.unwrap_or_else(|| "Already up to date".into()),
+        false => did,
+    })
+}
+
+/// Runs `action` on one file, named by its full depot path, or for a sync also
+/// on a folder that ends in `/...`. Only files below `root`, which came from
+/// [`local_root`], can change. Never tries twice. Returns what happened. `seen`
+/// counts the files of a sync while it runs.
+#[allow(clippy::too_many_arguments)]
 pub fn act(
     cfg: &Config,
     root: &str,
     action: Action,
     path: &str,
+    seen: &AtomicUsize,
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
+    let name = match action {
+        Action::Sync => path.strip_suffix("/...").unwrap_or(path),
+        _ => path,
+    };
     // These would name other files than the one the user looked at.
     if !path.starts_with("//")
-        || path.contains("...")
-        || path.contains(|c: char| {
+        || name.contains("...")
+        || name.contains(|c: char| {
             matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER) || c.is_control()
         })
     {
@@ -413,12 +526,13 @@ pub fn act(
             )?;
             if !current {
                 return Err(format!(
-                    "Your workspace does not have the newest {path}; run fcc sync first"
+                    "Your workspace does not have the newest {path}; get the newest first"
                 ));
             }
             "user-edit"
         }
         Action::Revert => "user-revert",
+        Action::Sync => return sync(&cfg, path, seen, cancel, proxy),
     };
     let (_, said) = run(&cfg, func, &[path], true, cancel, proxy)?;
     said.ok_or_else(|| "the server gave no answer".into())
@@ -611,7 +725,7 @@ mod tests {
 
     #[test]
     fn a_file_action_names_one_file_and_needs_a_real_folder() {
-        let cancel = CancelToken::new();
+        let (cancel, seen) = (CancelToken::new(), AtomicUsize::new(0));
         let base = std::env::temp_dir().canonicalize().unwrap();
         let base = base.join(format!("fc-act-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
@@ -626,7 +740,7 @@ mod tests {
         }
 
         for bad in ["//depot/...", "//depot/a*", "//depot/a#1", "a.txt", "-a"] {
-            let error = act(&config(1), &root, Action::Revert, bad, &cancel, None);
+            let error = act(&config(1), &root, Action::Revert, bad, &seen, &cancel, None);
             assert!(error.unwrap_err().contains("safely"), "{bad}");
         }
 
@@ -642,10 +756,11 @@ mod tests {
                 &root,
                 Action::Edit,
                 "//depot/a",
+                &seen,
                 &cancel,
                 None,
             );
-            assert!(error.unwrap_err().contains("fcc sync"));
+            assert!(error.unwrap_err().contains("get the newest"));
             server.join().unwrap();
         }
 
@@ -666,6 +781,7 @@ mod tests {
             &root,
             Action::Revert,
             "//depot/a",
+            &seen,
             &cancel,
             None,
         );
@@ -676,6 +792,63 @@ mod tests {
         );
         server.join().unwrap();
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn a_sync_says_what_it_did_and_what_it_kept() {
+        let cancel = CancelToken::new();
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("mine"), "work").unwrap();
+        let root = base.to_str().unwrap();
+        let sync = |port, path: &str| {
+            let seen = AtomicUsize::new(0);
+            let said = act(&config(port), root, Action::Sync, path, &seen, &cancel, None);
+            (said, seen.into_inner())
+        };
+        for bad in ["//depot/.../a", "//depot/*", "//depot/a#1", "...", "-f"] {
+            assert!(sync(1, bad).0.unwrap_err().contains("safely"), "{bad}");
+        }
+
+        let (port, server) = serve(vec![|command, stream| {
+            assert_eq!(command.func(), Some("user-sync"));
+            assert_eq!(command.args(), [&b"//depot/..."[..]]);
+            let root = std::env::temp_dir().canonicalize().unwrap();
+            let root = root.join(format!("fc-sync-{}", std::process::id()));
+            for name in ["new", "mine"] {
+                let path = root.join(name);
+                say(stream, "318773594", "//depot/x#2 - refreshing x");
+                let open = [
+                    ("path", path.to_str().unwrap()),
+                    ("handle", "sync"),
+                    ("haveDigest", ""),
+                    ("func", "client-OpenFile"),
+                ];
+                send(stream, &open);
+                for func in ["client-WriteFile", "client-CloseFile"] {
+                    let data = if func == "client-WriteFile" { "text" } else { "" };
+                    send(stream, &[("data", data), ("handle", "sync"), ("func", func)]);
+                }
+            }
+            say(stream, "318773589", "//depot/y#3 - deleted as y");
+            say(stream, "402659753", "//depot/z#4 - is opened and not being changed");
+        }]);
+        let (said, seen) = sync(port, "//depot/...");
+        let said = said.unwrap_err();
+        assert!(said.contains("mine has local changes"), "{said}");
+        let did = " · 1 file updated, 1 file removed, 1 file open, to be resolved";
+        assert!(said.ends_with(did) && seen == 2, "{said}");
+        assert_eq!(std::fs::read(base.join("new")).unwrap(), b"text");
+        assert_eq!(std::fs::read(base.join("mine")).unwrap(), b"work");
+        server.join().unwrap();
+
+        let (port, server) = serve(vec![|_, stream| {
+            say(stream, "554768772", "File(s) up-to-date.");
+        }]);
+        assert_eq!(sync(port, "//depot/a").0.unwrap(), "File(s) up-to-date.");
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
