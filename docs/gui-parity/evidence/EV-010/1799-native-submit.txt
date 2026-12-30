@@ -1,0 +1,39 @@
+EV-010 1799 — Fork #83 and #84 at 3c71766
+
+The native window submits a changelist from the list of open files. The server no
+longer drops a shelf when its changelist is submitted.
+
+Window, driven by keyboard in an off-screen desktop against a live local server,
+release binaries. The server's changes and open files were read after each step:
+
+Enter in the description     asks "Submit 1 file of Default changelist?"
+Confirm submit, first time   asks before using the workspace folder
+Allow this folder            "Change 2 submitted."
+A file opened elsewhere      "Other files are open by now. Nothing submitted";
+between question and answer  the new list is shown, the description is kept
+4000 files, Escape           "Stopped; nothing submitted"; all 4000 still open
+  submitted again            "Change 4 submitted."; no description entered, the
+                             changelist kept its own
+Changelist with a shelf      refused, the shelf is still there
+Local file missing           "cannot read …/e: No such file or directory";
+                             nothing submitted; works once the file is back
+
+Shelf, with fcc: a file was shelved, changed again and submitted with its
+changelist.
+  before                     submitted; the shelf was gone without a word and its
+                             content in no revision
+  after                      refused with the command that deletes the shelf;
+                             shelf and open file stay
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1746 passed, 2 ignored. Server 874, client 306, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 38 passed. After the shared suites ran, only a
+button state and a label of the native window changed; the GPUI tests and the
+window run above are from the final code.
+
+Limits: whole changelists only, a description of one line, no jobs, no resolve.
+At most 5000 open files in all. A file opened in the moment between the check and
+the submit still goes along. A move split over two changelists is submitted by
+halves, as before (#85). Not tried: a real mouse, a screen reader, macOS or
+Windows window, replicas, the reference client, reference parity suites.
