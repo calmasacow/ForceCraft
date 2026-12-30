@@ -5025,3 +5025,4 @@ ships in both 17-entry release archives.
 | [`1803-native-shelves.txt`](1803-native-shelves.txt) | fork #97 | The native window shelves, unshelves and deletes shelves, and asks before a shelf is lost. |
 | [`1804-open-in-changelist.txt`](1804-open-in-changelist.txt) | fork #98 | Files open in the changelist that `-c` names; a changelist that cannot take them is refused. |
 | [`1805-native-changelists.txt`](1805-native-changelists.txt) | fork #101, #102 | The native window creates, describes, fills and deletes changelists; one with a shelf is not deleted. |
+| [`1806-native-rename.txt`](1806-native-rename.txt) | fork #104, #105, #107 | The native window renames open files; moves are checked on disk first; a file is open once however it is spelled. |

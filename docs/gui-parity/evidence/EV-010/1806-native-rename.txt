@@ -1,0 +1,44 @@
+EV-010 1806 — Fork #104 #105 #107 at 34ea6e1
+
+The native window renames and moves an open file. Release build on a private
+display, driven by keyboard against a live local server; a script answered the
+desktop portal in place of the dialog. src/m is open with a local edit, and
+"new" is a file the server does not know.
+
+  dialog answer     result
+  closed            "Not moved"; the dialog had opened in src with the name m
+  the name "new"    refused before the server was asked; m still open for edit,
+                    "new" untouched
+  "docs/n 1"        moved with its edit; m is open for move/delete, the new name
+                    for move/add; "new" untouched
+
+fcc move, before (341b1ff) and after. a is open for edit:
+
+  case                          before                        after
+  x exists, not in the depot    move recorded, file left     refused, a still open
+                                behind, exit 1               for edit
+  a is gone from the disk       same                         same
+  move a b/x, b is a file       same                         same
+  move a a                      a becomes a lone move/add    refused
+  target folder not writable    recorded, file left behind   unchanged, as before
+
+One file under two spellings, before and after:
+
+  edit b; move ./b ./y          b stays open for edit        b is open for
+                                next to the new name         move/delete
+  edit ./a; edit a              open twice                   open once
+  add ./n; add n                opened twice                 second one refused
+
+A server test tries all pairs of a, ./a, sub/../a, //wsa/a and //depot/a. The
+fault was found in the window run above, whose first try left m open for edit.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1756 passed, 2 ignored. Server 881, client 309, egui 566.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 42 passed.
+
+Limits: files must be open first, one at a time. A file that was moved cannot
+get its old name back; revert does that. fcc move with depot paths still leaves
+the workspace file behind (#106). Opens that an older server stored under a
+second spelling stay until they are reverted or submitted.
+Not tried: choosing a name by hand in the dialog, a mouse, another disk, the
+reference client, replicas, the reference parity suites, macOS, a Windows window.
