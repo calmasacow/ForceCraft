@@ -3572,6 +3572,8 @@ struct Submit {
     committed: bool,  // whether dm-CommitSubmit has already been applied
     reopen: bool,     // `submit -r`: reopen the files after committing
     mod_times: HashMap<String, i64>, // depot path -> client-reported modtime
+    /// Files this submit deletes, by local path: what the copy on disk is.
+    deleted: HashMap<String, Option<String>>,
 }
 
 /// An in-progress `p4 shelve` transfer.
@@ -3623,6 +3625,18 @@ impl Drop for ArchiveSource {
 }
 
 impl ContentSnapshot {
+    /// What the newest revision holds. A deletion keeps it, as others read it.
+    fn of_head(st: &State, depot: &str) -> Self {
+        st.files.get(depot).map_or_else(Self::empty, |rec| {
+            Self::from_parts(
+                rec.content.clone(),
+                rec.content_id.clone(),
+                rec.content_size,
+                rec.content_digest.clone(),
+            )
+        })
+    }
+
     fn empty() -> Self {
         Self {
             content: Vec::new(),
@@ -4514,7 +4528,7 @@ fn submitted_sizes_from(
                 .get(&open_key(client, local))
                 .map(|opened| opened.action.as_str())
                 .unwrap_or("add");
-            let size = if action == "delete" || st.undo_delete.contains(depot) {
+            let size = if deletes_file(action) || st.undo_delete.contains(depot) {
                 0
             } else if let Some(size) = sizes.get(depot) {
                 *size
@@ -4580,7 +4594,7 @@ fn quota_sizes_with_expansion(
             .get(&open_key(client, local))
             .map(|opened| opened.action.as_str())
             .unwrap_or("add");
-        if action == "delete" || st.undo_delete.contains(depot) || entry.1 == 0 {
+        if deletes_file(action) || st.undo_delete.contains(depot) || entry.1 == 0 {
             continue;
         }
         let kind = submit_effective_type(st, client, local, depot);
@@ -7267,18 +7281,29 @@ struct SyncDelete {
 }
 
 /// Ask the client whether its copy still is what the last sync put there.
-fn send_sync_delete_check(stream: &mut impl Write, local: &str, digest: &str) -> std::io::Result<()> {
+fn send_copy_check(stream: &mut impl Write, handle: &str, local: &str, digest: &str) -> std::io::Result<()> {
     let token = new_token();
     let mut check = Message::new();
     check
         .put("func2", token.as_str())
         .put("path", local)
         .put("type", "000")
-        .put("handle", "sync")
+        .put("handle", handle)
         .put("digest", digest)
         .put("confirm", "server-ReleaseFile")
         .put("func", "client-CheckFile");
     send(stream, &check)
+}
+
+/// Count a deleted file as sent. Its local copy may be gone, so it is never read.
+fn send_deleted_file_ack(stream: &mut impl Write, handle: &str) -> std::io::Result<()> {
+    let token = new_token();
+    let mut ack = Message::new();
+    ack.put("func2", token.as_str())
+        .put("handle", handle)
+        .put("confirm", "dm-SubmitFile")
+        .put("func", "client-Ack");
+    send(stream, &ack)
 }
 
 /// The digest of what a sync of `rev` put into the workspace, so the client can
@@ -19124,7 +19149,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                             let had = have_rev.get(&hk).copied().unwrap_or(0);
                             let digest = synced_digest(state, root, rec, &depot, had, wire_charset);
-                            send_sync_delete_check(&mut stream, &local, &digest)?;
+                            send_copy_check(&mut stream, "sync", &local, &digest)?;
                             let stale = rec.revisions.iter().any(|r| r.rev == had && deletes_file(&r.action))
                                 || (had == rec.head_rev && deletes_file(&rec.head_action));
                             sync_deletes.insert(
@@ -19512,7 +19537,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                             let had = base_rev;
                             let digest = synced_digest(state, root, &rec, &depot, had, wire_charset);
-                            send_sync_delete_check(&mut stream, &local, &digest)?;
+                            send_copy_check(&mut stream, "sync", &local, &digest)?;
                             let stale = rec.revisions.iter().any(|r| r.rev == had && deletes_file(&r.action))
                                 || (had == rec.head_rev && deletes_file(&rec.head_action));
                             sync_deletes.insert(
@@ -19681,7 +19706,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let (tracked, open_action) = {
                         let st = state.write_ok();
                         (
-                            stored_get(&st.files, &depot).is_some(),
+                            stored_get(&st.files, &depot).is_some_and(|rec| {
+                                !deletes_file(&rec.head_action)
+                                    || (case_insensitive() && !st.files.contains_key(&depot))
+                            }),
                             st.opened
                                 .values()
                                 .find(|opened| {
@@ -19780,11 +19808,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
+                    let work_rev = {
+                        let st = state.read_ok();
+                        format!("#{}", st.files.get(&depot).map_or(1, |rec| rec.head_rev + 1))
+                    };
                     send_message_line(
                         &mut stream,
                         "318773544",
                         "%depotFile%%workRev% - opened for %action%",
-                        &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
+                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", "add")],
                     )?;
                     if preview {
                         continue;
@@ -20092,7 +20124,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // the source itself is the one allowed exception.
                 let target_collision = {
                     let st = state.read_ok();
+                    let live = st
+                        .files
+                        .get(&to_depot)
+                        .is_some_and(|rec| !deletes_file(&rec.head_action));
                     case_variant_key(&st.files, &to_depot)
+                        .or_else(|| live.then(|| to_depot.clone()))
                         .filter(|stored| !names_equal(stored, &from_depot))
                 };
                 if let Some(stored) = target_collision {
@@ -20427,6 +20464,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "server-ReleaseFile" => {
                 let path = msg.get_str("path").unwrap_or_default().to_string();
+                if let Some(copy) = submit.as_mut().and_then(|s| s.deleted.get_mut(&path)) {
+                    *copy = msg.get_str("status").map(str::to_string);
+                    send_deleted_file_ack(&mut stream, "submit")?;
+                    continue;
+                }
                 if let Some(mut gone) = sync_deletes.remove(&path) {
                     let status = msg.get_str("status").unwrap_or_default();
                     let missing = status == "missing";
@@ -20437,7 +20479,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let mut delete = Message::new();
                         delete.put("path", path.as_str()).put("func", "client-DeleteFile");
                         send(&mut stream, &delete)?;
-                        send_sync_delete_check(&mut stream, &path, &gone.digest)?;
+                        send_copy_check(&mut stream, "sync", &path, &gone.digest)?;
                         gone.asked = true;
                         sync_deletes.insert(path, gone);
                         continue;
@@ -21487,6 +21529,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "%action% %depotFile%%depotRev%",
                         &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", "#1")],
                     )?;
+                    if deletes_file(&of.action) {
+                        send_deleted_file_ack(&mut stream, "shelve")?;
+                        files.push((of.depot_file.clone(), of.local_file.clone()));
+                        continue;
+                    }
                     let token = new_token();
                     let binary = wire_binary_type(&of.file_type);
                     file_types.insert(of.depot_file.clone(), binary);
@@ -23961,7 +24008,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut plan: Vec<(String, String, ContentSnapshot, String)> = Vec::new();
                 for (depot, rec) in &files {
                     let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
-                    if rec.head_action == "delete" && !force {
+                    if deletes_file(&rec.head_action) && !force {
                         continue;
                     }
                     plan.push((
@@ -29245,6 +29292,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         })
                         .collect()
                 };
+                let mut deleted = HashMap::new();
                 for of in &opened {
                     let depot_rev = format!("#{}", next_revs.get(&of.depot_file).copied().unwrap_or(1));
                     send_message_line(
@@ -29253,6 +29301,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "%action% %depotFile%%depotRev%",
                         &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", &depot_rev)],
                     )?;
+                    let undo_delete = state.read_ok().undo_delete.contains(&of.depot_file);
+                    if deletes_file(&of.action) || undo_delete {
+                        let (rec, had) = {
+                            let st = state.read_ok();
+                            let hk = have_key(&client, &of.depot_file);
+                            (st.files.get(&of.depot_file).cloned(), st.have_rev.get(&hk).copied())
+                        };
+                        let digest = rec.map_or_else(String::new, |rec| {
+                            let had = had.unwrap_or(0);
+                            synced_digest(state, root, &rec, &of.depot_file, had, wire_charset)
+                        });
+                        send_copy_check(&mut stream, "submit", &of.local_file, &digest)?;
+                        deleted.insert(of.local_file.clone(), None);
+                        files.push((of.depot_file.clone(), of.local_file.clone()));
+                        continue;
+                    }
                     let token = new_token();
                     let binary = wire_binary_type(&of.file_type);
                     file_types.insert(of.depot_file.clone(), binary);
@@ -29293,6 +29357,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     committed: false,
                     reopen,
                     mod_times: HashMap::new(),
+                    deleted,
                 });
             }
 
@@ -29561,6 +29626,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     .unwrap_or_else(|| "edit".to_string());
                                 let snapshot = match spools.remove(depot) {
                                     Some(spool) => spool.commit(root)?,
+                                    None if deletes_file(&action) => ContentSnapshot::of_head(&st, depot),
                                     None => ContentSnapshot::empty(),
                                 };
                                 shelved.push(ShelvedFile {
@@ -29699,6 +29765,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let desc = s.desc.clone();
                     let files = s.files.clone();
                     let mod_times = s.mod_times.clone();
+                    let deleted = std::mem::take(&mut s.deleted);
                     let mut spools = std::mem::take(&mut s.spools);
                     let reopen = s.reopen;
                     // Publish spooled blobs before taking the state write lock:
@@ -29831,9 +29898,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ContentSnapshot::from_blob(root, blob)
                             } else if let Some(snapshot) = committed_spools.remove(depot) {
                                 snapshot
+                            } else if deletes_file(&action) {
+                                ContentSnapshot::of_head(&st, depot)
                             } else {
                                 ContentSnapshot::empty()
                             };
+                            let deletes = deletes_file(&action);
                             let mut ftype = opened
                                 .as_ref()
                                 .map(|o| o.file_type.clone())
@@ -29870,16 +29940,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .unwrap_or(1);
                             // Keyword expansion runs on the submitted bytes so
                             // every later sync returns the same expanded body.
-                            let snapshot = keyword_expand_snapshot(
-                                root,
-                                snapshot,
-                                &effective_type,
-                                depot,
-                                next_rev,
-                                change,
-                                &user,
-                                now,
-                            )?;
+                            let snapshot = match deletes {
+                                true => snapshot,
+                                false => keyword_expand_snapshot(
+                                    root,
+                                    snapshot,
+                                    &effective_type,
+                                    depot,
+                                    next_rev,
+                                    change,
+                                    &user,
+                                    now,
+                                )?,
+                            };
                             let mod_time = if filetype_preserves_modtime(&effective_type) {
                                 mod_times.get(depot).copied().unwrap_or(now)
                             } else {
@@ -29964,9 +30037,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             st.resolves.remove(&resolve_key(&client, depot));
                             let head_rev = st.files.get(depot).map(|r| r.head_rev).unwrap_or(1);
                             let hk = have_key(&client, depot);
-                            st.have.insert(hk.clone(), local.clone());
-                            st.have_rev.insert(hk, head_rev);
-                            if reopen {
+                            // A copy out of reach keeps its row; a sync there removes it.
+                            let kept = deleted.get(local).and_then(|c| c.as_deref()) == Some("unreadable");
+                            if !deletes {
+                                st.have.insert(hk.clone(), local.clone());
+                                st.have_rev.insert(hk, head_rev);
+                            } else if !kept {
+                                st.have.remove(&hk);
+                                st.have_rev.remove(&hk);
+                            }
+                            if reopen && !deletes {
                                 let ftype = st
                                     .files
                                     .get(depot)
@@ -30054,6 +30134,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     hosted_index_ingest_committed(root, state, &files);
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
+                    for (path, _) in deleted.iter().filter(|(_, c)| c.as_deref() == Some("same")) {
+                        let mut delete = Message::new();
+                        delete.put("path", path.as_str()).put("func", "client-DeleteFile");
+                        send(&mut stream, &delete)?;
+                    }
                     let change_str = format!("Change {}", change);
                     send_message_line(&mut stream, "285219966", "%change% submitted.", &[("change", &change_str)])?;
                     fseq += 1;
@@ -42555,6 +42640,67 @@ mod stream_creation_tests {
             assert_eq!(st.have.contains_key(&hk), left.is_some(), "{case}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A deleted file is never uploaded: its copy may be gone already.
+    #[test]
+    fn submit_deletes_without_reading_the_file() {
+        // The copy on disk, whether it is removed, and whether the row stays.
+        for (action, copy, removed, row) in [
+            ("delete", "missing", false, false),
+            ("move/delete", "missing", false, false),
+            ("delete", "same", true, false),
+            ("delete", "modified", false, false),
+            ("delete", "unreadable", false, true),
+        ] {
+            let case = format!("{action} {copy}");
+            let (root, state, ws) = case_workspace("submit-delete");
+            let depot = "//depot/x.txt".to_string();
+            seed_source_file(&root, &state, &depot, b"one\n", "add");
+            let hk = have_key("wsa", &depot);
+            let local = format!("{ws}/x.txt");
+            {
+                let mut st = state.write_ok();
+                st.have.insert(hk.clone(), local.clone());
+                st.have_rev.insert(hk.clone(), 1);
+                st.opened.open(OpenedFile {
+                    epoch: 0,
+                    depot_file: depot.clone(),
+                    action: action.to_string(),
+                    local_file: local.clone(),
+                    change: 0,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+            let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+            answer.put("path", local.as_str()).put("status", copy);
+            let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+            sent.put("handle", "submit");
+            let submit = cwd_args("user-submit", &ws, &["-d", "x"]);
+            let commit = cwd_args("dm-CommitSubmit", &ws, &[]);
+            let frames = run(&root, &state, &[submit, answer, sent, commit]);
+            let got = |func: &str| frames.iter().any(|f| f.func() == Some(func));
+            assert!(!got("client-SendFile"), "{case}");
+            assert_eq!(got("client-DeleteFile"), removed, "{case}");
+            {
+                let st = state.read_ok();
+                let file = &st.files[&depot];
+                assert_eq!((file.head_rev, file.head_action.as_str()), (2, action), "{case}");
+                assert_eq!(file.content_digest, file.revisions[0].content_digest, "{case}");
+                assert_eq!(st.have_rev.contains_key(&hk), row, "{case}");
+                assert!(st.opened.is_empty(), "{case}");
+            }
+            // The path is free again, and a move may not land on a live file.
+            let add = run(&root, &state, &[cwd_args("user-add", &ws, &["//depot/x.txt"])]);
+            assert!(!has_fmt(&add, "can't add"), "{case}");
+            assert_eq!(state.read_ok().opened.values().next().unwrap().action, "add", "{case}");
+            seed_source_file(&root, &state, "//depot/y.txt", b"two\n", "add");
+            let onto = cwd_args("user-move", &ws, &["//depot/x.txt", "//depot/y.txt"]);
+            assert!(has_fmt(&run(&root, &state, &[onto]), "can't move"), "{case}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// The same folder path on two machines is two workspaces.
