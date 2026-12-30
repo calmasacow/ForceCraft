@@ -3,10 +3,13 @@
 //! `cfg.client` names the workspace: the server stores a save under the
 //! connection's workspace, whatever the form says. It neither checks the view
 //! nor notices that the workspace changed meanwhile, so both happen here.
+//!
+//! Also checks out and reverts single files of that workspace.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
 use crate::ui::Ui;
+use std::path::Path;
 
 /// The editable fields. Everything else keeps its bytes from `source`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,10 +233,11 @@ impl Ui for Reply {
     }
 }
 
-/// Runs `user-client`. A write that breaks off after the connection stood may
+/// Runs one command. A write that breaks off after the connection stood may
 /// have been carried out, and the error says so.
 fn run(
     cfg: &Config,
+    func: &str,
     args: &[&str],
     write: bool,
     cancel: &CancelToken,
@@ -244,15 +248,22 @@ fn run(
     let session =
         Session::open_with_proxy_and_cancel_report(cfg, &mut reply, Some(cancel.clone()), proxy)
             .map_err(RunFailure::message)?;
-    let result = session.run_cancellable("user-client", &args);
+    let result = session.run_cancellable(func, &args);
     let unknown = |error: String| match write {
         true => format!("{error}. The server may already have done it; look before trying again"),
         false => error,
     };
     match result {
-        Ok(outcome) if outcome.error => Err(reply
-            .refused
-            .unwrap_or_else(|| "the server refused the request".into())),
+        Ok(outcome) if outcome.error => {
+            let refused = reply
+                .refused
+                .unwrap_or_else(|| "the server refused the request".into());
+            // Part of it may have been done before something failed.
+            Err(match reply.said.filter(|_| write) {
+                Some(said) => format!("{refused} · {said}"),
+                None => refused,
+            })
+        }
         // An answered write is done, even if a cancel came in late.
         Ok(_) if !write && cancel.is_cancelled() => Err(net::cancelled_message()),
         Ok(outcome) => Ok((outcome, reply.said)),
@@ -267,7 +278,14 @@ pub fn read(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Spec, String> {
-    let (outcome, _) = run(cfg, &["-o", &cfg.client], false, cancel, proxy)?;
+    let (outcome, _) = run(
+        cfg,
+        "user-client",
+        &["-o", &cfg.client],
+        false,
+        cancel,
+        proxy,
+    )?;
     let text = outcome.spec.ok_or("the server sent no workspace form")?;
     Spec::parse(&text, &cfg.client)
 }
@@ -292,7 +310,7 @@ pub fn save(
     }
     let mut cfg = cfg.clone();
     cfg.input_spec = Some(spec.render());
-    let (_, said) = run(&cfg, &["-i"], true, cancel, proxy)?;
+    let (_, said) = run(&cfg, "user-client", &["-i"], true, cancel, proxy)?;
     Ok(said.unwrap_or_else(|| format!("Client {} saved.", cfg.client)))
 }
 
@@ -303,8 +321,107 @@ pub fn delete(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
-    let (_, said) = run(cfg, &["-d", &cfg.client], true, cancel, proxy)?;
+    let (_, said) = run(
+        cfg,
+        "user-client",
+        &["-d", &cfg.client],
+        true,
+        cancel,
+        proxy,
+    )?;
     Ok(said.unwrap_or_else(|| format!("Client {} deleted.", cfg.client)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Opens a file for edit and makes the local copy writable.
+    Edit,
+    /// Gives up the open file and puts the submitted text back.
+    Revert,
+}
+
+/// The workspace folder, if a program on this computer may change files in it.
+///
+/// The server names the folder. Ask the user before trusting it: a hostile
+/// server could otherwise point at any folder that passes these checks.
+pub fn local_root(spec: &Spec, host: &str) -> Result<String, String> {
+    if !spec.exists {
+        return Err("This workspace is not saved yet; create it first".into());
+    }
+    if !spec.host.is_empty() && !spec.host.eq_ignore_ascii_case(host) {
+        return Err(format!("This workspace belongs to computer {}", spec.host));
+    }
+    let root = spec.root.trim();
+    let folder = Path::new(root);
+    let real = match folder.canonicalize() {
+        Ok(real) if folder.is_absolute() && real.is_dir() => real,
+        _ => {
+            let root = crate::query::display(root);
+            return Err(format!(
+                "The workspace folder {root} is not on this computer"
+            ));
+        }
+    };
+    let home = net::home_file("").canonicalize();
+    if real.parent().is_none() || home.is_ok_and(|home| home.starts_with(&real)) {
+        return Err(format!(
+            "The workspace folder {root} holds more than a workspace; use fcc for its files"
+        ));
+    }
+    Ok(root.to_string())
+}
+
+/// Runs `action` on one file, named by its full depot path. Only files below
+/// `root`, which came from [`local_root`], can change. Never tries twice.
+/// Returns the server's answer.
+pub fn act(
+    cfg: &Config,
+    root: &str,
+    action: Action,
+    path: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    // These would name other files than the one the user looked at.
+    if !path.starts_with("//")
+        || path.contains("...")
+        || path.contains(|c: char| {
+            matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER) || c.is_control()
+        })
+    {
+        return Err("This name cannot be requested safely; use fcc".into());
+    }
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let func = match action {
+        Action::Edit => {
+            // The server also opens a file that was never fetched, or an old
+            // copy, whose submit would then undo the newer revisions.
+            let mut current = false;
+            crate::query::records(
+                &cfg,
+                "user-fstat",
+                &[path],
+                "depotFile",
+                1,
+                cancel,
+                proxy,
+                &mut |record| {
+                    let have = record["haveRev"].as_str();
+                    current = have.is_some() && have == record["headRev"].as_str();
+                },
+            )?;
+            if !current {
+                return Err(format!(
+                    "Your workspace does not have the newest {path}; run fcc sync first"
+                ));
+            }
+            "user-edit"
+        }
+        Action::Revert => "user-revert",
+    };
+    let (_, said) = run(&cfg, func, &[path], true, cancel, proxy)?;
+    said.ok_or_else(|| "the server gave no answer".into())
 }
 
 #[cfg(test)]
@@ -422,7 +539,6 @@ mod tests {
                 decode(&mut stream).unwrap().unwrap();
                 send(&mut stream, &[("func", "protocol")]);
                 let command = decode(&mut stream).unwrap().unwrap();
-                assert_eq!(command.func(), Some("user-client"));
                 assert_eq!(command.get_str("client"), Some("ws"));
                 step(&command, &mut stream);
                 send(&mut stream, &[("func", "release")]);
@@ -433,11 +549,13 @@ mod tests {
     }
 
     fn stored(command: &Message, stream: &mut TcpStream) {
+        assert_eq!(command.func(), Some("user-client"));
         assert_eq!(command.args(), [&b"-o"[..], b"ws"]);
         send(stream, &[("data", STORED), ("func", "client-OutputData")]);
     }
 
     fn ask_for_form(command: &Message, stream: &mut TcpStream) -> String {
+        assert_eq!(command.func(), Some("user-client"));
         assert_eq!(command.args(), [&b"-i"[..]]);
         send(
             stream,
@@ -483,6 +601,81 @@ mod tests {
         let error = save(&cfg, &spec, &cancel, None).unwrap_err();
         assert!(error.contains("Nothing saved"), "{error}");
         server.join().unwrap();
+    }
+
+    fn fstat(stream: &mut TcpStream, revs: &[(&str, &str)]) {
+        let mut fields = vec![("depotFile", "//depot/a"), ("func", "client-FstatInfo")];
+        fields.extend(revs);
+        send(stream, &fields);
+    }
+
+    #[test]
+    fn a_file_action_names_one_file_and_needs_a_real_folder() {
+        let cancel = CancelToken::new();
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-act-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let mut spec = Spec::parse(STORED, "ws").unwrap();
+        spec.root = base.to_str().unwrap().into();
+        let root = local_root(&spec, "PC").unwrap();
+        assert!(local_root(&spec, "laptop").is_err());
+        let home = net::home_file("");
+        for bad in ["", ".", "/", "/nonexistent/fc", home.to_str().unwrap()] {
+            spec.root = bad.into();
+            assert!(local_root(&spec, "pc").is_err(), "{bad:?}");
+        }
+
+        for bad in ["//depot/...", "//depot/a*", "//depot/a#1", "a.txt", "-a"] {
+            let error = act(&config(1), &root, Action::Revert, bad, &cancel, None);
+            assert!(error.unwrap_err().contains("safely"), "{bad}");
+        }
+
+        // Never fetched, or an old copy: the file is never opened.
+        let steps: [Step; 2] = [
+            |_, stream| fstat(stream, &[("headRev", "2")]),
+            |_, stream| fstat(stream, &[("headRev", "2"), ("haveRev", "1")]),
+        ];
+        for step in steps {
+            let (port, server) = serve(vec![step]);
+            let error = act(
+                &config(port),
+                &root,
+                Action::Edit,
+                "//depot/a",
+                &cancel,
+                None,
+            );
+            assert!(error.unwrap_err().contains("fcc sync"));
+            server.join().unwrap();
+        }
+
+        // The server did its part, but wants to write outside the folder.
+        let (port, server) = serve(vec![|command, stream| {
+            assert_eq!(command.func(), Some("user-revert"));
+            assert_eq!(command.args(), [&b"//depot/a"[..]]);
+            say(stream, "318773544", "//depot/a#1 - was edit, reverted");
+            let open = [
+                ("path", "/etc/passwd"),
+                ("handle", "h"),
+                ("func", "client-OpenFile"),
+            ];
+            send(stream, &open);
+        }]);
+        let error = act(
+            &config(port),
+            &root,
+            Action::Revert,
+            "//depot/a",
+            &cancel,
+            None,
+        );
+        let error = error.unwrap_err();
+        assert!(
+            error.contains("refusing") && error.contains("reverted"),
+            "{error}"
+        );
+        server.join().unwrap();
+        std::fs::remove_dir(&base).unwrap();
     }
 
     #[test]

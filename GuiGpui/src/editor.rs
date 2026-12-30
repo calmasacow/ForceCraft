@@ -1,5 +1,6 @@
 //! The panel that creates, changes and deletes one workspace.
 
+use crate::act::Ask;
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::shell::{button, labelled, Connection};
 use crate::{Browser, Found, BORDER, MUTED, PANEL};
@@ -11,6 +12,9 @@ use gpui::{div, prelude::*, rgb, App, Context, Div, Entity, Role, Stateful, Wind
 /// ponytail: every line is its own input and all are laid out. Use a
 /// virtualized list or a multi-line input to lift this.
 const MAX_LINES: usize = 200;
+
+const WAITING: &str =
+    "The server has not answered yet. Close the window again to stop waiting";
 
 /// What a second press of the same button will do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,11 +230,16 @@ impl Browser {
 
     /// Asked before the window closes. A second attempt always succeeds.
     pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.acting && self.ask != Some(Ask::Close) {
+            self.ask = Some(Ask::Close);
+            self.say(WAITING, cx);
+            return false;
+        }
         let Some(editor) = &self.editor else {
             return true;
         };
         let question = match editor.writing {
-            true => "The server has not answered yet. Close the window again to stop waiting",
+            true => WAITING,
             false if editor.changed => "Changes are not saved. Close the window again to drop them",
             false => return true,
         };
@@ -297,7 +306,7 @@ impl Browser {
 
     /// True while a write runs: an edit elsewhere must not cut it off.
     pub fn writing(&self) -> bool {
-        self.editor.as_ref().is_some_and(|editor| editor.writing)
+        self.acting || self.editor.as_ref().is_some_and(|editor| editor.writing)
     }
 }
 

@@ -5,6 +5,7 @@
 //! Connection settings come from the same environment and settings files as
 //! `fcc`. Nothing is sent until the user asks for a listing.
 
+mod act;
 mod editor;
 mod history;
 mod path_input;
@@ -100,6 +101,12 @@ struct Browser {
     /// The chosen row, which Enter shows below the list.
     cursor: usize,
     files: FocusHandle,
+    /// What the next press of the button below the list does.
+    ask: Option<act::Ask>,
+    /// The workspace folder the user let this window change.
+    allowed: Option<(Connection, String)>,
+    /// A file action is under way.
+    acting: bool,
     /// Text of a listed file. It goes when the rows go.
     preview: Option<preview::Preview>,
     focus: FocusHandle,
@@ -151,6 +158,9 @@ impl Browser {
             scroll: UniformListScrollHandle::new(),
             cursor: 0,
             files: cx.focus_handle().tab_stop(true),
+            ask: None,
+            allowed: None,
+            acting: false,
             preview: None,
             focus,
         }
@@ -235,6 +245,7 @@ impl Browser {
     fn clear_rows(&mut self) {
         self.listing = Listing::default();
         self.cursor = 0;
+        self.ask = None;
         self.preview = None;
     }
 
@@ -249,6 +260,7 @@ impl Browser {
         let cancel = CancelToken::new();
         self.running = Some(cancel.clone());
         self.stale = None;
+        self.ask = None;
         self.failed = false;
         self.status = status.into();
         cx.notify();
@@ -407,6 +419,7 @@ impl Browser {
 
     fn scroll_to(&mut self, ix: usize, strategy: ScrollStrategy, cx: &mut Context<Self>) {
         self.cursor = ix.min(self.listing.rows.len().saturating_sub(1));
+        self.ask = None;
         self.scroll.scroll_to_item_strict(self.cursor, strategy);
         cx.notify();
     }
@@ -504,6 +517,7 @@ impl Browser {
                 );
                 s.child(preview::files(list, self, cx))
             })
+            .child(act::bar(self, cx))
             .children(self.preview.as_ref().map(|p| preview::render(p, cx)))
     }
 
@@ -579,7 +593,12 @@ fn cells([path, rest @ ..]: [SharedString; 5]) -> Div {
 }
 
 impl Render for Browser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Whatever had the keyboard is gone, such as the text of a file whose
+        // list was loaded again. Without this no key would work any more.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         div()
             .id("browser")
             .role(Role::Application)
@@ -1094,6 +1113,7 @@ mod tests {
             // Asking again simply uses a new connection.
             Box::new(move |_, stream| text(stream, "whole")),
             list(),
+            list(),
         ]);
         cx.update(bind_keys);
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -1116,8 +1136,8 @@ mod tests {
             "{tree}"
         );
 
-        // The close button comes first, then the text.
-        cx.simulate_keystrokes("tab tab end");
+        // The file action and the close button come first, then the text.
+        cx.simulate_keystrokes("tab tab tab end");
         assert!(cx.debug_bounds("line-499").is_some() && cx.debug_bounds("line-0").is_none());
         assert!(cx.debug_bounds("row-2").is_some());
         cx.simulate_keystrokes("home down");
@@ -1142,6 +1162,10 @@ mod tests {
                 );
             });
         }
+        // The text has the keyboard when the list is loaded again and it goes.
+        cx.simulate_keystrokes("tab tab tab ctrl-r");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert!(this.preview.is_none()));
         cx.simulate_keystrokes("ctrl-r");
         cx.run_until_parked();
         server.join().unwrap();
@@ -1241,6 +1265,136 @@ mod tests {
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/a#4 without your edits, 1 line");
         });
+    }
+
+    #[gpui::test]
+    fn files_are_checked_out_and_reverted_only_with_consent(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-act-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!(
+            "Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{}\n",
+            base.display()
+        );
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let act = |func: &'static str, code: &'static str, text: &'static str| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some(func));
+                assert_eq!(command.args(), [&b"//depot/7.txt"[..]]);
+                let said = [("code0", code), ("fmt0", text), ("func", "client-Message")];
+                send(stream, &message(&said));
+            })
+        };
+        let fstat = || -> Reply {
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-fstat"));
+                let fields = [
+                    ("depotFile", "//depot/7.txt"),
+                    ("headRev", "3"),
+                    ("haveRev", "3"),
+                    ("func", "client-FstatInfo"),
+                ];
+                send(stream, &message(&fields));
+            })
+        };
+        let list = || -> Reply { Box::new(|_, stream| send(stream, &file(7))) };
+        let (port, server) = serve_all(vec![
+            list(),
+            workspace(),
+            // Allowed: the folder is read again, then the file is opened.
+            workspace(),
+            fstat(),
+            act("user-edit", "318773544", "opened"),
+            list(),
+            // A refusal is shown as such, next to a fresh list.
+            workspace(),
+            fstat(),
+            act("user-edit", "805379477", "exclusive"),
+            list(),
+            workspace(),
+            act("user-revert", "318773544", "reverted"),
+            list(),
+            list(),
+            list(),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let press = |cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds("act").unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.starts_with(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+                assert_eq!(this.listing.rows.len(), 1);
+            });
+        };
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        press(cx);
+        says("The server says this workspace is in", false, cx);
+        press(cx);
+        says("opened", false, cx);
+        press(cx);
+        says("exclusive", true, cx);
+
+        // As in the list of open files. Moving away takes the question back.
+        let open = |view: &Entity<Browser>, action: &str, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |this, cx| {
+                let row = &mut this.listing.rows[0];
+                (row.kind, row.action) = (Kind::Open, action.into());
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        open(&view, "move/add", cx);
+        press(cx);
+        says("//depot/7.txt was moved", true, cx);
+        open(&view, "edit", cx);
+        press(cx);
+        says("Revert //depot/7.txt?", false, cx);
+        cx.simulate_keystrokes("home");
+        press(cx);
+        says("Revert //depot/7.txt?", false, cx);
+        press(cx);
+        says("reverted", false, cx);
+
+        // The button keeps the keyboard while the list is loaded again.
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert_eq!(this.status, "1 file"));
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        server.join().unwrap();
+        says("1 file", false, cx);
+
+        // Another workspace has not been allowed, and its rows are not shown.
+        view.update_in(cx, |this, window, cx| {
+            this.act(forcecraft_client::workspace::Action::Edit, "//depot/7.txt".into(), cx);
+            assert!(this.writing());
+            assert!(!this.may_close(cx) && this.may_close(cx));
+            let user = this.fields.user.clone();
+            user.update(cx, |user, cx| user.set_text("bob", window, cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && !this.writing() && this.listing.rows.is_empty());
+        });
+        std::fs::remove_dir(&base).unwrap();
     }
 
     #[gpui::test]

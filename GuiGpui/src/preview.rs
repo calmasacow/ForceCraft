@@ -81,6 +81,7 @@ fn lines(body: &[u8]) -> Result<(Vec<SharedString>, bool), &'static str> {
 impl Browser {
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.cursor = ix.min(self.listing.rows.len().saturating_sub(1));
+        self.ask = None;
         self.scroll
             .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
         cx.notify();
