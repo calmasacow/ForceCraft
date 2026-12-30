@@ -1481,6 +1481,109 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_name_is_asked_for_where_the_file_is(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-rename-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/a"), "work").unwrap();
+        let root = base.to_str().unwrap().to_string();
+        let workspace = || -> Reply {
+            let form = format!("Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{root}\n");
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let open = |rows: &'static [(&'static str, &'static str)]| -> Vec<Reply> {
+            vec![
+                Box::new(|_, _| ()),
+                Box::new(|_, _| ()),
+                Box::new(move |_, stream| {
+                    for (path, action) in rows {
+                        let fields = [
+                            ("depotFile", *path),
+                            ("action", *action),
+                            ("change", "default"),
+                            ("func", "client-FstatInfo"),
+                        ];
+                        send(stream, &message(&fields));
+                    }
+                }),
+            ]
+        };
+        let place = || -> Reply {
+            let local = format!("{root}/src/a");
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-fstat"));
+                let fields = [
+                    ("depotFile", "//depot/src/a"),
+                    ("clientFile", &*local),
+                    ("func", "client-FstatInfo"),
+                ];
+                send(stream, &message(&fields));
+            })
+        };
+        let mut replies = open(&[("//depot/gone", "delete"), ("//depot/src/a", "edit")]);
+        replies.extend([workspace(), workspace(), place()]);
+        // The dialog was closed, then opened again.
+        replies.extend([workspace(), place(), workspace(), place()]);
+        replies.push(Box::new(|command, stream| {
+            assert_eq!(command.func(), Some("user-move"));
+            assert_eq!(command.args(), [&b"./src/a"[..], b"./b"]);
+            let said = [
+                ("code0", "335550951"),
+                ("fmt0", "//depot/b#1 - moved from //depot/src/a#1"),
+                ("func", "client-Message"),
+            ];
+            send(stream, &message(&said));
+        }));
+        replies.extend(open(&[("//depot/b", "move/add")]));
+        let (port, server) = serve_all(replies);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        click("open-files", cx);
+        click("row-1", cx);
+        click("rename", cx);
+        says("Choose an open file that is not deleted", true, cx);
+        click("row-2", cx);
+        click("rename", cx);
+        says("Let this window change files there?", false, cx);
+        click("act", cx);
+        says("Choose the new name", false, cx);
+        let source = base.join("src");
+        cx.simulate_new_path_selection(|folder| {
+            assert_eq!(folder, source);
+            None
+        });
+        cx.run_until_parked();
+        says("Not moved", false, cx);
+        click("rename", cx);
+        cx.simulate_new_path_selection(|_| Some(base.join("b")));
+        cx.run_until_parked();
+        says("moved from //depot/src/a", false, cx);
+        server.join().unwrap();
+        assert_eq!(std::fs::read(base.join("b")).unwrap(), b"work");
+        assert!(!source.join("a").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
     fn a_shelf_is_replaced_or_deleted_only_after_a_question(cx: &mut TestAppContext) {
         use query::tests::{message, serve_all, Reply};
         let base = std::env::temp_dir().canonicalize().unwrap();

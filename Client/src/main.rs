@@ -13,6 +13,7 @@ use forcecraft_client::output::{self, Format, OutputOptions, Record};
 use forcecraft_client::session::{Config, PrintRange, Session};
 use forcecraft_client::ui::Ui;
 use forcecraft_client::utils;
+use forcecraft_client::workspace;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1131,6 +1132,17 @@ fn run_one(
     } else {
         None
     };
+    // A move the disk cannot follow is refused before the server records it.
+    let on_disk = |mv: &MoveCommand| {
+        !mv.preview && !mv.keep_local && !mv.from.starts_with("//") && !mv.to.starts_with("//")
+    };
+    if let Some(mv) = move_command.as_ref().filter(|mv| on_disk(mv)) {
+        let from = session_local_path(&base.cwd, &mv.from);
+        let to = session_local_path(&base.cwd, &mv.to);
+        workspace::check_move(&from, &to, mv.force).map_err(|error| {
+            format!("{error}. Nothing was moved; -f replaces a file, -k leaves the disk alone")
+        })?;
+    }
     // Send the operands plus the move options the server needs. Option values
     // such as a changelist number or filetype are never mistaken for paths.
     let mut server_args: Vec<String> = match &move_command {
@@ -1258,12 +1270,7 @@ fn run_one(
         // The server has created the move records. Mirror the reference CLI by
         // renaming the workspace file, except for previews, `-k` (server-side
         // rename only), server errors, and depot-only arguments.
-        if !outcome.error
-            && !mv.preview
-            && !mv.keep_local
-            && !mv.from.starts_with("//")
-            && !mv.to.starts_with("//")
-        {
+        if !outcome.error && on_disk(mv) {
             if let Err(error) = move_workspace_file(&cfg.cwd, mv) {
                 report_error(
                     opts.output,
@@ -2509,81 +2516,11 @@ fn session_local_path(cwd: &str, path: &str) -> PathBuf {
     }
 }
 
-/// True when a rename failed because source and destination live on different
-/// filesystems or volumes. Unix reports `EXDEV`; Windows reports
-/// `ERROR_NOT_SAME_DEVICE` (17).
-#[cfg(unix)]
-fn is_cross_device_rename(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(libc::EXDEV)
-}
-
-#[cfg(windows)]
-fn is_cross_device_rename(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(17)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_cross_device_rename(_error: &std::io::Error) -> bool {
-    false
-}
-
-/// Rename the workspace file after the server accepted a move. Cross-device
-/// renames are completed with copy+remove; the source is removed only after
-/// the copy succeeds.
+/// Rename the workspace file after the server accepted a move.
 fn move_workspace_file(cwd: &str, command: &MoveCommand) -> Result<(), String> {
     let from = session_local_path(cwd, &command.from);
     let to = session_local_path(cwd, &command.to);
-    if from == to {
-        return Ok(());
-    }
-    let metadata = std::fs::symlink_metadata(&from)
-        .map_err(|error| format!("source file not found: {} ({error})", from.display()))?;
-    if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
-        return Err(format!("source is not a file: {}", from.display()));
-    }
-    if to.exists() && !command.force {
-        return Err(format!(
-            "destination already exists: {} (use -f to replace it)",
-            to.display()
-        ));
-    }
-    if let Some(parent) = to.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("create {}: {error}", parent.display()))?;
-        }
-    }
-    match std::fs::rename(&from, &to) {
-        Ok(()) => Ok(()),
-        Err(error) if is_cross_device_rename(&error) => {
-            if to.exists() {
-                std::fs::remove_file(&to)
-                    .map_err(|error| format!("remove existing {}: {error}", to.display()))?;
-            }
-            let permissions = metadata.permissions();
-            std::fs::copy(&from, &to).map_err(|error| {
-                format!(
-                    "copy {} to {} across filesystems: {error}",
-                    from.display(),
-                    to.display()
-                )
-            })?;
-            let _ = std::fs::set_permissions(&to, permissions);
-            std::fs::remove_file(&from).map_err(|error| {
-                format!(
-                    "copied {} to {} but could not remove the source: {error}",
-                    from.display(),
-                    to.display()
-                )
-            })?;
-            Ok(())
-        }
-        Err(error) => Err(format!(
-            "rename {} to {}: {error}",
-            from.display(),
-            to.display()
-        )),
-    }
+    workspace::move_file(&from, &to, command.force)
 }
 
 fn default_user() -> String {

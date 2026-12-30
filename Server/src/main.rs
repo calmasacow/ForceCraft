@@ -20161,7 +20161,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         from_depot = stored;
                     }
                 }
-                let from_local = local_for(&cwd, from);
                 let to_local = local_for(&cwd, to);
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(from, &cwd) && v.borrow().allows_local(to, &cwd)) };
                 if !in_view {
@@ -20177,6 +20176,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                if from_depot == to_depot {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't move: this is its name already",
+                        &[("depotFile", &to_depot)],
+                    )?;
                     send_release(&mut stream)?;
                     continue 'session;
                 }
@@ -20321,16 +20330,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // `move/delete`, so refuse before writing either open.
                 let source_open = {
                     let st = state.read_ok();
-                    st.opened.values().any(|open| {
+                    let mut open = st.opened.iter().filter(|(_, open)| {
                         open.depot_file == from_depot
                             && open.client == client
                             && matches!(
                                 open.action.as_str(),
                                 "edit" | "add" | "branch" | "move/add"
                             )
-                    })
+                    });
+                    open.next().map(|(key, _)| key.clone())
                 };
-                if !source_open {
+                let Some(source_key) = source_open else {
                     send_message_line(
                         &mut stream,
                         "805379470",
@@ -20339,7 +20349,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                     continue 'session;
-                }
+                };
                 send_message_line(
                     &mut stream,
                     "335550951",
@@ -20365,7 +20375,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         file_type,
                         moved: String::new(),
                     };
-                    open_move(&mut st, &open_key(&client, &from_local), target, request.change.is_some());
+                    open_move(&mut st, &source_key, target, request.change.is_some());
                 }
                 send_release(&mut stream)?;
             }
@@ -39053,7 +39063,9 @@ fn depot_for(cwd: &str, arg: &str) -> String {
 /// Convert a command file argument (client or depot path) to a local path.
 fn local_for(cwd: &str, arg: &str) -> String {
     if arg.starts_with("//") {
-        if let Some(mapped) = VIEW_CTX.with(|v| v.borrow().depot_to_local(arg)) {
+        // Also takes client syntax such as `//ws/dir/a`.
+        let depot = depot_for(cwd, arg);
+        if let Some(mapped) = VIEW_CTX.with(|v| v.borrow().depot_to_local(&depot)) {
             return mapped;
         }
         if let Some(rest) = arg.strip_prefix("//depot/") {
@@ -39061,11 +39073,15 @@ fn local_for(cwd: &str, arg: &str) -> String {
         }
         return format!("{}/{}", cwd, basename(arg));
     }
-    if arg.starts_with('/') {
+    let path = if arg.starts_with('/') {
         arg.to_string()
     } else {
         format!("{}/{}", cwd, arg)
-    }
+    };
+    // Open files are kept by this name: `./a` must be the same file as `a`.
+    // A Windows path has no leading slash and stays as it is.
+    let plain = if path.starts_with('/') { lexical_absolute(&path) } else { None };
+    plain.unwrap_or(path)
 }
 
 /// Normalize a file argument to a depot path.
@@ -43150,6 +43166,35 @@ mod stream_creation_tests {
     }
 
     #[test]
+    fn a_file_is_open_once_however_it_is_spelled() {
+        let (root, state, ws) = case_workspace("spelling");
+        seed_source_file(&root, &state, "//depot/a", b"one\n", "add");
+        let spellings = ["a", "./a", "sub/../a", "//wsa/a", "//depot/a"];
+        let open = |func: &str, args: &[&str]| {
+            run(&root, &state, &[cwd_args(func, &ws, args)]);
+            let mut now: Vec<(String, String)> = Vec::new();
+            for open in state.read_ok().opened.values() {
+                now.push((open.local_file.clone(), open.action.clone()));
+            }
+            now.sort();
+            now
+        };
+        let at = |name: &str, action: &str| (format!("{ws}/{name}"), action.to_string());
+        for first in spellings {
+            for second in spellings {
+                assert_eq!(open("user-edit", &[first]), [at("a", "edit")], "{first}");
+                assert_eq!(open("user-edit", &[second]), [at("a", "edit")], "{first} {second}");
+                let now = open("user-move", &[second, "./x"]);
+                assert_eq!(now, [at("a", "move/delete"), at("x", "move/add")], "{first} {second}");
+                state.write_ok().opened.clear();
+            }
+        }
+        open("user-add", &["./n"]);
+        assert_eq!(open("user-add", &["n"]), [at("n", "add")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_changelist_with_a_shelf_is_not_deleted() {
         let (root, state, ws) = case_workspace("change-shelf");
         let rec = serde_json::json!({
@@ -43220,6 +43265,9 @@ mod stream_creation_tests {
 
         let at = |name: &str, change| (format!("//depot/{name}"), change);
         assert_eq!(open("user-edit", &["-c", "7", "a"]).0, [at("a", 7)]);
+        // A move onto itself would forget what the file was opened for.
+        assert!(open("user-move", &["a", "a"]).1[0].contains("its name already"));
+        assert!(state.read_ok().opened.values().all(|open| open.action == "edit"));
         assert_eq!(open("user-delete", &["-c7", "b"]).0, [at("a", 7), at("b", 7)]);
         // An open file stays where it is, and the answer says so.
         let (now, said) = open("user-edit", &["-c", "default", "a", "d"]);

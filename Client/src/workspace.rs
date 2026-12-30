@@ -5,7 +5,7 @@
 //! nor notices that the workspace changed meanwhile, so both happen here.
 //!
 //! Also gets files of that workspace, checks them out, adds,
-//! deletes, reverts, shelves and submits them, and edits changelists.
+//! deletes, renames, reverts, shelves and submits them, and edits changelists.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
@@ -515,6 +515,167 @@ fn plain(name: &str) -> bool {
         })
 }
 
+fn shown(path: &Path) -> String {
+    crate::query::display(&path.to_string_lossy())
+}
+
+/// Where `path` lies below `root`. Resolves its folders only: a link would name
+/// what it points at.
+fn inside(root: &str, path: &Path) -> Result<PathBuf, String> {
+    let real = Path::new(root)
+        .canonicalize()
+        .map_err(|e| format!("{root}: {e}"))?;
+    let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+    let inside = parent.as_ref().and_then(|p| p.strip_prefix(&real).ok());
+    match (inside, path.file_name()) {
+        (Some(inside), Some(name)) => Ok(inside.join(name)),
+        _ => Err(format!(
+            "{} is not in the workspace folder {root}",
+            shown(path)
+        )),
+    }
+}
+
+/// How a request names a file [`inside`] the workspace folder.
+fn request_name(inside: &Path) -> Result<String, String> {
+    let parts: Option<Vec<&str>> = inside.iter().map(|part| part.to_str()).collect();
+    // `./` keeps a leading `-` from being an option.
+    parts
+        .map(|parts| format!("./{}", parts.join("/")))
+        .filter(|name| plain(name))
+        .ok_or_else(|| {
+            let shown = shown(inside);
+            format!("{shown} cannot be requested safely; use fcc")
+        })
+}
+
+/// Whether the file `from` can get the name `to`. Only `force` replaces a file.
+pub fn check_move(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    let kind = from
+        .symlink_metadata()
+        .map_err(|error| format!("source file not found: {} ({error})", from.display()))?
+        .file_type();
+    if !kind.is_file() && !kind.is_symlink() {
+        return Err(format!("source is not a file: {}", from.display()));
+    }
+    if let Ok(there) = to.symlink_metadata() {
+        // Another spelling of the same name, where the disk ignores case.
+        let same = !there.is_symlink() && from.canonicalize().ok() == to.canonicalize().ok();
+        if !same && (!force || there.is_dir()) {
+            return Err(format!("destination already exists: {}", to.display()));
+        }
+    }
+    let folder = to.ancestors().skip(1).find(|folder| folder.exists());
+    if folder.is_some_and(|folder| !folder.is_dir()) {
+        return Err(format!("destination is below a file: {}", to.display()));
+    }
+    Ok(())
+}
+
+/// `EXDEV`, or `ERROR_NOT_SAME_DEVICE` on Windows.
+fn other_disk(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::CrossesDevices
+}
+
+/// Renames a workspace file once the server has accepted the move, across disks
+/// with a copy. The source goes only after the copy is complete.
+pub fn move_file(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    check_move(from, to, force)?;
+    let names = format!("{} to {}", from.display(), to.display());
+    if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    match std::fs::rename(from, to) {
+        Err(error) if other_disk(&error) => {
+            if to.exists() {
+                std::fs::remove_file(to)
+                    .map_err(|error| format!("remove existing {}: {error}", to.display()))?;
+            }
+            // Copies the permissions too.
+            std::fs::copy(from, to)
+                .map_err(|error| format!("copy {names} across filesystems: {error}"))?;
+            std::fs::remove_file(from)
+                .map_err(|error| format!("copied {names} but could not remove the source: {error}"))
+        }
+        result => result.map_err(|error| format!("rename {names}: {error}")),
+    }
+}
+
+/// Where the open file `path`, a depot path, is on this disk. Always below
+/// `root`, which came from [`local_root`].
+pub fn locate(
+    cfg: &Config,
+    root: &str,
+    path: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<PathBuf, String> {
+    if !path.starts_with("//") || !plain(path) {
+        return Err("This name cannot be requested safely; use fcc".into());
+    }
+    let mut local = None;
+    crate::query::records(
+        cfg,
+        "user-fstat",
+        &[path],
+        "depotFile",
+        1,
+        cancel,
+        proxy,
+        &mut |record| local = record["clientFile"].as_str().map(PathBuf::from),
+    )?;
+    let local = local.ok_or_else(|| format!("{path} has no place in this workspace"))?;
+    inside(root, &local)?;
+    Ok(local)
+}
+
+/// Gives the open file `path`, a depot path, the name `to` on this disk and in
+/// the depot. `root` came from [`local_root`]. Never replaces a file and never
+/// tries twice. Returns what happened.
+pub fn rename(
+    cfg: &Config,
+    root: &str,
+    path: &str,
+    to: &Path,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let from = locate(cfg, root, path, cancel, proxy)?;
+    let names = [
+        request_name(&inside(root, &from)?)?,
+        request_name(&inside(root, to)?)?,
+    ];
+    if names[0] == names[1] {
+        return Err("The file has this name already".into());
+    }
+    check_move(&from, to, false)?;
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let (_, said) = run(
+        &cfg,
+        "user-move",
+        &[&names[0], &names[1]],
+        true,
+        cancel,
+        proxy,
+    )?;
+    let said = said.ok_or("the server gave no answer")?;
+    if !said.contains(" - moved from ") {
+        return Err(said);
+    }
+    move_file(&from, to, false).map_err(|error| {
+        format!(
+            "The server recorded the move, but the file is still in its old place: {error}. \
+             Move it by hand, or revert it"
+        )
+    })?;
+    Ok(said)
+}
+
 /// Opens new files for add. All must lie below `root`, which came from
 /// [`local_root`]; else none is opened. Files the ignore rules exclude are left
 /// out. Never tries twice. `seen` counts the opened files while it runs.
@@ -527,32 +688,20 @@ pub fn add(
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
     let folder = Path::new(root);
-    let real = folder.canonicalize().map_err(|e| format!("{root}: {e}"))?;
     let rules = IgnoreRules::load(&crate::config::load_settings(folder), folder);
     let mut names = Vec::new();
     let mut ignored = 0;
     for path in paths {
-        let shown = crate::query::display(&path.to_string_lossy());
-        // Resolves the folders only: a link would add what it points at.
-        let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
-        let inside = parent.as_ref().and_then(|p| p.strip_prefix(&real).ok());
-        let (Some(inside), Some(name)) = (inside, path.file_name()) else {
-            return Err(format!("{shown} is not in the workspace folder {root}"));
-        };
+        let shown = shown(path);
+        let inside = inside(root, path)?;
         if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Err(format!("{shown} is not a plain file; use fcc add"));
         }
-        let inside = inside.join(name);
         if rules.is_ignored(&folder.join(&inside)) {
             ignored += 1;
             continue;
         }
-        let parts: Option<Vec<&str>> = inside.iter().map(|part| part.to_str()).collect();
-        // Relative to the folder; `./` keeps a leading `-` from being an option.
-        match parts.map(|parts| format!("./{}", parts.join("/"))) {
-            Some(name) if plain(&name) => names.push(name),
-            _ => return Err(format!("{shown} cannot be requested safely; use fcc")),
-        }
+        names.push(request_name(&inside)?);
     }
     let ignored = files(ignored, "left out by the ignore rules");
     if names.is_empty() {
@@ -1065,6 +1214,68 @@ mod tests {
         let mut fields = vec![("depotFile", "//depot/a"), ("func", "client-FstatInfo")];
         fields.extend(revs);
         send(stream, &fields);
+    }
+
+    #[test]
+    fn a_rename_is_checked_on_disk_before_the_server_hears_of_it() {
+        fn at_a(command: &Message, stream: &mut TcpStream) {
+            assert_eq!(command.func(), Some("user-fstat"));
+            let base = std::env::temp_dir().canonicalize().unwrap();
+            let local = base.join(format!("fc-rename-{}/ws/a", std::process::id()));
+            let fields = [
+                ("depotFile", "//depot/a"),
+                ("clientFile", local.to_str().unwrap()),
+                ("func", "client-FstatInfo"),
+            ];
+            send(stream, &fields);
+        }
+        fn moves(command: &Message, stream: &mut TcpStream) {
+            assert_eq!(command.func(), Some("user-move"));
+            assert_eq!(command.args(), [&b"./a"[..], b"./sub/-x"]);
+            say(
+                stream,
+                "335550951",
+                "//depot/sub/-x#1 - moved from //depot/a#1",
+            );
+        }
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-rename-{}", std::process::id()));
+        let ws = base.join("ws");
+        for folder in ["ws/sub", "other"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        std::fs::write(ws.join("a"), "work").unwrap();
+        std::fs::write(ws.join("mine"), "precious").unwrap();
+        let rename = |to: PathBuf, steps: Vec<Step>| {
+            let (port, server) = serve(steps);
+            let root = ws.to_str().unwrap();
+            let cancel = CancelToken::new();
+            let said = rename(&config(port), root, "//depot/a", &to, &cancel, None);
+            server.join().unwrap();
+            said
+        };
+        for (to, why) in [
+            (ws.join("mine"), "already exists"),
+            (ws.join("sub"), "already exists"),
+            (ws.join("a"), "this name already"),
+            (ws.join("b@1"), "safely"),
+            (base.join("other/x"), "not in the workspace"),
+        ] {
+            let said = rename(to, vec![at_a]).unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+        // The server refuses: the file stays.
+        let refuse: Step = |_, stream| say(stream, "805379477", "can't move");
+        assert!(rename(ws.join("sub/x"), vec![at_a, refuse]).is_err());
+        assert_eq!(std::fs::read(ws.join("a")).unwrap(), b"work");
+
+        rename(ws.join("sub/-x"), vec![at_a, moves]).unwrap();
+        assert_eq!(std::fs::read(ws.join("sub/-x")).unwrap(), b"work");
+        assert_eq!(std::fs::read(ws.join("mine")).unwrap(), b"precious");
+        assert!(!ws.join("a").exists());
+        let said = rename(ws.join("y"), vec![at_a]).unwrap_err();
+        assert!(said.contains("source file not found"), "{said}");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

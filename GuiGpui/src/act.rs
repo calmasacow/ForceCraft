@@ -10,6 +10,7 @@ use forcecraft_client::workspace::{self, Action, Edit, Shelf, Submission};
 use gpui::{
     actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions,
 };
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -25,6 +26,9 @@ pub enum Task {
     Add(Vec<PathBuf>),
     Shelf(Shelf, u32),
     Edit(Edit),
+    /// Finds an open file on the disk, to ask for its new name.
+    Place(String),
+    Rename(String, PathBuf),
     Submit(Submission),
 }
 
@@ -42,6 +46,8 @@ pub enum Ask {
 }
 
 enum Step {
+    /// Where the file of a [`Task::Place`] is.
+    Place(PathBuf),
     Folder(String),
     /// What the server said, and the list as it is afterwards. `None` if it is
     /// still the same.
@@ -226,9 +232,7 @@ impl Browser {
         if self.running.is_some() || self.choosing {
             return;
         }
-        self.choosing = true;
         self.ask = None;
-        let shown = self.fields.read(cx);
         // ponytail: files only, since Linux dialogs offer files or folders.
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -236,18 +240,54 @@ impl Browser {
             multiple: true,
             prompt: Some("Add".into()),
         });
+        self.after_dialog(
+            chosen,
+            "The system shows no file dialog; use fcc add",
+            |_, _| (),
+            Task::Add,
+            cx,
+        );
+    }
+
+    /// Lets the user choose a new name for the file `path`, which is at `local`.
+    fn choose_name(&mut self, path: String, local: PathBuf, cx: &mut Context<Self>) {
+        let folder = local.parent().unwrap_or(&local);
+        let name = local.file_name().and_then(|name| name.to_str());
+        let chosen = cx.prompt_for_new_path(folder, name);
+        self.say("Choose the new name or folder", cx);
+        self.after_dialog(
+            chosen,
+            "The system shows no file dialog; use fcc move",
+            |this, cx| {
+                if this.running.is_none() {
+                    this.say("Not moved", cx);
+                }
+            },
+            move |to| Task::Rename(path, to),
+            cx,
+        );
+    }
+
+    /// Runs what the user chose, unless the window has moved on meanwhile.
+    fn after_dialog<T: 'static, E: 'static, C: 'static>(
+        &mut self,
+        chosen: impl Future<Output = Result<Result<Option<T>, E>, C>> + 'static,
+        missing: &'static str,
+        closed: fn(&mut Self, &mut Context<Self>),
+        task: impl FnOnce(T) -> Task + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.choosing = true;
+        let shown = self.fields.read(cx);
         cx.spawn(async move |this, cx| {
             let chosen = chosen.await;
             let _ = this.update(cx, |this, cx| {
                 this.choosing = false;
                 cx.notify();
-                let paths = match chosen {
-                    Ok(Ok(Some(paths))) => paths,
-                    Ok(Ok(None)) => return,
-                    _ => {
-                        let reason = "The system shows no file dialog; use fcc add";
-                        return this.refuse(reason.into(), cx);
-                    }
+                let chosen = match chosen {
+                    Ok(Ok(Some(chosen))) => chosen,
+                    Ok(Ok(None)) => return closed(this, cx),
+                    _ => return this.refuse(missing.into(), cx),
                 };
                 // The window can be used while the dialog is open.
                 if this.running.is_some() {
@@ -256,11 +296,21 @@ impl Browser {
                 if this.fields.read(cx) != shown {
                     return this.refuse(crate::CONNECTION_CHANGED.into(), cx);
                 }
-                this.start(Task::Add(paths), cx);
+                this.start(task(chosen), cx);
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn press_rename(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.choosing {
+            return;
+        }
+        match named(self) {
+            Some(path) => self.start(Task::Place(path), cx),
+            None => self.refuse("Choose an open file that is not deleted".into(), cx),
+        }
     }
 
     fn start(&mut self, task: Task, cx: &mut Context<Self>) {
@@ -286,6 +336,8 @@ impl Browser {
             Task::Shelf(Shelf::Delete, _) => ("Deleting the shelf…", false),
             Task::Shelf(..) => ("Shelving…", true),
             Task::Edit(_) => ("Changing the changelist…", false),
+            Task::Place(_) => ("Looking for the file…", false),
+            Task::Rename(..) => ("Moving…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
@@ -307,7 +359,12 @@ impl Browser {
             if !root.is_empty() && allowed.as_ref() != Some(&root) {
                 return Ok(Step::Folder(root));
             }
+            if let Task::Place(path) = &doing {
+                return workspace::locate(&cfg, &root, path, &cancel, proxy).map(Step::Place);
+            }
             let said = match &doing {
+                Task::Place(_) => unreachable!("answered above"),
+                Task::Rename(path, to) => workspace::rename(&cfg, &root, path, to, &cancel, proxy),
                 Task::File(action, path) => {
                     workspace::act(&cfg, &root, *action, path, &seen, &cancel, proxy)
                 }
@@ -320,8 +377,8 @@ impl Browser {
             };
             let same = match doing {
                 Task::File(action, _) => action == Action::Sync,
-                Task::Add(_) | Task::Shelf(..) | Task::Edit(_) => false,
                 Task::Submit(_) => said.as_ref().is_err_and(|error| error == CANCELLED),
+                _ => false,
             };
             if same {
                 return Ok(Step::Done(said, None));
@@ -349,7 +406,14 @@ impl Browser {
                         this.ask = Some(Ask::Folder(root, task));
                         this.say(question, cx);
                     }
-                    Some(Step::Folder(_)) => this.say(crate::CONNECTION_CHANGED, cx),
+                    Some(Step::Place(local)) if same => {
+                        if let Task::Place(path) = task {
+                            this.choose_name(path, local, cx);
+                        }
+                    }
+                    Some(Step::Folder(_) | Step::Place(_)) => {
+                        this.say(crate::CONNECTION_CHANGED, cx)
+                    }
                     Some(Step::Done(said, listing)) => {
                         if let Some(listing) = listing.filter(|_| same) {
                             this.relist(listing, cx);
@@ -412,6 +476,12 @@ impl Browser {
         let same = rows.iter().position(|row| Some(&row.path) == old.as_ref());
         self.cursor = same.unwrap_or(near.min(rows.len().saturating_sub(1)));
     }
+}
+
+/// The chosen open file, if it has a place on the disk to move from.
+fn named(browser: &Browser) -> Option<String> {
+    let row = browser.listing.rows.get(browser.cursor)?;
+    (row.kind == Kind::Open && !row.action.contains("delete")).then(|| row.path.clone())
 }
 
 struct Change {
@@ -590,7 +660,13 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             button("add", "Add files…", idle && !browser.choosing)
                 .on_click(cx.listener(|this, _, _, cx| this.choose(cx))),
         )
-        .when(open, |s| s.children(shelves));
+        .when(open, |s| {
+            let ready = idle && !browser.choosing && named(browser).is_some();
+            s.children(shelves).child(
+                button("rename", "Rename or move…", ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
+            )
+        });
     div()
         .flex()
         .flex_col()
