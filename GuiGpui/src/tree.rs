@@ -279,6 +279,7 @@ fn rows(
                         .debug_selector(|| format!("toggle-{ix}"))
                         .flex_none()
                         .w(px(20.))
+                        .text_lg()
                         .text_color(rgb(MUTED))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
