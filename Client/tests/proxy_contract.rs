@@ -4,11 +4,16 @@
 //! stalls hits its socket deadline and closes, so a stuck handshake fails the
 //! case instead of hanging the run. Nothing dials off-host or reads ambient
 //! credentials.
+//!
+//! Cancelling a stalled HTTP CONNECT or SOCKS5 negotiation is a cancellation
+//! report from `Session::open_with_proxy_and_cancel_report`. That open does
+//! not dial the server directly and does not put session secrets on the proxy
+//! handshake. A proxy that rejects the tunnel stays a transport failure.
 
 use forcecraft_client::charset::Charset;
-use forcecraft_client::net::{ProxyConfig, ProxyKind, ServerAddr, TicketStoreMode};
+use forcecraft_client::net::{CancelToken, ProxyConfig, ProxyKind, ServerAddr, TicketStoreMode};
 use forcecraft_client::protocol::{decode, encode, Message};
-use forcecraft_client::session::{ticket_response, Config, Session};
+use forcecraft_client::session::{ticket_response, CancelReport, Config, RunFailure, Session};
 use forcecraft_client::ui::Ui;
 use forcecraft_client::utils::IgnoreRules;
 use std::io::{ErrorKind, Read, Write};
@@ -415,6 +420,96 @@ fn open_info(cfg: Config, proxy: Option<ProxyConfig>) -> (Result<(), String>, Ca
     })
 }
 
+enum OpenStop {
+    Failed(RunFailure),
+    Opened,
+}
+
+fn plant_secrets(cfg: &mut Config) {
+    cfg.password = Some(PASSWORD.to_string());
+    std::fs::write(
+        &cfg.tickets,
+        format!("{}=tester:{TICKET}\n", cfg.addr.key()),
+    )
+    .unwrap();
+}
+
+fn open_stop(cfg: Config, proxy: ProxyConfig, token: CancelToken) -> OpenStop {
+    within(move || {
+        let mut ui = Capture::default();
+        match Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(token), Some(&proxy))
+        {
+            Ok(_) => OpenStop::Opened,
+            Err(failure) => OpenStop::Failed(failure),
+        }
+    })
+}
+
+fn hold_until_peer_closes(stream: &mut TcpStream) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(SERVER_BOUND))
+        .map_err(|error| error.to_string())?;
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf) {
+        Ok(0) => Ok(()),
+        Ok(n) => Err(format!(
+            "stalled proxy received {n} unexpected byte(s) after the handshake"
+        )),
+        Err(error)
+            if error.kind() == ErrorKind::TimedOut || error.kind() == ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn cancel_when_stalled(token: CancelToken, ready: Receiver<()>) -> Result<(), String> {
+    ready
+        .recv_timeout(SERVER_BOUND)
+        .map_err(|_| "handshake did not reach the stall".to_string())?;
+    thread::sleep(Duration::from_millis(50));
+    token.cancel();
+    Ok(())
+}
+
+fn assert_no_direct_dial(listener: &TcpListener) {
+    match listener.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("server accepted a connection while the proxy handshake failed"),
+        Err(error) => panic!("server accept failed: {error}"),
+    }
+}
+
+fn assert_cancelled_open(stop: OpenStop) {
+    match stop {
+        OpenStop::Failed(RunFailure::Cancelled(report)) => {
+            assert_eq!(
+                report,
+                CancelReport::default(),
+                "a handshake cancel happens before any command"
+            );
+        }
+        OpenStop::Failed(RunFailure::Transport(message)) => {
+            panic!("a cancelled stalled handshake is not a transport failure: {message}");
+        }
+        OpenStop::Opened => panic!("a stalled handshake must not open a session"),
+    }
+}
+
+fn assert_transport_rejection(stop: OpenStop, marker: &str) {
+    match stop {
+        OpenStop::Failed(RunFailure::Transport(message)) => {
+            assert!(message.contains(marker), "{message}");
+            assert_secrets_absent(&message, "rejection error");
+        }
+        OpenStop::Failed(RunFailure::Cancelled(report)) => {
+            panic!("a proxy rejection must stay a transport failure: {report:?}");
+        }
+        OpenStop::Opened => panic!("a rejected proxy must not open a session"),
+    }
+}
+
 #[test]
 fn open_without_a_proxy_dials_the_server_directly() {
     let scratch = Scratch::new("direct");
@@ -765,4 +860,175 @@ fn follow_up_open_reuses_the_proxy_for_the_same_server() {
         assert_connect_target(request, server_port);
     }
     assert_eq!(ui.info, vec!["Client ws saved.".to_string()]);
+}
+
+#[test]
+fn cancelled_http_connect_stall_reports_cancellation_without_a_direct_dial() {
+    let scratch = Scratch::new("http-stall");
+    let (server_listener, server_port) = listen();
+    server_listener.set_nonblocking(true).unwrap();
+    let (proxy_listener, proxy_port) = listen();
+    let mut cfg = config(server_port, scratch.path());
+    plant_secrets(&mut cfg);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let proxy = spawn_peer(move || {
+        let mut client = accept_within(&proxy_listener)?;
+        let head = read_http_head(&mut client)?;
+        ready_tx
+            .send(())
+            .map_err(|_| "cancelled open left before the handshake stalled".to_string())?;
+        hold_until_peer_closes(&mut client)?;
+        String::from_utf8(head).map_err(|error| error.to_string())
+    });
+    let token = CancelToken::new();
+    let canceller = spawn_peer({
+        let token = token.clone();
+        move || cancel_when_stalled(token, ready_rx)
+    });
+    let stop = open_stop(cfg, http_proxy(proxy_port), token.clone());
+    assert!(
+        token.is_cancelled(),
+        "the stall must be cancelled through the public token"
+    );
+    assert_no_direct_dial(&server_listener);
+    finish(canceller, "canceller");
+    let head = finish(proxy, "stalled proxy");
+    assert_connect_target(&head, server_port);
+    assert_secrets_absent(&head, "CONNECT request");
+    assert_cancelled_open(stop);
+}
+
+#[test]
+fn cancelled_socks5_stall_reports_cancellation_without_a_direct_dial() {
+    let scratch = Scratch::new("socks-stall");
+    let (server_listener, server_port) = listen();
+    server_listener.set_nonblocking(true).unwrap();
+    let (proxy_listener, proxy_port) = listen();
+    let mut cfg = config(server_port, scratch.path());
+    plant_secrets(&mut cfg);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let proxy = spawn_peer(move || {
+        let mut client = accept_within(&proxy_listener)?;
+        let mut greeting = [0u8; 3];
+        client
+            .read_exact(&mut greeting)
+            .map_err(|error| error.to_string())?;
+        if greeting != [0x05, 0x01, 0x00] {
+            return Err(format!(
+                "SOCKS5 greeting {greeting:?} is not a single no-authentication method"
+            ));
+        }
+        client
+            .write_all(&[0x05, 0x00])
+            .map_err(|error| error.to_string())?;
+        let mut request = [0u8; 4];
+        client
+            .read_exact(&mut request)
+            .map_err(|error| error.to_string())?;
+        if request != [0x05, 0x01, 0x00, 0x01] {
+            return Err(format!(
+                "SOCKS5 connect request {request:?} is not IPv4 CONNECT"
+            ));
+        }
+        let mut address = [0u8; 6];
+        client
+            .read_exact(&mut address)
+            .map_err(|error| error.to_string())?;
+        if address[..4] != [127, 0, 0, 1]
+            || u16::from_be_bytes([address[4], address[5]]) != server_port
+        {
+            return Err(format!(
+                "SOCKS5 target {address:?} is not 127.0.0.1:{server_port}"
+            ));
+        }
+        let exchanged = [greeting.as_slice(), request.as_slice(), address.as_slice()].concat();
+        let exchanged = String::from_utf8_lossy(&exchanged);
+        if exchanged.contains(PASSWORD) || exchanged.contains(TICKET) {
+            return Err(format!("SOCKS5 negotiation carried a session secret: {exchanged}"));
+        }
+        ready_tx
+            .send(())
+            .map_err(|_| "cancelled open left before the handshake stalled".to_string())?;
+        hold_until_peer_closes(&mut client)
+    });
+    let token = CancelToken::new();
+    let canceller = spawn_peer({
+        let token = token.clone();
+        move || cancel_when_stalled(token, ready_rx)
+    });
+    let stop = open_stop(cfg, socks_proxy(proxy_port), token.clone());
+    assert!(
+        token.is_cancelled(),
+        "the stall must be cancelled through the public token"
+    );
+    assert_no_direct_dial(&server_listener);
+    finish(canceller, "canceller");
+    finish(proxy, "stalled proxy");
+    assert_cancelled_open(stop);
+}
+
+#[test]
+fn rejected_http_connect_stays_a_transport_failure() {
+    let scratch = Scratch::new("http-reject");
+    let (server_listener, server_port) = listen();
+    server_listener.set_nonblocking(true).unwrap();
+    let (proxy_listener, proxy_port) = listen();
+    let mut cfg = config(server_port, scratch.path());
+    plant_secrets(&mut cfg);
+    let proxy = spawn_peer(move || {
+        let mut client = accept_within(&proxy_listener)?;
+        let head = read_http_head(&mut client)?;
+        client
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .map_err(|error| error.to_string())?;
+        client.flush().map_err(|error| error.to_string())?;
+        String::from_utf8(head).map_err(|error| error.to_string())
+    });
+    let token = CancelToken::new();
+    let stop = open_stop(cfg, http_proxy(proxy_port), token.clone());
+    assert!(
+        !token.is_cancelled(),
+        "a rejection must not cancel the caller's token"
+    );
+    assert_no_direct_dial(&server_listener);
+    let head = finish(proxy, "rejecting proxy");
+    assert_connect_target(&head, server_port);
+    assert_secrets_absent(&head, "CONNECT request");
+    assert_transport_rejection(stop, "407");
+}
+
+#[test]
+fn rejected_socks5_method_stays_a_transport_failure() {
+    let scratch = Scratch::new("socks-reject");
+    let (server_listener, server_port) = listen();
+    server_listener.set_nonblocking(true).unwrap();
+    let (proxy_listener, proxy_port) = listen();
+    let mut cfg = config(server_port, scratch.path());
+    plant_secrets(&mut cfg);
+    let proxy = spawn_peer(move || {
+        let mut client = accept_within(&proxy_listener)?;
+        let mut greeting = [0u8; 3];
+        client
+            .read_exact(&mut greeting)
+            .map_err(|error| error.to_string())?;
+        if greeting != [0x05, 0x01, 0x00] {
+            return Err(format!(
+                "SOCKS5 greeting {greeting:?} is not a single no-authentication method"
+            ));
+        }
+        client
+            .write_all(&[0x05, 0xff])
+            .map_err(|error| error.to_string())?;
+        client.flush().map_err(|error| error.to_string())?;
+        hold_until_peer_closes(&mut client)
+    });
+    let token = CancelToken::new();
+    let stop = open_stop(cfg, socks_proxy(proxy_port), token.clone());
+    assert!(
+        !token.is_cancelled(),
+        "a rejection must not cancel the caller's token"
+    );
+    assert_no_direct_dial(&server_listener);
+    finish(proxy, "rejecting proxy");
+    assert_transport_rejection(stop, "no acceptable authentication method");
 }
