@@ -1,0 +1,41 @@
+EV-010 1804 — Fork #98 at 4f26361
+
+-c when opening files, fcc against a live local server, release binaries,
+before (8d58997) and after. Change 2 is pending, 1 is submitted, 99 is unknown.
+
+  command                    before                          after
+  edit -c 2 a                a in default, "2" refused,      a in change 2, exit 0
+                             exit 1
+  add -c 2 -t binary c       c in default, and a file "2"    c in change 2
+                             that does not exist opened
+  delete -c 2 b              b in default                    b in change 2
+  edit -c2 d                 d in default, -c2 ignored       d in change 2
+  edit -c 99 f, -c 1 f       f in default                    refused, nothing opened
+  add -c x h                 h and "x" opened in default     refused, nothing opened
+  delete -c                  no answer, exit 0               refused, exit 1
+  integrate, copy -c 2 i j   "2" taken for the source        j in change 2
+  move -c 1 a a2             moved into a submitted change   refused
+  merge -c 2 i j             not run (from the code: "-c"    j in change 2
+                             was the source)
+
+A file that is already open keeps its changelist. edit and delete say so when
+another one is named, and point to reopen -c. add refuses an open file, as before.
+"add 7" still adds a file named 7.
+
+Changelists of another user or another workspace are refused too (server test).
+fcc add no longer takes the number for a file to check against ignore rules.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: server 879, client 307, egui 566; 1752 passed, 2 ignored.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 40 passed.
+One server suite failed in the first full run: a test server did not start
+listening. The machine was running extra test loops then, and the test picks a
+free port that another process can take. The suite then passed three times at
+once and once alone, and the whole group passed when it was run again.
+
+A test for listings failed in about one run in five, for a reason outside this
+change: another test switches the metadata store on for the whole process. It now
+waits for that test. 25 of 25 runs of its shard passed afterwards.
+
+Limits: reconcile still has no -c; fcc refuses it. Not tried: the reference
+client, replicas, the reference parity suites, macOS, Windows.

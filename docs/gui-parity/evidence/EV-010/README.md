@@ -5023,3 +5023,4 @@ ships in both 17-entry release archives.
 | [`1801-native-add-delete.txt`](1801-native-add-delete.txt) | fork #89, #90 | The native window adds and deletes files; adding many files keeps every type. |
 | [`1802-safe-unshelve.txt`](1802-safe-unshelve.txt) | fork #92, #93 | Unshelve leaves local work alone; a shelf keeps its revision, type and moves. |
 | [`1803-native-shelves.txt`](1803-native-shelves.txt) | fork #97 | The native window shelves, unshelves and deletes shelves, and asks before a shelf is lost. |
+| [`1804-open-in-changelist.txt`](1804-open-in-changelist.txt) | fork #98 | Files open in the changelist that `-c` names; a changelist that cannot take them is refused. |
