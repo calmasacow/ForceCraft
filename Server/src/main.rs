@@ -15671,6 +15671,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut shelve: Option<ShelveState> = None;
     let mut unshelve_pending: usize = 0;
     let mut revert_pending: usize = 0;
+    let mut diff_pending: usize = 0;
     let mut sync_pending: usize = 0;
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
@@ -20103,57 +20104,40 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let keep = args.iter().any(|a| *a == b"-k".as_slice());
                 let unchanged_only = args.iter().any(|a| *a == b"-a".as_slice());
-                let explicit: Vec<String> = args
-                    .iter()
-                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .filter(|a| !a.starts_with('-'))
-                    .collect();
-                let revert_all = explicit.is_empty()
-                    || explicit.iter().any(|path| path.contains("..."));
-                let mut targets: Vec<String> = if revert_all {
-                    state
-                        .write()
-                        .unwrap()
-                        .opened
-                        .values()
-                        .filter(|o| o.client.is_empty() || o.client == client)
-                        .map(|o| o.local_file.clone())
-                        .collect()
-                } else {
-                    explicit
+                let change = match args.iter().position(|a| *a == b"-c".as_slice()) {
+                    None => None,
+                    Some(at) => {
+                        let token = args
+                            .get(at + 1)
+                            .map(|a| String::from_utf8_lossy(a).into_owned())
+                            .unwrap_or_default();
+                        let Some(number) = reopen_change_token(&token) else {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "Invalid changelist number '%change%'.",
+                                &[("change", &token)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        };
+                        Some(number)
+                    }
                 };
-                if targets.is_empty() && !revert_all {
-                    targets = state
-                        .write()
-                        .unwrap()
-                        .opened
-                        .values()
-                        .filter(|o| o.client.is_empty() || o.client == client)
-                        .map(|o| o.local_file.clone())
-                        .collect();
+                let operands = file_operands(&args, &["-c"]);
+                let (targets, missed) =
+                    opened_by_operands(&state.read_ok(), &client, &cwd, &operands, change);
+                for path in &missed {
+                    send_message_line(
+                        &mut stream,
+                        "805379470",
+                        "%path% - file(s) not opened on this client.",
+                        &[("path", path)],
+                    )?;
                 }
                 let mut touched = false;
-                for target in targets {
-                    let local = local_for(&cwd, &target);
-                    let opened_entry = { state.read_ok().opened.get(&local).cloned() };
-                    let Some(opened_entry) = opened_entry else {
-                        send_message_line(
-                            &mut stream,
-                            "805379470",
-                            "%path% - file(s) not opened on this client.",
-                            &[("path", &target)],
-                        )?;
-                        continue;
-                    };
-                    if !opened_entry.client.is_empty() && opened_entry.client != client {
-                        send_message_line(
-                            &mut stream,
-                            "805379470",
-                            "%path% - file(s) not opened on this client.",
-                            &[("path", &target)],
-                        )?;
-                        continue;
-                    }
+                for opened_entry in targets {
+                    let local = opened_entry.local_file.clone();
                     let depot = opened_entry.depot_file.clone();
                     if !has_read_access(&state.read_ok(), &user, &depot) {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -21677,9 +21661,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-reopen" => {
-                let file = last_nonflag_arg(&msg).unwrap_or_default();
-                let depot = depot_for(&cwd, &file);
-                let local = local_for(&cwd, &file);
                 let mut change_arg: Option<u32> = None;
                 let mut type_arg = String::new();
                 let args = msg.args();
@@ -21691,169 +21672,162 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         _ => {}
                     }
                 }
-                let opened = { state.write_ok().opened.get(&local).cloned() };
-                let Some(of) = opened else {
+                let mut operands = file_operands(&args, &["-c", "-t"]);
+                if operands.is_empty() {
+                    operands.push(String::new());
+                }
+                let (targets, missed) =
+                    opened_by_operands(&state.read_ok(), &client, &cwd, &operands, None);
+                for path in &missed {
                     send_message_line(
                         &mut stream,
                         "554768766",
                         "[%argc% - file(s)|File(s)] not opened on this client.",
-                        &[("argc", &depot)],
+                        &[("argc", &depot_for(&cwd, path))],
                     )?;
-                    send_release(&mut stream)?;
-                    continue;
-                };
-                if !of.client.is_empty() && of.client != client {
-                    send_message_line(
-                        &mut stream,
-                        "554768766",
-                        "[%argc% - file(s)|File(s)] not opened on this client.",
-                        &[("argc", &depot)],
-                    )?;
-                    send_release(&mut stream)?;
-                    continue;
                 }
-                if !type_arg.is_empty() {
-                    let current = if of.file_type.is_empty() {
-                        state
-                            .read_ok()
-                            .files
-                            .get(&depot)
-                            .map(|record| record.head_type.clone())
-                            .unwrap_or_else(|| "text".to_string())
-                    } else {
-                        of.file_type.clone()
-                    };
-                    match merge_partial_filetype(&current, &type_arg) {
-                        Ok(kind) => type_arg = kind,
-                        Err(reason) => {
-                            send_message_line(
-                                &mut stream,
-                                "805379477",
-                                "%depotFile% - unsupported filetype '%type%': %reason%",
-                                &[
-                                    ("depotFile", &depot),
-                                    ("type", &type_arg),
-                                    ("reason", &reason),
-                                ],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
-                    }
-                }
-                if let Some(requested) = change_arg {
-                    // 0 is the default changelist: it has no change spec to
-                    // own, so it is always a valid reopen target.
-                    let allowed = requested == 0 || {
-                        let st = state.read_ok();
-                        st.changes.get(&requested).map_or(false, |change| {
-                            (change.user == user || is_super_user(&st, &user))
-                                && (change.status.is_empty()
-                                    || change.status == "pending"
-                                    || change.status == "shelved")
-                        })
-                    };
-                    if !allowed {
-                        send_message_line(
-                            &mut stream,
-                            "805379467",
-                            "Change %change% does not exist or is not owned by %user%.",
-                            &[("change", &requested.to_string()), ("user", &user)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    }
-                }
-                let new_change = change_arg.unwrap_or(of.change);
-                if new_change == of.change && type_arg.is_empty() {
-                    send_message_line(
-                        &mut stream,
-                        "352328003",
-                        "%depotFile%%workRev% - nothing changed[; user %user%][; type %type%][; %change%]",
-                        &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", ""), ("change", "")],
-                    )?;
-                } else {
+                for of in targets {
+                    let (depot, local) = (of.depot_file.clone(), of.local_file.clone());
+                    let mut type_arg = type_arg.clone();
                     if !type_arg.is_empty() {
-                        let head_type = {
-                            let st = state.read_ok();
-                            st.files
+                        let current = if of.file_type.is_empty() {
+                            state
+                                .read_ok()
+                                .files
                                 .get(&depot)
                                 .map(|record| record.head_type.clone())
                                 .unwrap_or_else(|| "text".to_string())
-                        };
-                        // A type change on an existing `+l` head may not drop
-                        // the exclusive marker; the lock is released by the
-                        // documented lock lifecycle, not by `reopen -t`.
-                        if filetype_is_exclusive(&head_type)
-                            && !filetype_is_exclusive(&type_arg)
-                        {
-                            send_message_line(
-                                &mut stream,
-                                "805379477",
-                                "%depotFile% - can't reopen with type '%type%': the head type '%head%' carries an exclusive lock",
-                                &[
-                                    ("depotFile", &depot),
-                                    ("type", &type_arg),
-                                    ("head", &head_type),
-                                ],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
-                        let new_exclusive = filetype_is_exclusive(&type_arg);
-                        let conflict = if new_exclusive {
-                            let st = state.write_ok();
-                            exclusive_open_conflict(&st, &client, &depot)
                         } else {
-                            None
+                            of.file_type.clone()
                         };
-                        if let Some((owner, other_client)) = conflict {
-                            send_message_line(
-                                &mut stream,
-                                "805379477",
-                                "%depotFile% - can't reopen exclusive file already opened",
-                                &[("depotFile", &depot)],
-                            )?;
-                            send_message_line(
-                                &mut stream,
-                                "805379478",
-                                "... %depotFile% - also opened by %user%@%client%",
-                                &[
-                                    ("depotFile", &depot),
-                                    ("user", &owner),
-                                    ("client", &other_client),
-                                ],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
-                        let was_exclusive = filetype_is_exclusive(
-                            if of.file_type.is_empty() {
-                                "text"
-                            } else {
-                                of.file_type.as_str()
-                            },
-                        );
-                        if let Some(o) = state.write_ok().opened.get_mut(&local) {
-                            o.file_type = type_arg.clone();
-                            if new_exclusive {
-                                o.locked = true;
-                            } else if was_exclusive {
-                                // Removing +l releases the automatic exclusive lock.
-                                o.locked = false;
+                        match merge_partial_filetype(&current, &type_arg) {
+                            Ok(kind) => type_arg = kind,
+                            Err(reason) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "805379477",
+                                    "%depotFile% - unsupported filetype '%type%': %reason%",
+                                    &[
+                                        ("depotFile", &depot),
+                                        ("type", &type_arg),
+                                        ("reason", &reason),
+                                    ],
+                                )?;
+                                continue;
                             }
                         }
                     }
-                    if let Some(o) = state.write_ok().opened.get_mut(&local) {
-                        o.change = new_change;
+                    if let Some(requested) = change_arg {
+                        // 0 is the default changelist: it has no change spec to
+                        // own, so it is always a valid reopen target.
+                        let allowed = requested == 0 || {
+                            let st = state.read_ok();
+                            st.changes.get(&requested).map_or(false, |change| {
+                                (change.user == user || is_super_user(&st, &user))
+                                    && (change.status.is_empty()
+                                        || change.status == "pending"
+                                        || change.status == "shelved")
+                            })
+                        };
+                        if !allowed {
+                            send_message_line(
+                                &mut stream,
+                                "805379467",
+                                "Change %change% does not exist or is not owned by %user%.",
+                                &[("change", &requested.to_string()), ("user", &user)],
+                            )?;
+                            continue;
+                        }
                     }
-                    let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
-                    send_message_line(
-                        &mut stream,
-                        "352328002",
-                        "%depotFile%%workRev% - reopened[; user %user%][; type %type%][; %change%]",
-                        &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", &type_arg), ("change", &change)],
-                    )?;
+                    let new_change = change_arg.unwrap_or(of.change);
+                    if new_change == of.change && type_arg.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "352328003",
+                            "%depotFile%%workRev% - nothing changed[; user %user%][; type %type%][; %change%]",
+                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", ""), ("change", "")],
+                        )?;
+                    } else {
+                        if !type_arg.is_empty() {
+                            let head_type = {
+                                let st = state.read_ok();
+                                st.files
+                                    .get(&depot)
+                                    .map(|record| record.head_type.clone())
+                                    .unwrap_or_else(|| "text".to_string())
+                            };
+                            // A type change on an existing `+l` head may not drop
+                            // the exclusive marker; the lock is released by the
+                            // documented lock lifecycle, not by `reopen -t`.
+                            if filetype_is_exclusive(&head_type)
+                                && !filetype_is_exclusive(&type_arg)
+                            {
+                                send_message_line(
+                                    &mut stream,
+                                    "805379477",
+                                    "%depotFile% - can't reopen with type '%type%': the head type '%head%' carries an exclusive lock",
+                                    &[
+                                        ("depotFile", &depot),
+                                        ("type", &type_arg),
+                                        ("head", &head_type),
+                                    ],
+                                )?;
+                                continue;
+                            }
+                            let new_exclusive = filetype_is_exclusive(&type_arg);
+                            let conflict = if new_exclusive {
+                                let st = state.write_ok();
+                                exclusive_open_conflict(&st, &client, &depot)
+                            } else {
+                                None
+                            };
+                            if let Some((owner, other_client)) = conflict {
+                                send_message_line(
+                                    &mut stream,
+                                    "805379477",
+                                    "%depotFile% - can't reopen exclusive file already opened",
+                                    &[("depotFile", &depot)],
+                                )?;
+                                send_message_line(
+                                    &mut stream,
+                                    "805379478",
+                                    "... %depotFile% - also opened by %user%@%client%",
+                                    &[
+                                        ("depotFile", &depot),
+                                        ("user", &owner),
+                                        ("client", &other_client),
+                                    ],
+                                )?;
+                                continue;
+                            }
+                            let was_exclusive = filetype_is_exclusive(
+                                if of.file_type.is_empty() {
+                                    "text"
+                                } else {
+                                    of.file_type.as_str()
+                                },
+                            );
+                            if let Some(o) = state.write_ok().opened.get_mut(&local) {
+                                o.file_type = type_arg.clone();
+                                if new_exclusive {
+                                    o.locked = true;
+                                } else if was_exclusive {
+                                    // Removing +l releases the automatic exclusive lock.
+                                    o.locked = false;
+                                }
+                            }
+                        }
+                        if let Some(o) = state.write_ok().opened.get_mut(&local) {
+                            o.change = new_change;
+                        }
+                        let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
+                        send_message_line(
+                            &mut stream,
+                            "352328002",
+                            "%depotFile%%workRev% - reopened[; user %user%][; type %type%][; %change%]",
+                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", &type_arg), ("change", &change)],
+                        )?;
+                    }
                 }
                 send_release(&mut stream)?;
             }
@@ -21877,18 +21851,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .map(|o| (o.depot_file.clone(), o.local_file.clone()))
                         .collect()
                 } else {
-                    let mut out = Vec::new();
-                    for p in &patterns {
-                        let depot = opened
-                            .values()
-                            .filter(|o| show_all || o.client.is_empty() || o.client == client)
-                            .find(|o| o.local_file == *p || o.depot_file == *p || operand_names(&cwd, p, &o.depot_file))
-                            .map(|o| o.depot_file.clone())
-                            .unwrap_or_else(|| depot_for(&cwd, p));
+                    let (found, missed) =
+                        opened_by_operands(&state.read_ok(), &client, &cwd, &patterns, None);
+                    let mut out: Vec<(String, String)> =
+                        found.into_iter().map(|o| (o.depot_file, o.local_file)).collect();
+                    // Not open here: compare the workspace copy anyway, or, for
+                    // a super user, another workspace's open file.
+                    for p in &missed {
+                        let depot = depot_for(&cwd, p);
                         let local = opened
                             .values()
-                            .filter(|o| show_all || o.client.is_empty() || o.client == client)
-                            .find(|o| o.depot_file == depot)
+                            .find(|o| show_all && o.depot_file == depot)
                             .map(|o| o.local_file.clone())
                             .unwrap_or_else(|| local_for(&cwd, p));
                         out.push((depot, local));
@@ -21901,6 +21874,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 });
                 let depots: Vec<String> = selected.iter().map(|(depot, _)| depot.clone()).collect();
                 let files = records_for_paths(state, root, &depots, metadata_store_reads());
+                diff_pending = 0;
                 for (depot, local) in selected {
                     let Some(rec) = files.get(&depot) else { continue };
                     let token = new_token();
@@ -21925,6 +21899,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("diffFlags", if unified { "u" } else { "" })
                         .put("func", "client-CheckFile");
                     send(&mut stream, &ck)?;
+                    diff_pending += 1;
+                }
+                if diff_pending == 0 {
+                    send_release(&mut stream)?;
+                    continue;
                 }
                 fseq += 1;
                 let mut fl = Message::new();
@@ -21933,6 +21912,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "server-DiffFile" => {
+                // The client answers once per file; only the last answer ends
+                // the command.
+                diff_pending = diff_pending.saturating_sub(1);
                 let path = msg.get_str("path").unwrap_or_default().to_string();
                 let unified = msg.get_str("diffFlags").map(|v| v.contains('u')).unwrap_or(false);
                 let opened = { state.read_ok().opened.clone() };
@@ -21959,12 +21941,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 let Some(rec) = rec else {
                     send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
-                    send_release(&mut stream)?;
+                    if diff_pending == 0 {
+                        send_release(&mut stream)?;
+                    }
                     continue;
                 };
                 if !has_read_access(&state.read_ok(), &user, &depot) {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                    send_release(&mut stream)?;
+                    if diff_pending == 0 {
+                        send_release(&mut stream)?;
+                    }
                     continue;
                 }
                 let rev = format!("#{}", rec.head_rev);
@@ -22004,7 +21990,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "%message%",
                             &[("message", &error)],
                         )?;
-                        send_release(&mut stream)?;
+                        if diff_pending == 0 {
+                            send_release(&mut stream)?;
+                        }
                         continue 'session;
                     }
                 }
@@ -22047,7 +22035,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .put("handle", "diff")
                     .put("func", "client-CloseDiff");
                 send(&mut stream, &cf)?;
-                send_release(&mut stream)?;
+                if diff_pending == 0 {
+                    send_release(&mut stream)?;
+                }
             }
 
             "user-diff2" => {
@@ -32704,6 +32694,54 @@ fn operand_names(cwd: &str, operand: &str, depot: &str) -> bool {
     depot_matches(&depot_for(cwd, operand), depot)
 }
 
+/// The non-flag arguments, without the values of `value_flags`.
+fn file_operands(args: &[&[u8]], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
+    while let Some(arg) = iter.next() {
+        if value_flags.contains(&arg.as_ref()) {
+            iter.next();
+        } else if !arg.starts_with('-') {
+            out.push(arg.into_owned());
+        }
+    }
+    out
+}
+
+/// This client's open files named by `operands` (all of them when there are
+/// none), optionally limited to one changelist, in depot order without
+/// repeats. The second list holds the operands that matched nothing.
+fn opened_by_operands(
+    st: &State,
+    client: &str,
+    cwd: &str,
+    operands: &[String],
+    change: Option<u32>,
+) -> (Vec<OpenedFile>, Vec<String>) {
+    let mut hit = vec![false; operands.len()];
+    let depots: Vec<String> = operands.iter().map(|p| depot_for(cwd, p)).collect();
+    let mut files: Vec<OpenedFile> = st
+        .opened
+        .values()
+        .filter(|o| o.client.is_empty() || o.client == client)
+        .filter(|o| change.map_or(true, |n| o.change == n))
+        .filter(|o| {
+            let mut wanted = operands.is_empty();
+            for (i, operand) in operands.iter().enumerate() {
+                if o.local_file == *operand || depot_matches(&depots[i], &o.depot_file) {
+                    hit[i] = true;
+                    wanted = true;
+                }
+            }
+            wanted
+        })
+        .cloned()
+        .collect();
+    files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+    let missed = operands.iter().zip(hit).filter(|(_, hit)| !hit).map(|(p, _)| p.clone()).collect();
+    (files, missed)
+}
+
 /// Rewrite workspace paths to depot paths for the listing commands, whose
 /// matchers only know depot syntax. Bare names keep their own meaning there.
 fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
@@ -41956,6 +41994,62 @@ mod stream_creation_tests {
         assert_eq!(opened.file_type, "binary+x");
         drop(st);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_and_reopen_touch_exactly_the_named_files() {
+        let (root, state, ws) = case_workspace("exact-opens");
+        state.write_ok().case_insensitive = false;
+        let names = ["a/x", "a/y", "b/z"];
+        for name in names {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"body\n", "add");
+        }
+        let open_all = || {
+            for name in names {
+                run(&root, &state, &[cwd_args("user-edit", &ws, &[name])]);
+            }
+        };
+        let still_open = || {
+            let mut left: Vec<(String, u32)> = state
+                .read_ok()
+                .opened
+                .values()
+                .map(|o| (o.depot_file.trim_start_matches("//depot/").to_string(), o.change))
+                .collect();
+            left.sort();
+            left
+        };
+        let sub = format!("{ws}/a");
+        for (cwd, args, left) in [
+            (&ws, vec!["//depot/a/..."], vec!["b/z"]),
+            (&ws, vec!["a/..."], vec!["b/z"]),
+            (&sub, vec!["..."], vec!["b/z"]),
+            (&ws, vec!["//depot/none/..."], vec!["a/x", "a/y", "b/z"]),
+            (&ws, vec!["-c", "5", "//..."], vec!["a/x", "a/y", "b/z"]),
+            (&ws, vec!["-c", "bad"], vec!["a/x", "a/y", "b/z"]),
+            (&ws, vec!["-c", "default", "a/x"], vec!["a/y", "b/z"]),
+            (&ws, vec!["a/x", "b/z"], vec!["a/y"]),
+            (&ws, vec![], vec![]),
+        ] {
+            open_all();
+            run(&root, &state, &[cwd_args("user-revert", cwd, &args)]);
+            let names: Vec<String> = still_open().into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, left, "revert {args:?} from {cwd}");
+        }
+
+        open_all();
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa", "description": "",
+            "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        state.write_ok().changes.insert(5, change);
+        run(&root, &state, &[cwd_args("user-reopen", &ws, &["-c", "5", "a/x", "nope", "b/z"])]);
+        assert_eq!(
+            still_open(),
+            [("a/x".to_string(), 5), ("a/y".to_string(), 0), ("b/z".to_string(), 5)]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
