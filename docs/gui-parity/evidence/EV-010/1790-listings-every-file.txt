@@ -1,0 +1,32 @@
+EV-010 1790 — Fork #56, and the message part of #55, at 16a0c0f
+
+Live local server, release binaries, before (round 9 code) and after. The
+command names x, a file that does not exist, and y:
+
+fstat                before: y only
+                     after: x and y, nothing printed for the missing file
+filelog              before: y only
+                     after: x, "no such file(s)", y
+where                before: x only
+                     after: x, "no such file(s)", y
+annotate             before: only the first name, and relative paths failed
+                     after: x, "no such file(s)", y
+
+filelog, where and annotate exit 1 when any named file is missing. Before,
+they exited 0 if the one file they looked at existed.
+
+sync -f of a file outside the current folder is still refused. The message
+now says why and suggests running from the workspace root.
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1732 passed, 2 ignored. Server 866, client 300, egui 566.
+GPUI, 1.100.0 with ui-tests: 32 passed.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+An existing fstat test counted the end-of-command frame as a reply for a path
+the user may not see. It now requires no record at all for that path.
+
+Limits: revert from a subfolder can still close a file elsewhere without
+restoring it (#55, awaiting a decision). Reference parity suites were not run;
+their binaries are not on this host.
