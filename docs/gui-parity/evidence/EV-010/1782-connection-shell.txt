@@ -1,0 +1,13 @@
+EV-010 1782 — Fork #25, d41110b
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+Owner checkout, 18 passed. The shell edits server, user and workspace,
+clears rows on identity changes and remembers connections for this window.
+New remote plaintext addresses require explicit startup configuration.
+
+cargo +1.100.0 build --locked -p forcecraft-gpui --features desktop
+Round checkout with #25 and #26 before #24. With an isolated home and
+loopback startup address, Hyprland reported a mapped 805 x 1394 window
+for each launch, first native Wayland and then XWayland. Both exited
+after the check. Tiling gave less than the requested 860 minimum width.
+Layout, assistive technology, IME and standalone X11 remain unverified.
