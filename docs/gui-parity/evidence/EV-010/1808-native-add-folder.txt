@@ -1,0 +1,36 @@
+EV-010 1808 — Fork #110 at 13c7b1e
+The native window opens the new files of a whole folder for add.
+
+Release build on a private display, driven by keyboard against a live local
+server; a script answered the desktop portal in place of the dialog. The folder
+proj holds main.c, lib/a.c, "lib/deep/b c", old (in the depot), build/o
+(ignored), .git/x, a link to a file outside, and "lib/n@1".
+
+  dialog answer     result
+  closed            nothing asked, nothing opened
+  proj              the folder question, then 3 files opened for add; "1 file
+                    already in the depot or open, 1 file left out by the ignore
+                    rules, 3 files left out: hidden, a link or an unusual name"
+  proj again        4 files already in the depot or open; nothing changed
+  a folder outside  refused: not in the workspace folder
+
+At 1100 pixels the first row of buttons was cut off by the new one; it now
+wraps.
+
+fcc add of 20,000 files, the most the window sends at once, took 4.1 s against
+the same release server. Tests cover a folder that cannot be read (nothing is
+added), a linked folder, and other refusals beside known files.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1758 passed, 2 ignored. Server 882, client 310, egui 566.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 42 passed. The
+row of buttons was made to wrap after the gate; the GPUI tests and the window
+run were repeated with it.
+
+Limits: hidden names are skipped as in reconcile, and names with # @ * or ... are
+left for fcc. More than 20,000 new or known files are refused. Files go to the
+default changelist. reconcile itself ignores its arguments (#111), so it was not
+used here.
+
+Not tried: choosing a folder by hand in the dialog, a mouse, macOS, a Windows
+window, the reference client.
