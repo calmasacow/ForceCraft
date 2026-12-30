@@ -4998,3 +4998,5 @@ ships in both 17-entry release archives.
 | [`1776-session-contract.txt`](1776-session-contract.txt) | fork #3 | Loopback session contracts and interrupted sync. |
 | [`1777-desktop-cache.txt`](1777-desktop-cache.txt) | fork #5 | Linux desktop cache cleanup and package checks. |
 | [`1778-gpui-probe.txt`](1778-gpui-probe.txt) | fork #2 | Opt-in native browser feasibility and limitations. |
+| [`1779-proxy-session.txt`](1779-proxy-session.txt) | fork #13 | Proxy routing and command cancellation. |
+| [`1780-depot-input.txt`](1780-depot-input.txt) | fork #14 | Native depot input and stale results. |

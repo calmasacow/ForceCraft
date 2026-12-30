@@ -1,0 +1,8 @@
+EV-010 1779 — Fork #13, b3d7aa1
+
+cargo test -p forcecraft-client --lib session::tests
+Owner checkout, 69 passed including five new cases. The combined opener
+covers pre-cancel, direct routing, HTTP CONNECT sync, active command
+cancellation and proxy refusal without a direct retry. Cancellation while
+the tunnel is opening can still surface as a transport error. Nested stream
+lookups do not inherit cancellation. GPUI still rejects proxy configuration.

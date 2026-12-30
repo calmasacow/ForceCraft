@@ -1,0 +1,7 @@
+EV-010 1780 — Fork #14, a686fb8
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+Owner checkout, 15 passed. The depot field accepts one line, refuses
+invalid paste, loads on explicit action and discards results after edits.
+The caret moves by Unicode code point. Live input method, screen reader
+and display checks remain pending for this change.
