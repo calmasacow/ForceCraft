@@ -1,0 +1,33 @@
+EV-010 1801 — Fork #89 and #90 at f0a0d15
+
+Many files opened at once, fcc against a live local server, release binaries,
+before and after:
+  add 3000 binary files       8 typed binary        3000 typed binary
+  add 20000 binary files      597 typed binary      20000 typed binary
+                              in 7.2 s              in 7.1 s
+  add m x n, x is tracked     m only                m and n, x refused
+  exit code of that           1                     1
+The server ended the command at the first answer of the client and lost the
+types in the later ones. add, edit and delete now go on after a refused name.
+
+The native window, release build on a private display, driven by keyboard. The
+file dialog of the system opened with the button label Add. For the rows below
+a script answered the desktop portal in place of that dialog:
+  dialog closed               nothing changes
+  first add                   asks whether the window may change that folder
+  file outside the folder     refused, nothing opened
+  two new files, one ignored  2 opened for add, 1 left out by the ignore rules
+  symbolic link               refused
+  one tracked, one new        refusal shown with "1 file opened for add"
+  Mark for delete             opened for delete
+  1500 binary files           1500 opened for add, all typed binary
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1750 passed, 2 ignored. Server 877, client 307, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 39 passed.
+
+Limits: files only, no whole folders. New files go to the default changelist.
+A type cannot be chosen. Adding 100000 files in one command is slow, as before.
+Not tried: choosing files by hand in the dialog, a mouse, the reference client,
+replicas, reference parity suites, macOS, a Windows window.

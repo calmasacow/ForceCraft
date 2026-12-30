@@ -5020,3 +5020,4 @@ ships in both 17-entry release archives.
 | [`1798-native-sync.txt`](1798-native-sync.txt) | fork #80, #81 | The native window syncs a file or folder; a broken sync leaves nothing missing. |
 | [`1799-native-submit.txt`](1799-native-submit.txt) | fork #83, #84 | The native window submits a changelist; a submit never drops a shelf. |
 | [`1800-whole-moves.txt`](1800-whole-moves.txt) | fork #85, #87 | Both names of a move stay together; opening an open file again changes nothing by surprise. |
+| [`1801-native-add-delete.txt`](1801-native-add-delete.txt) | fork #89, #90 | The native window adds and deletes files; adding many files keeps every type. |
