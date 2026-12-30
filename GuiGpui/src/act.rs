@@ -1,28 +1,42 @@
-//! Checks out, reverts and gets the chosen file, or gets a whole folder.
+//! Checks out, reverts and gets the chosen file, gets a whole folder, or
+//! submits a changelist.
 
-use crate::query::{self, Kind, Listing};
-use crate::shell::button;
+use crate::path_input::{self, PathEvent, PathInput};
+use crate::query::{self, Kind, Listing, Row};
+use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
-use forcecraft_client::workspace::{self, Action};
-use gpui::{div, prelude::*, rgb, Context, Div};
+use forcecraft_client::net::CANCELLED;
+use forcecraft_client::workspace::{self, Action, Submission};
+use gpui::{actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+actions!(forcecraft_act, [AskSubmit]);
+
+const SUBMIT: &str = "Submit";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Task {
+    File(Action, String),
+    Submit(Submission),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     /// Local edits are lost.
     Revert,
     /// The server named this folder; the user has not agreed to it yet.
-    Folder(String, Action, String),
+    Folder(String, Task),
+    Submit,
     /// Closing the window while the server still has to answer.
     Close,
 }
 
 enum Step {
     Folder(String),
-    /// What the server said, and the list as it is afterwards. A sync does not
-    /// change the list.
+    /// What the server said, and the list as it is afterwards. `None` if it is
+    /// still the same.
     Done(Result<String, String>, Option<Result<Listing, String>>),
 }
 
@@ -32,9 +46,9 @@ impl Browser {
             return;
         }
         let ask = self.ask.take();
-        if let Some(Ask::Folder(root, action, path)) = ask {
+        if let Some(Ask::Folder(root, task)) = ask {
             self.allowed = Some((self.source.clone(), root));
-            return self.act(action, path, cx);
+            return self.start(task, cx);
         }
         let Some(row) = self.listing.rows.get(self.cursor) else {
             return;
@@ -60,7 +74,65 @@ impl Browser {
         }
     }
 
+    /// Asks before it submits the changelist of the chosen row.
+    fn press_submit(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.listed.is_some() {
+            return;
+        }
+        let confirmed = self.ask.take() == Some(Ask::Submit);
+        let Some((name, change, files)) = changelist(self) else {
+            return self.refuse("This changelist has no open files".into(), cx);
+        };
+        if self.listing.truncated {
+            return self.refuse(
+                "Too many open files to show them all; use fcc submit".into(),
+                cx,
+            );
+        }
+        let description = self.description.read(cx).text().trim().to_string();
+        if change == 0 && description.is_empty() {
+            return self.refuse("Enter a description first".into(), cx);
+        }
+        if confirmed {
+            let submission = Submission {
+                change,
+                description,
+                files,
+            };
+            return self.start(Task::Submit(submission), cx);
+        }
+        let count = match files.len() {
+            1 => "1 file".into(),
+            n => format!("{n} files"),
+        };
+        self.ask = Some(Ask::Submit);
+        self.say(format!("Submit {count} of {name}?"), cx);
+    }
+
+    /// An empty description field.
+    pub fn new_description(cx: &mut Context<Self>) -> Entity<PathInput> {
+        let input = cx.new(|cx| PathInput::new("description", "Description", String::new(), cx));
+        cx.subscribe(&input, |this, _, event: &PathEvent, cx| {
+            if this.running.is_some() {
+                return;
+            }
+            // What was asked no longer matches the text.
+            let asked = this.ask.take().is_some();
+            match event {
+                PathEvent::PasteRefused => this.refuse(path_input::paste_refused(), cx),
+                PathEvent::Edited if asked || this.failed => this.say("Not submitted yet", cx),
+                PathEvent::Edited => {}
+            }
+        })
+        .detach();
+        input
+    }
+
     pub fn act(&mut self, action: Action, path: String, cx: &mut Context<Self>) {
+        self.start(Task::File(action, path), cx);
+    }
+
+    fn start(&mut self, task: Task, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -73,17 +145,18 @@ impl Browser {
             Some((to, root)) if *to == self.source => Some(root.clone()),
             _ => None,
         };
-        let status = match action {
-            Action::Edit => "Checking out…",
-            Action::Revert => "Reverting…",
-            Action::Sync => "Getting the newest…",
+        let (status, counted) = match &task {
+            Task::File(Action::Edit, _) => ("Checking out…", false),
+            Task::File(Action::Revert, _) => ("Reverting…", false),
+            Task::File(Action::Sync, _) => ("Getting the newest…", true),
+            Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
         self.acting = true;
-        let (file, listed) = (path.clone(), self.listed.clone());
+        let (doing, listed) = (task.clone(), self.listed.clone());
         let seen = Arc::new(AtomicUsize::new(0));
-        if action == Action::Sync {
-            self.count(Arc::downgrade(&seen), cx);
+        if counted {
+            self.count(status, Arc::downgrade(&seen), cx);
         }
         let work = cx.background_spawn(async move {
             let proxy = proxy.as_ref();
@@ -92,8 +165,17 @@ impl Browser {
             if allowed.as_ref() != Some(&root) {
                 return Ok(Step::Folder(root));
             }
-            let said = workspace::act(&cfg, &root, action, &file, &seen, &cancel, proxy);
-            if action == Action::Sync {
+            let said = match &doing {
+                Task::File(action, path) => {
+                    workspace::act(&cfg, &root, *action, path, &seen, &cancel, proxy)
+                }
+                Task::Submit(what) => workspace::submit(&cfg, &root, what, &seen, &cancel, proxy),
+            };
+            let same = match doing {
+                Task::File(action, _) => action == Action::Sync,
+                Task::Submit(_) => said.as_ref().is_err_and(|error| error == CANCELLED),
+            };
+            if same {
                 return Ok(Step::Done(said, None));
             }
             // Also after a failure: part of it may have been done.
@@ -116,7 +198,7 @@ impl Browser {
                             "The server says this workspace is in {root}. \
                              Let this window change files there?"
                         );
-                        this.ask = Some(Ask::Folder(root, action, path));
+                        this.ask = Some(Ask::Folder(root, task));
                         this.say(question, cx);
                     }
                     Some(Step::Folder(_)) => this.say(crate::CONNECTION_CHANGED, cx),
@@ -124,8 +206,17 @@ impl Browser {
                         if let Some(listing) = listing.filter(|_| same) {
                             this.relist(listing, cx);
                         }
+                        let submit = matches!(task, Task::Submit(_));
                         match said {
-                            Ok(said) => this.say(said, cx),
+                            Ok(said) => {
+                                if submit {
+                                    this.description = Self::new_description(cx);
+                                }
+                                this.say(said, cx)
+                            }
+                            Err(error) if submit && error == CANCELLED => {
+                                this.say("Stopped; nothing submitted", cx)
+                            }
                             Err(error) => this.refuse(error, cx),
                         }
                     }
@@ -136,8 +227,13 @@ impl Browser {
         .detach();
     }
 
-    /// Shows how many files a sync has seen, until its worker is gone.
-    fn count(&self, seen: std::sync::Weak<AtomicUsize>, cx: &mut Context<Self>) {
+    /// Shows how many files the worker has seen, until it is gone.
+    fn count(
+        &self,
+        status: &'static str,
+        seen: std::sync::Weak<AtomicUsize>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
@@ -148,7 +244,7 @@ impl Browser {
             let _ = this.update(cx, |this, cx| {
                 let wanted = this.running.as_ref().is_some_and(|t| !t.is_cancelled());
                 if this.acting && wanted && this.ask.is_none() && files > 0 {
-                    this.say(format!("Getting the newest… {files} files"), cx);
+                    this.say(format!("{status} {files} files"), cx);
                 }
             });
         })
@@ -166,6 +262,25 @@ impl Browser {
         let same = rows.iter().position(|row| Some(&row.path) == old.as_ref());
         self.cursor = same.unwrap_or(near.min(rows.len().saturating_sub(1)));
     }
+}
+
+/// The changelist the chosen row belongs to: its name, its number and its files.
+fn changelist(browser: &Browser) -> Option<(String, u32, Vec<(String, String)>)> {
+    let rows = &browser.listing.rows;
+    let head = rows
+        .get(..=browser.cursor)?
+        .iter()
+        .rposition(|row| row.kind == Kind::Change)?;
+    let files: Vec<&Row> = rows[head + 1..]
+        .iter()
+        .take_while(|row| row.kind == Kind::Open)
+        .collect();
+    let number = files.first()?.change.strip_prefix("change ");
+    let number = number.map_or(Some(0), |n| n.parse().ok())?;
+    let files = files
+        .iter()
+        .map(|row| (row.path.clone(), row.action.clone()));
+    Some((rows[head].path.clone(), number, files.collect()))
 }
 
 /// Everything below the listed folder, also where the list stops at it.
@@ -188,9 +303,15 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let idle = browser.running.is_none();
     let file = idle && kind == Some(Kind::Depot);
     let folder = folder(browser).filter(|_| idle);
+    let open = browser.listed.is_none() && kind.is_some();
+    let submit = match browser.ask {
+        Some(Ask::Submit) => "Confirm submit",
+        _ => "Submit changelist",
+    };
     div()
         .flex()
         .flex_none()
+        .items_end()
         .gap_3()
         .px_4()
         .py_2()
@@ -224,4 +345,31 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 ),
             )
         })
+        .when(open, |s| {
+            let label = "Description (empty: the one the changelist has)";
+            s.child(
+                labelled(label, &browser.description)
+                    .key_context(SUBMIT)
+                    // Never the second answer: a held key would give both.
+                    .on_action(cx.listener(|this, _: &AskSubmit, _, cx| {
+                        if this.ask.is_none() {
+                            this.press_submit(cx);
+                        }
+                    })),
+            )
+            .child(
+                button("submit", submit, idle && changelist(browser).is_some()).on_click(
+                    cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        if this.ask.is_none() || event.click_count() < 2 {
+                            this.press_submit(cx);
+                        }
+                    }),
+                ),
+            )
+        })
+}
+
+pub fn bind_keys(cx: &mut App) {
+    let context = format!("{SUBMIT} > {}", path_input::CONTEXT);
+    cx.bind_keys([KeyBinding::new("enter", AskSubmit, Some(&context))]);
 }

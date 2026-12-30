@@ -101,6 +101,8 @@ struct Browser {
     /// The chosen row, which Enter shows below the list.
     cursor: usize,
     files: FocusHandle,
+    /// Of the next submit.
+    description: Entity<PathInput>,
     /// What the next press of the button below the list does.
     ask: Option<act::Ask>,
     /// The workspace folder the user let this window change.
@@ -158,6 +160,7 @@ impl Browser {
             scroll: UniformListScrollHandle::new(),
             cursor: 0,
             files: cx.focus_handle().tab_stop(true),
+            description: Self::new_description(cx),
             ask: None,
             allowed: None,
             acting: false,
@@ -678,6 +681,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Load, Some(path_input::CONTEXT)),
     ]);
     path_input::bind_keys(cx);
+    act::bind_keys(cx);
     tree::bind_keys(cx);
     preview::bind_keys(cx);
 }
@@ -1265,6 +1269,117 @@ mod tests {
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/a#4 without your edits, 1 line");
         });
+    }
+
+    #[gpui::test]
+    fn a_changelist_is_submitted_after_a_question(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-submit-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.to_str().unwrap().to_string();
+        let workspace = |root: &str| -> Reply {
+            let form = format!("Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{root}\n");
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        // What the server says is open, in the three questions one list takes.
+        let open = |paths: &'static [&'static str]| -> Vec<Reply> {
+            vec![
+                Box::new(|_, _| ()),
+                Box::new(|_, _| ()),
+                Box::new(move |command, stream| {
+                    assert_eq!(command.func(), Some("user-opened"));
+                    for path in paths {
+                        let fields = [
+                            ("depotFile", *path),
+                            ("action", "edit"),
+                            ("change", "default"),
+                            ("func", "client-FstatInfo"),
+                        ];
+                        send(stream, &message(&fields));
+                    }
+                }),
+            ]
+        };
+        let submit = |code: &'static str, text: &'static str| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-submit"));
+                assert_eq!(command.args(), [&b"-d"[..], b"fix"]);
+                let said = [("code0", code), ("fmt0", text), ("func", "client-Message")];
+                send(stream, &message(&said));
+            })
+        };
+        const BOTH: &[&str] = &["//depot/a", "//depot/b"];
+        let mut replies = open(BOTH);
+        replies.push(workspace(&root));
+        // Someone opened more meanwhile.
+        replies.push(workspace(&root));
+        replies.extend(open(&["//depot/a", "//depot/b", "//depot/c"]));
+        replies.extend(open(BOTH));
+        replies.push(workspace(&root));
+        replies.extend(open(BOTH));
+        replies.push(submit("805379471", "Not today."));
+        replies.extend(open(BOTH));
+        replies.push(workspace(&root));
+        replies.extend(open(BOTH));
+        replies.push(submit("285219968", "Change 5 submitted."));
+        replies.extend(open(&[]));
+        let (port, server) = serve_all(replies);
+
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        click("open-files", cx);
+        click("submit", cx);
+        says("Enter a description first", true, cx);
+
+        click("description", cx);
+        cx.simulate_input("fix");
+        cx.simulate_keystrokes("enter");
+        says("Submit 2 files of Default changelist?", false, cx);
+        // A held key does not answer, and an edit takes the question back.
+        cx.simulate_keystrokes("enter");
+        says("Submit 2 files", false, cx);
+        cx.simulate_input("x");
+        says("Not submitted yet", false, cx);
+        cx.simulate_keystrokes("backspace enter");
+        click("submit", cx);
+        says("The server says this workspace is in", false, cx);
+        click("act", cx);
+        says("Other files are open by now", true, cx);
+
+        click("submit", cx);
+        click("submit", cx);
+        says("Not today. Nothing submitted", true, cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.description.read(cx).text(), "fix");
+        });
+        click("submit", cx);
+        click("submit", cx);
+        says("Change 5 submitted.", false, cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.description.read(cx).text(), "");
+        });
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[gpui::test]

@@ -4,7 +4,7 @@
 //! connection's workspace, whatever the form says. It neither checks the view
 //! nor notices that the workspace changed meanwhile, so both happen here.
 //!
-//! Also gets files of that workspace, checks them out and reverts them.
+//! Also gets files of that workspace, checks them out, reverts and submits them.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
@@ -390,7 +390,8 @@ impl Ui for Synced<'_> {
     fn line(&mut self, text: &str, error: bool) {
         if error {
             self.failed += 1;
-            self.first.get_or_insert_with(|| crate::query::display(text));
+            self.first
+                .get_or_insert_with(|| crate::query::display(text));
         } else if text.contains(" - refreshing ") {
             self.seen.fetch_add(1, Ordering::Relaxed);
         } else if text.contains(" - deleted as ") {
@@ -536,6 +537,114 @@ pub fn act(
     };
     let (_, said) = run(&cfg, func, &[path], true, cancel, proxy)?;
     said.ok_or_else(|| "the server gave no answer".into())
+}
+
+/// One changelist as the user saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submission {
+    /// 0 is the default changelist.
+    pub change: u32,
+    /// Empty keeps the description the changelist has.
+    pub description: String,
+    /// Depot path and action of each open file.
+    pub files: Vec<(String, String)>,
+}
+
+struct Submitted<'a> {
+    seen: &'a AtomicUsize,
+    done: Option<String>,
+    refused: Option<String>,
+}
+
+impl Ui for Submitted<'_> {
+    fn line(&mut self, text: &str, error: bool) {
+        let shown = crate::query::display(text.strip_prefix("fcc: ").unwrap_or(text));
+        // This line names the file; the errors after it do not.
+        if error || text.contains(" - must resolve ") {
+            self.refused.get_or_insert(shown);
+        } else if text.starts_with("Change ") && text.ends_with(" submitted.") {
+            self.done = Some(shown);
+        } else if text.contains(" //") {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn text(&mut self, _data: &[u8]) {}
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        Reply::default().password(prompt)
+    }
+}
+
+/// Submits `what`, or nothing when its changelist holds other files by now.
+/// `root` is as for [`act`]. Never tries twice. Returns the server's answer, or
+/// [`net::CANCELLED`] if it was stopped before anything was submitted. `seen`
+/// counts the files while it runs.
+///
+/// ponytail: a file opened between the check and the submit still goes along.
+/// Closing that gap needs a file list the server checks.
+pub fn submit(
+    cfg: &Config,
+    root: &str,
+    what: &Submission,
+    seen: &AtomicUsize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let (changes, summary) = crate::query::pending(cfg, cancel, proxy)?;
+    if summary.truncated {
+        return Err("Too many open files to check them all; use fcc submit".into());
+    }
+    let change = changes.into_iter().find(|c| c.number == what.change);
+    let (stored, mut now) = change.map_or_else(Default::default, |change| {
+        let files = change.files.into_iter().map(|f| (f.path, f.action));
+        (change.description, files.collect::<Vec<_>>())
+    });
+    let mut shown = what.files.clone();
+    now.sort();
+    shown.sort();
+    if now != shown || now.is_empty() {
+        return Err("Other files are open by now. Nothing submitted; look at the new list".into());
+    }
+    let text = what.description.trim();
+    if text.is_empty() && stored.is_empty() {
+        return Err("Enter a description first".into());
+    }
+    let mut args = Vec::new();
+    if what.change > 0 {
+        args.extend(["-c".to_string(), what.change.to_string()]);
+    }
+    if !text.is_empty() {
+        args.extend(["-d".to_string(), text.to_string()]);
+    }
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let mut ui = Submitted {
+        seen,
+        done: None,
+        refused: None,
+    };
+    let session =
+        Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
+            .map_err(RunFailure::message)?;
+    let result = session.run_cancellable("user-submit", &args);
+    const LOOK: &str = "The server may already have submitted it; look before trying again";
+    match (result, ui.done, ui.refused) {
+        (_, Some(done), None) => Ok(done),
+        (_, Some(done), Some(refused)) => Err(format!("{done} {refused}")),
+        (Ok(outcome), None, refused) if outcome.error || refused.is_some() => {
+            let refused = refused.unwrap_or_else(|| "The server refused the request".into());
+            let refused = refused.trim_end_matches('.');
+            Err(format!("{refused}. Nothing submitted"))
+        }
+        (Err(RunFailure::Cancelled(report)), ..) if !report.may_have_committed() => {
+            Err(net::cancelled_message())
+        }
+        (Err(failure), ..) => Err(format!("{}. {LOOK}", failure.message())),
+        (Ok(_), ..) => Err(format!("The server gave no answer. {LOOK}")),
+    }
 }
 
 #[cfg(test)]
@@ -804,7 +913,15 @@ mod tests {
         let root = base.to_str().unwrap();
         let sync = |port, path: &str| {
             let seen = AtomicUsize::new(0);
-            let said = act(&config(port), root, Action::Sync, path, &seen, &cancel, None);
+            let said = act(
+                &config(port),
+                root,
+                Action::Sync,
+                path,
+                &seen,
+                &cancel,
+                None,
+            );
             (said, seen.into_inner())
         };
         for bad in ["//depot/.../a", "//depot/*", "//depot/a#1", "...", "-f"] {
@@ -827,12 +944,23 @@ mod tests {
                 ];
                 send(stream, &open);
                 for func in ["client-WriteFile", "client-CloseFile"] {
-                    let data = if func == "client-WriteFile" { "text" } else { "" };
-                    send(stream, &[("data", data), ("handle", "sync"), ("func", func)]);
+                    let data = if func == "client-WriteFile" {
+                        "text"
+                    } else {
+                        ""
+                    };
+                    send(
+                        stream,
+                        &[("data", data), ("handle", "sync"), ("func", func)],
+                    );
                 }
             }
             say(stream, "318773589", "//depot/y#3 - deleted as y");
-            say(stream, "402659753", "//depot/z#4 - is opened and not being changed");
+            say(
+                stream,
+                "402659753",
+                "//depot/z#4 - is opened and not being changed",
+            );
         }]);
         let (said, seen) = sync(port, "//depot/...");
         let said = said.unwrap_err();
@@ -849,6 +977,84 @@ mod tests {
         assert_eq!(sync(port, "//depot/a").0.unwrap(), "File(s) up-to-date.");
         server.join().unwrap();
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_submit_takes_only_what_the_user_saw() {
+        fn empty(command: &Message, _: &mut TcpStream) {
+            assert_eq!(command.func(), Some("user-changes"));
+        }
+        fn seven(_: &Message, stream: &mut TcpStream) {
+            let fields = [
+                ("change", "7"),
+                ("description", "'old'"),
+                ("func", "client-FstatInfo"),
+            ];
+            send(stream, &fields);
+        }
+        fn open(command: &Message, stream: &mut TcpStream) {
+            assert_eq!(command.func(), Some("user-opened"));
+            for (path, action) in [("//depot/a", "edit"), ("//depot/b", "add")] {
+                let fields = [
+                    ("depotFile", path),
+                    ("action", action),
+                    ("change", "change 7"),
+                    ("func", "client-FstatInfo"),
+                ];
+                send(stream, &fields);
+            }
+        }
+        let file = |path: &str, action: &str| (path.to_string(), action.to_string());
+        let what = Submission {
+            change: 7,
+            description: String::new(),
+            files: vec![file("//depot/b", "add"), file("//depot/a", "edit")],
+        };
+        let cancel = CancelToken::new();
+        let go = |what: &Submission, steps: Vec<Step>| {
+            let (port, server) = serve(steps);
+            let seen = AtomicUsize::new(0);
+            let said = submit(&config(port), "/ws", what, &seen, &cancel, None);
+            server.join().unwrap();
+            (said, seen.into_inner())
+        };
+
+        let (said, seen) = go(
+            &what,
+            vec![seven, empty, open, |command, stream| {
+                assert_eq!(command.func(), Some("user-submit"));
+                assert_eq!(command.args(), [&b"-c"[..], b"7"]);
+                say(stream, "285219968", "Submitting change 7.");
+                say(stream, "318773583", "edit //depot/a#2");
+                say(stream, "318773583", "add //depot/b#1");
+                say(stream, "285219968", "Change 7 submitted.");
+            }],
+        );
+        assert_eq!((said.unwrap().as_str(), seen), ("Change 7 submitted.", 2));
+
+        // The refusal names the file, and an unclear end is not called harmless.
+        let mut told = what.clone();
+        told.description = " new ".into();
+        let refuse: Step = |command, stream| {
+            assert_eq!(command.args(), [&b"-c"[..], b"7", b"-d", b"new"]);
+            say(stream, "318773565", "/ws/a - must resolve //depot/a#3");
+            say(stream, "839061543", "Merges still pending.");
+        };
+        let error = go(&told, vec![seven, empty, open, refuse]).0.unwrap_err();
+        assert_eq!(error, "/ws/a - must resolve //depot/a#3. Nothing submitted");
+        let hang_up: Step = |_, stream| {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        };
+        let error = go(&what, vec![seven, empty, open, hang_up]).0.unwrap_err();
+        assert!(error.contains("may already have submitted"), "{error}");
+
+        // Neither of these reaches the submit.
+        let mut less = what.clone();
+        less.files.pop();
+        let error = go(&less, vec![seven, empty, open]).0.unwrap_err();
+        assert!(error.starts_with("Other files are open"), "{error}");
+        let error = go(&what, vec![empty, empty, open]).0.unwrap_err();
+        assert_eq!(error, "Enter a description first");
     }
 
     #[test]

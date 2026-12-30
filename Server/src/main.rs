@@ -29166,6 +29166,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                let shelf = requested_change.and_then(|n| shelf_blocks_submit(&state.read_ok(), n));
+                if let Some(message) = shelf {
+                    send_message_line(
+                        &mut stream,
+                        "805379471",
+                        "%message%",
+                        &[("message", &message)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let unresolved = {
                     let mut st = state.write_ok();
                     // As a sync would do: the newer revision must be resolved.
@@ -29876,12 +29887,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .filter_map(|(_, local)| st.opened.get(&open_key(&client, local)))
                             .cloned()
                             .collect();
-                        if let Some((file, ..)) = outdated_for_submit(&st, &client, &opened).first()
-                        {
-                            let message = format!(
+                        let outdated = outdated_for_submit(&st, &client, &opened);
+                        let outdated = outdated.first().map(|(file, ..)| {
+                            format!(
                                 "Submit failed: {} changed meanwhile; no change was committed. Submit again to resolve it.",
                                 file.depot_file
-                            );
+                            )
+                        });
+                        if let Some(message) = outdated.or_else(|| shelf_blocks_submit(&st, change)) {
                             drop(st);
                             send_message_line(
                                 &mut stream,
@@ -32055,6 +32068,17 @@ fn outdated_for_submit(
             (old && !(adds && deleted)).then(|| (file.clone(), head.head_rev, had.unwrap_or(0)))
         })
         .collect()
+}
+
+/// A submitted changelist keeps no shelf, so its shelved files would be lost.
+fn shelf_blocks_submit(st: &State, change: u32) -> Option<String> {
+    let record = st.changes.get(&change)?;
+    (!record.shelved.is_empty() || !record.shelf_specs.is_empty()).then(|| {
+        format!(
+            "Change {change} still has a shelf, which a submit would lose. \
+             Delete it with 'shelve -d -c {change}', then submit again."
+        )
+    })
 }
 
 /// Unresolved records that block submitting any of the selected open files.
@@ -42749,6 +42773,61 @@ mod stream_creation_tests {
             assert!(has_fmt(&run(&root, &state, &[onto]), "can't move"), "{case}");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn a_submit_never_drops_a_shelf() {
+        let (root, state, ws) = case_workspace("submit-shelf");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let local = format!("{ws}/x.txt");
+        {
+            let mut st = state.write_ok();
+            let hk = have_key("wsa", &depot);
+            st.have.insert(hk.clone(), local.clone());
+            st.have_rev.insert(hk, 1);
+            st.opened.open(OpenedFile {
+                epoch: 0,
+                depot_file: depot.clone(),
+                action: "edit".to_string(),
+                local_file: local,
+                change: 9,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+            let spec = ShelvedSpec {
+                name: "//s/main".to_string(),
+                text: String::new(),
+                digest: String::new(),
+            };
+            let change = ChangeRecord {
+                number: 9,
+                user: "u".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "x".to_string(),
+                files: Vec::new(),
+                status: "pending".to_string(),
+                shelved: Vec::new(),
+                unsubmitted: false,
+                shelf_specs: vec![spec],
+                global: false,
+            };
+            st.changes.insert(9, change);
+        }
+        let submit = || run(&root, &state, &[cwd_args("user-submit", &ws, &["-c", "9"])]);
+        let asks = |frames: &[Message]| frames.iter().any(|f| f.func() == Some("client-SendFile"));
+
+        let frames = submit();
+        let told = |f: &Message| f.get_str("message").is_some_and(|t| t.contains("still has a shelf"));
+        assert!(frames.iter().any(told) && !asks(&frames), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&9].shelf_specs.len(), 1);
+        assert_eq!(state.read_ok().opened.len(), 1);
+
+        state.write_ok().changes.get_mut(&9).unwrap().shelf_specs.clear();
+        assert!(asks(&submit()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The same folder path on two machines is two workspaces.
