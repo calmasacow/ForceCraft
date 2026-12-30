@@ -1408,7 +1408,7 @@ fn connect_tls(
     // Drive the handshake now so certificate errors name the right step.
     stream
         .flush()
-        .map_err(|e| format!("TLS handshake with {}:{} failed: {e}", addr.host, addr.port))?;
+        .map_err(|e| tls_handshake_error(cancel, addr, e))?;
     if let Some(token) = cancel {
         if token.is_cancelled() {
             return Err(cancelled_message());
@@ -1423,6 +1423,26 @@ fn connect_tls(
         conn: Conn::Tls(Box::new(stream)),
         cert,
     })
+}
+
+/// Classify a TLS handshake I/O error as cancellation only when the token was
+/// cancelled and the error did not come from rustls protocol or certificate
+/// validation. Real certificate rejections, TLS alerts and uncancelled socket
+/// drops keep their handshake error message.
+fn tls_handshake_error(
+    cancel: Option<&CancelToken>,
+    addr: &ServerAddr,
+    error: io::Error,
+) -> String {
+    let is_tls_error = error.kind() == io::ErrorKind::InvalidData
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<rustls::Error>());
+    if !is_tls_error && cancel.is_some_and(CancelToken::is_cancelled) {
+        cancelled_message()
+    } else {
+        format!("TLS handshake with {}:{} failed: {error}", addr.host, addr.port)
+    }
 }
 
 /// Perform the protocol greeting and return the server's capabilities.
@@ -2752,6 +2772,403 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tls_handshake_error_classifies_cancel_without_hiding_tls_rejections() {
+        let addr = ServerAddr::parse("ssl:127.0.0.1:1666").unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let active = CancelToken::new();
+
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let msg = tls_handshake_error(Some(&cancelled), &addr, io::Error::from(kind));
+            assert_eq!(msg, CANCELLED, "cancelled {kind:?} must classify as cancel");
+            let uncancelled = tls_handshake_error(Some(&active), &addr, io::Error::from(kind));
+            assert_ne!(uncancelled, CANCELLED);
+            assert!(uncancelled.contains("TLS handshake"), "{uncancelled}");
+            let no_token = tls_handshake_error(None, &addr, io::Error::from(kind));
+            assert_ne!(no_token, CANCELLED);
+            assert!(no_token.contains("TLS handshake"), "{no_token}");
+        }
+
+        // Certificate and protocol errors must stay TLS handshake errors even
+        // if a cancel token happens to be set.
+        let cert_err = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::General("unknown server certificate AA:BB".into()),
+        );
+        let msg = tls_handshake_error(Some(&cancelled), &addr, cert_err);
+        assert_ne!(msg, CANCELLED);
+        assert!(msg.contains("unknown server certificate"), "{msg}");
+
+        let ca_err = io::Error::new(
+            io::ErrorKind::Other,
+            rustls::Error::General("CA chain validation failed".into()),
+        );
+        let msg = tls_handshake_error(Some(&cancelled), &addr, ca_err);
+        assert_ne!(msg, CANCELLED);
+        assert!(msg.contains("CA chain validation failed"), "{msg}");
+
+        let invalid_data = io::Error::new(io::ErrorKind::InvalidData, "malformed TLS record");
+        let msg = tls_handshake_error(Some(&cancelled), &addr, invalid_data);
+        assert_ne!(msg, CANCELLED);
+        assert!(msg.contains("malformed TLS record"), "{msg}");
+    }
+
+    #[test]
+    fn http_connect_cancel_interrupts_stalled_tls_handshake_without_direct_retry() {
+        use crate::session::{CancelReport, Config, RunFailure, Session};
+        use crate::ui::Ui;
+
+        struct SilentUi;
+        impl Ui for SilentUi {
+            fn line(&mut self, _: &str, _: bool) {}
+            fn text(&mut self, _: &[u8]) {}
+            fn error_text(&mut self, _: &[u8]) {}
+            fn debug(&mut self, _: &str) {}
+            fn password(&mut self, _: &str) -> Result<String, String> {
+                Err("unexpected password prompt".into())
+            }
+        }
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = accepting(&target);
+
+        let spawn_stalled_tls_proxy = || {
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_port = accepting(&proxy);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = proxy.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                let head = read_http_response_head(&mut stream).unwrap();
+                let text = String::from_utf8_lossy(&head);
+                let expected = format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1");
+                assert_eq!(text.lines().next(), Some(expected.as_str()));
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
+                stream.flush().unwrap();
+                // Wait for the TLS ClientHello record header (0x16), then stall
+                // until cancellation shuts down the socket.
+                let mut record = [0u8; 1];
+                stream.read_exact(&mut record).unwrap();
+                assert_eq!(record[0], 0x16, "expected TLS handshake record");
+                started_tx.send(()).unwrap();
+                let mut buf = [0u8; 64];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+            (proxy_port, started_rx, thread)
+        };
+
+        // Direct `connect_with_proxy` check.
+        let (proxy_port, started_rx, proxy_thread) = spawn_stalled_tls_proxy();
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            let addr = ServerAddr::parse(&format!("ssl:127.0.0.1:{target_port}")).unwrap();
+            let proxy = ProxyConfig {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+            };
+            connect_with_proxy(
+                &addr,
+                TrustPolicy::Verify {
+                    pinned: None,
+                    insecure: false,
+                },
+                Some(&worker_token),
+                Some(&proxy),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("TLS ClientHello reached proxy after CONNECT");
+        token.cancel();
+        let error = worker
+            .join()
+            .unwrap()
+            .err()
+            .expect("cancelled TLS handshake must fail");
+        assert_eq!(error, CANCELLED);
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "cancelled TLS handshake must not fall back to direct connect"
+        );
+        proxy_thread.join().unwrap();
+
+        // Public `Session::open_with_proxy_and_cancel_report` check.
+        let (proxy_port, started_rx, proxy_thread) = spawn_stalled_tls_proxy();
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            let cfg = Config {
+                addr: ServerAddr::parse(&format!("ssl:127.0.0.1:{target_port}")).unwrap(),
+                user: "alice".into(),
+                client: "ws".into(),
+                cwd: String::new(),
+                host: "host".into(),
+                insecure: false,
+                ca_file: None,
+                password: None,
+                input_spec: None,
+                verbose: false,
+                tickets: PathBuf::from("/nonexistent/forcecraft-net-test-tickets"),
+                ticket_store: TicketStoreMode::File,
+                trust: PathBuf::from("/nonexistent/forcecraft-net-test-trust"),
+                print_output: None,
+                print_range: None,
+                ignore_rules: crate::utils::IgnoreRules::empty(""),
+                charset: crate::charset::Charset::default(),
+            };
+            let proxy = ProxyConfig {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+            };
+            let mut ui = SilentUi;
+            Session::open_with_proxy_and_cancel_report(
+                &cfg,
+                &mut ui,
+                Some(worker_token),
+                Some(&proxy),
+            )
+            .err()
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("TLS ClientHello reached proxy after CONNECT");
+        token.cancel();
+        match worker.join().unwrap().expect("must fail") {
+            RunFailure::Cancelled(report) => assert_eq!(report, CancelReport::default()),
+            RunFailure::Transport(msg) => panic!("expected Cancelled, got Transport({msg})"),
+        }
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "cancelled TLS session open must not fall back to direct connect"
+        );
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn http_connect_preserves_tls_eof_alert_and_certificate_rejections() {
+        use crate::session::{Config, RunFailure, Session};
+        use crate::ui::Ui;
+
+        struct SilentUi;
+        impl Ui for SilentUi {
+            fn line(&mut self, _: &str, _: bool) {}
+            fn text(&mut self, _: &[u8]) {}
+            fn error_text(&mut self, _: &[u8]) {}
+            fn debug(&mut self, _: &str) {}
+            fn password(&mut self, _: &str) -> Result<String, String> {
+                Err("unexpected password prompt".into())
+            }
+        }
+
+        let make_tls_cfg = |port: u16, ca_file: Option<PathBuf>| Config {
+            addr: ServerAddr::parse(&format!("ssl:127.0.0.1:{port}")).unwrap(),
+            user: "alice".into(),
+            client: "ws".into(),
+            cwd: String::new(),
+            host: "host".into(),
+            insecure: false,
+            ca_file,
+            password: None,
+            input_spec: None,
+            verbose: false,
+            tickets: PathBuf::from("/nonexistent/forcecraft-net-test-tickets"),
+            ticket_store: TicketStoreMode::File,
+            trust: PathBuf::from("/nonexistent/forcecraft-net-test-trust"),
+            print_output: None,
+            print_range: None,
+            ignore_rules: crate::utils::IgnoreRules::empty(""),
+            charset: crate::charset::Charset::default(),
+        };
+
+        // 1. Uncancelled EOF during TLS handshake after CONNECT stays a Transport error.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let _ = read_http_response_head(&mut stream).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read_exact(&mut byte);
+        });
+        let cfg = make_tls_cfg(1, None);
+        let proxy_cfg = ProxyConfig {
+            kind: ProxyKind::HttpConnect,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+        };
+        let mut ui = SilentUi;
+        match Session::open_with_proxy_and_cancel_report(
+            &cfg,
+            &mut ui,
+            Some(CancelToken::new()),
+            Some(&proxy_cfg),
+        )
+        .err()
+        .expect("uncancelled TLS EOF must fail")
+        {
+            RunFailure::Transport(msg) => {
+                assert_ne!(msg, CANCELLED);
+                assert!(msg.contains("TLS handshake"), "{msg}");
+            }
+            RunFailure::Cancelled(report) => {
+                panic!("uncancelled TLS EOF must not be Cancelled: {report:?}")
+            }
+        }
+        proxy_thread.join().unwrap();
+
+        // 2. TLS fatal handshake_failure alert after CONNECT stays a Transport error.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let _ = read_http_response_head(&mut stream).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read_exact(&mut byte);
+            // TLS 1.2 fatal alert: handshake_failure (40 = 0x28).
+            let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+            let _ = stream.flush();
+        });
+        let proxy_cfg = ProxyConfig {
+            kind: ProxyKind::HttpConnect,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+        };
+        let mut ui = SilentUi;
+        match Session::open_with_proxy_and_cancel_report(
+            &cfg,
+            &mut ui,
+            Some(CancelToken::new()),
+            Some(&proxy_cfg),
+        )
+        .err()
+        .expect("TLS alert must fail")
+        {
+            RunFailure::Transport(msg) => {
+                assert_ne!(msg, CANCELLED);
+                assert!(msg.contains("TLS handshake"), "{msg}");
+            }
+            RunFailure::Cancelled(report) => {
+                panic!("TLS alert must not be Cancelled: {report:?}")
+            }
+        }
+        proxy_thread.join().unwrap();
+
+        // 3. Real TLS server certificate rejections (unknown pin + wrong CA)
+        // through an HTTP CONNECT proxy stay Transport errors with the
+        // certificate verification failure intact.
+        let Some(pki) = TestCa::new("proxy-tls-server") else {
+            return;
+        };
+        let Some(other_ca) = TestCa::new("proxy-tls-other-ca") else {
+            return;
+        };
+        let leaf = pki.leaf("loopback", "IP:127.0.0.1");
+        let key_bytes = fs::read(pki.dir.join("loopback.key")).unwrap();
+        let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_bytes.as_slice()))
+            .unwrap()
+            .unwrap();
+        ensure_provider();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf], key)
+                .unwrap(),
+        );
+
+        let run_tls_proxy_attempt = |ca_file: Option<PathBuf>| -> RunFailure {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let target_port = accepting(&target);
+            let scfg = Arc::clone(&server_cfg);
+            let target_thread = std::thread::spawn(move || {
+                let (mut stream, _) = target.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                let mut conn = rustls::ServerConnection::new(scfg).unwrap();
+                let _ = conn.complete_io(&mut stream);
+            });
+
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_port = accepting(&proxy);
+            let proxy_thread = std::thread::spawn(move || {
+                let (mut stream, _) = proxy.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                let _ = read_http_response_head(&mut stream).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
+                let server = TcpStream::connect(("127.0.0.1", target_port)).unwrap();
+                server.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                server.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                relay(stream, server);
+            });
+
+            let cfg = make_tls_cfg(target_port, ca_file);
+            let proxy_cfg = ProxyConfig {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".into(),
+                port: proxy_port,
+            };
+            let mut ui = SilentUi;
+            let failure = Session::open_with_proxy_and_cancel_report(
+                &cfg,
+                &mut ui,
+                Some(CancelToken::new()),
+                Some(&proxy_cfg),
+            )
+            .err()
+            .expect("untrusted certificate must be rejected");
+            target_thread.join().unwrap();
+            proxy_thread.join().unwrap();
+            failure
+        };
+
+        match run_tls_proxy_attempt(None) {
+            RunFailure::Transport(msg) => {
+                assert!(msg.contains("unknown server certificate"), "{msg}");
+            }
+            RunFailure::Cancelled(report) => {
+                panic!("unknown cert must not be Cancelled: {report:?}")
+            }
+        }
+        match run_tls_proxy_attempt(Some(other_ca.ca_cert())) {
+            RunFailure::Transport(msg) => {
+                assert!(msg.contains("CA chain validation failed"), "{msg}");
+            }
+            RunFailure::Cancelled(report) => {
+                panic!("CA chain rejection must not be Cancelled: {report:?}")
+            }
+        }
     }
 }
 
