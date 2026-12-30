@@ -1,0 +1,39 @@
+EV-010 1797 — Fork #74 and #75 at a7d2e7c
+
+Moved files can be submitted, and a deleted path can be used again.
+
+Live, release binaries, one local server and two workspaces. Before is the
+build ahead of round 15.
+
+                                    before                  after
+submit a moved file                 fails, nothing kept     accepted
+submit a move with an edit, an      fails                   accepted
+add and a delete
+submit a delete, copy already gone  not run                 accepted
+submit a delete, unchanged copy     copy stays              copy removed
+submit a delete, edited copy        not run                 copy stays
+other workspace, sync after a move  -                       new name in, old out
+add a path after its deletion       "can't add existing"    accepted as #3
+move back to the old name           -                       accepted
+shelve, revert, unshelve a move     not run                 works
+undo of an add, submit              not run                 copy removed
+move onto a file in the depot       not run                 refused; at first it
+                                                            was accepted here
+
+The server no longer asks for the text of a deleted file. It asks what the local
+copy is, and has an unchanged one removed after the commit. A deletion still
+refers to the previous text, which populate -f and merges read.
+
+Mixed versions, live:
+  old client, new server   same as new client
+  new client, old server   moves still fail
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1743 passed, 2 ignored. Server 873, client 304, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 37 passed.
+
+Limits: fcc delete leaves the local copy until the submit, not at once. An edited
+copy of a deleted file stays on disk, untracked. Moving a file twice before the
+submit records a deletion of the name in between. Reverting a move leaves the new
+name on disk. Reference parity suites, macOS and replicas were not run.

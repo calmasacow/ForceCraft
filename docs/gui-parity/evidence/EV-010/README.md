@@ -5016,3 +5016,4 @@ ships in both 17-entry release archives.
 | [`1794-native-edit-revert.txt`](1794-native-edit-revert.txt) | fork #68 | The native window checks out and reverts one file, with consent. |
 | [`1795-no-lost-work.txt`](1795-no-lost-work.txt) | fork #69, #70 | Submit refuses out-of-date files; sync keeps local work. |
 | [`1796-sync-removes-deleted.txt`](1796-sync-removes-deleted.txt) | fork #72 | Sync removes files deleted in the depot and keeps local work. |
+| [`1797-moves-and-readds.txt`](1797-moves-and-readds.txt) | fork #74, #75 | Moved files submit; a deleted path can be added again. |
