@@ -1,12 +1,12 @@
 //! Checks out, reverts, deletes and gets the chosen file, gets a whole folder,
-//! adds new files, shelves and unshelves, or submits a changelist.
+//! adds new files, shelves and unshelves, edits or submits a changelist.
 
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
-use forcecraft_client::workspace::{self, Action, Shelf, Submission};
+use forcecraft_client::workspace::{self, Action, Edit, Shelf, Submission};
 use gpui::{
     actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions,
 };
@@ -24,6 +24,7 @@ pub enum Task {
     File(Action, String),
     Add(Vec<PathBuf>),
     Shelf(Shelf, u32),
+    Edit(Edit),
     Submit(Submission),
 }
 
@@ -148,6 +149,55 @@ impl Browser {
         self.say(question, cx);
     }
 
+    /// Takes the chosen file along until the user has chosen its changelist.
+    fn press_move(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.listed.is_some() {
+            return;
+        }
+        self.ask = None;
+        let row = self.listing.rows.get(self.cursor);
+        if let Some(path) = self.moving.take() {
+            if let Some(change) = changelist(self) {
+                self.start(Task::Edit(Edit::Move(path, change.number)), cx);
+            }
+        } else if let Some(row) = row.filter(|row| row.kind == Kind::Open) {
+            let path = row.path.clone();
+            self.say(
+                format!("Choose a changelist for {path}, then press Move here"),
+                cx,
+            );
+            self.moving = Some(path);
+        } else {
+            self.refuse("Choose a file first".into(), cx);
+        }
+    }
+
+    fn press_edit(&mut self, what: fn(u32, String) -> Edit, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.listed.is_some() {
+            return;
+        }
+        self.ask = None;
+        let Some(change) = changelist(self) else {
+            return;
+        };
+        let text = self.description.read(cx).text().trim().to_string();
+        let edit = what(change.number, text);
+        let refused = match &edit {
+            Edit::New(text) | Edit::Describe(_, text) if text.is_empty() => {
+                Some("Enter a description first")
+            }
+            Edit::New(_) => None,
+            _ if change.number == 0 => Some("Choose a numbered changelist first"),
+            Edit::Delete(_) if !change.files.is_empty() => Some("This changelist has open files"),
+            Edit::Delete(_) if change.shelved => Some("Delete the shelf of this changelist first"),
+            _ => None,
+        };
+        match refused {
+            Some(reason) => self.refuse(reason.into(), cx),
+            None => self.start(Task::Edit(edit), cx),
+        }
+    }
+
     /// An empty description field.
     pub fn new_description(cx: &mut Context<Self>) -> Entity<PathInput> {
         let input = cx.new(|cx| PathInput::new("description", "Description", String::new(), cx));
@@ -235,10 +285,12 @@ impl Browser {
             Task::Shelf(Shelf::Restore, _) => ("Unshelving…", true),
             Task::Shelf(Shelf::Delete, _) => ("Deleting the shelf…", false),
             Task::Shelf(..) => ("Shelving…", true),
+            Task::Edit(_) => ("Changing the changelist…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
         self.acting = true;
+        self.moving = None;
         let (doing, listed) = (task.clone(), self.listed.clone());
         let seen = Arc::new(AtomicUsize::new(0));
         if counted {
@@ -246,9 +298,13 @@ impl Browser {
         }
         let work = cx.background_spawn(async move {
             let proxy = proxy.as_ref();
-            // Read every time: someone may have moved the workspace.
-            let root = workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?;
-            if allowed.as_ref() != Some(&root) {
+            let root = match doing {
+                // Touches no file here.
+                Task::Edit(_) => String::new(),
+                // Read every time: someone may have moved the workspace.
+                _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
+            };
+            if !root.is_empty() && allowed.as_ref() != Some(&root) {
                 return Ok(Step::Folder(root));
             }
             let said = match &doing {
@@ -259,11 +315,12 @@ impl Browser {
                 Task::Shelf(what, change) => {
                     workspace::shelf(&cfg, &root, *what, *change, &seen, &cancel, proxy)
                 }
+                Task::Edit(what) => workspace::edit(&cfg, what, &cancel, proxy),
                 Task::Submit(what) => workspace::submit(&cfg, &root, what, &seen, &cancel, proxy),
             };
             let same = match doing {
                 Task::File(action, _) => action == Action::Sync,
-                Task::Add(_) | Task::Shelf(..) => false,
+                Task::Add(_) | Task::Shelf(..) | Task::Edit(_) => false,
                 Task::Submit(_) => said.as_ref().is_err_and(|error| error == CANCELLED),
             };
             if same {
@@ -300,7 +357,9 @@ impl Browser {
                         let submit = matches!(task, Task::Submit(_));
                         match said {
                             Ok(said) => {
-                                if submit {
+                                let used =
+                                    matches!(task, Task::Edit(Edit::New(_) | Edit::Describe(..)));
+                                if submit || used {
                                     this.description = Self::new_description(cx);
                                 }
                                 this.say(said, cx)
@@ -456,6 +515,38 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         Some(Ask::Submit) => "Confirm submit",
         _ => "Submit changelist",
     };
+    let edit = |id, label, ready, what: fn(u32, String) -> Edit| {
+        button(id, label, idle && ready)
+            .on_click(cx.listener(move |this, _, _, cx| this.press_edit(what, cx)))
+    };
+    let moving = browser.moving.is_some();
+    let place = button(
+        "move",
+        if moving {
+            "Move here"
+        } else {
+            "Move to changelist…"
+        },
+        idle && (moving || kind == Some(Kind::Open)),
+    )
+    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+        if this.moving.is_none() || event.click_count() < 2 {
+            this.press_move(cx);
+        }
+    }));
+    let empty = number > 0 && !filled && !change.as_ref().is_some_and(|c| c.shelved);
+    let remove = edit("change-delete", "Delete changelist", empty, |n, _| {
+        Edit::Delete(n)
+    });
+    let create = edit("change-new", "New changelist", true, |_, text| {
+        Edit::New(text)
+    });
+    let describe = edit(
+        "change-text",
+        "Save description",
+        number > 0,
+        Edit::Describe,
+    );
     let line = || div().flex().items_end().gap_3();
     let buttons = line()
         .child(button("act", label, ready).on_click(cx.listener(
@@ -538,6 +629,7 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                         )),
                     ),
             )
+            .child(line().children([place, create, describe, remove]))
         })
 }
 

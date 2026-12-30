@@ -18928,7 +18928,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 continue;
                             }
                             let count = st.opened.values().filter(|o| o.change == n).count();
-                            if count > 0 {
+                            if !rec.shelved.is_empty() || !rec.shelf_specs.is_empty() {
+                                drop(st);
+                                send_message_line(
+                                    &mut stream,
+                                    "805379477",
+                                    "Change %change% still has a shelf, which would be lost. Delete it with 'shelve -d -c %change%' first.",
+                                    &[("change", &n.to_string())],
+                                )?;
+                            } else if count > 0 {
                                 drop(st);
                                 send_message_line(
                                     &mut stream,
@@ -43138,6 +43146,27 @@ mod stream_creation_tests {
         // Nobody answers for a refused file.
         let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["x"])]);
         assert_eq!(frames.iter().filter(|f| f.func() == Some("release")).count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changelist_with_a_shelf_is_not_deleted() {
+        let (root, state, ws) = case_workspace("change-shelf");
+        let rec = serde_json::json!({
+            "number": 7, "user": "alice", "client": "wsa", "status": "shelved", "time": 0,
+            "description": "", "files": [],
+            "shelved": [{"depot_file": "//depot/a", "action": "edit", "content": []}],
+        });
+        state.write_ok().changes.insert(7, serde_json::from_value(rec).unwrap());
+        let delete = || {
+            let frames = run(&root, &state, &[cwd_args("user-change", &ws, &["-d", "7"])]);
+            frames.iter().filter_map(|f| f.get_str("fmt0")).collect::<Vec<_>>().join(" ")
+        };
+        assert!(delete().contains("still has a shelf"));
+        assert_eq!(state.read_ok().changes[&7].shelved.len(), 1);
+        state.write_ok().changes.get_mut(&7).unwrap().shelved.clear();
+        assert!(delete().contains("deleted"));
+        assert!(!state.read_ok().changes.contains_key(&7));
         let _ = std::fs::remove_dir_all(&root);
     }
 

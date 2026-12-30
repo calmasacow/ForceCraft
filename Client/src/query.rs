@@ -270,8 +270,8 @@ pub struct Pending {
     pub files: Vec<OpenFile>,
 }
 
-/// The open files of the workspace `cfg.client` by changelist, the default one
-/// first, then the newest. At most [`MAX_OPEN`] files and [`MAX_CHANGES`]
+/// The open files of the workspace `cfg.client` by changelist, always the
+/// default one first, then the newest. At most [`MAX_OPEN`] files and [`MAX_CHANGES`]
 /// changelists of each kind; empty changelists are included.
 pub fn pending(
     cfg: &Config,
@@ -284,6 +284,8 @@ pub fn pending(
         let text = record["change"].as_str().unwrap_or_default();
         text.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
     };
+    // Files can be put there also while it is empty.
+    changes.entry(Reverse(0)).or_default();
     let mut many = false;
     // A changelist with shelved files is no longer listed as pending.
     for status in ["pending", "shelved"] {
@@ -345,9 +347,7 @@ pub fn pending(
         .into_iter()
         .map(|(Reverse(number), change)| Pending { number, ..change })
         .collect();
-    if out.last().is_some_and(|last| last.number == 0) {
-        out.rotate_right(1);
-    }
+    out.rotate_right(1);
     Ok((out, summary))
 }
 

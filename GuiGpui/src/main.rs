@@ -111,6 +111,8 @@ struct Browser {
     acting: bool,
     /// The file dialog of the system is open.
     choosing: bool,
+    /// The open file that waits for its new changelist.
+    moving: Option<String>,
     /// Text of a listed file. It goes when the rows go.
     preview: Option<preview::Preview>,
     focus: FocusHandle,
@@ -167,6 +169,7 @@ impl Browser {
             allowed: None,
             acting: false,
             choosing: false,
+            moving: None,
             preview: None,
             focus,
         }
@@ -249,6 +252,7 @@ impl Browser {
     }
 
     fn clear_rows(&mut self) {
+        self.moving = None;
         self.listing = Listing::default();
         self.cursor = 0;
         self.ask = None;
@@ -369,6 +373,8 @@ impl Browser {
             token.cancel();
             self.status = "Cancelling…".into();
             cx.notify();
+        } else if self.moving.take().is_some() {
+            self.say("Not moved", cx);
         }
     }
 
@@ -1387,6 +1393,94 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_file_is_taken_to_the_changelist_that_is_chosen_next(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let open = |change: &'static str| -> Vec<Reply> {
+            vec![
+                Box::new(|_, stream| {
+                    let fields = [
+                        ("code0", "352327887"),
+                        ("fmt0", "%change%%description%"),
+                        ("change", "Change 7"),
+                        ("description", "fix"),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&fields));
+                }),
+                Box::new(|_, _| ()),
+                Box::new(move |_, stream| {
+                    let fields = [
+                        ("depotFile", "//depot/a"),
+                        ("action", "edit"),
+                        ("change", change),
+                        ("func", "client-FstatInfo"),
+                    ];
+                    send(stream, &message(&fields));
+                }),
+            ]
+        };
+        let mut replies = open("default");
+        // Goes without the question about the folder: no file is touched.
+        replies.push(Box::new(|command, stream| {
+            assert_eq!(command.func(), Some("user-reopen"));
+            assert_eq!(command.args(), [&b"-c"[..], b"7", b"//depot/a"]);
+            let text = "//depot/a#1 - reopened; change 7";
+            let said = [
+                ("code0", "318773544"),
+                ("fmt0", text),
+                ("func", "client-Message"),
+            ];
+            send(stream, &message(&said));
+        }));
+        replies.extend(open("change 7"));
+        let (port, server) = serve_all(replies);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        click("open-files", cx);
+        // Row 0 is the default changelist, row 1 its file, row 2 changelist 7.
+        for (id, reason) in [
+            ("move", "Choose a file first"),
+            ("change-new", "Enter a description first"),
+            ("change-text", "Enter a description first"),
+            ("change-delete", "Choose a numbered changelist first"),
+        ] {
+            click(id, cx);
+            says(reason, true, cx);
+        }
+        click("row-1", cx);
+        click("move", cx);
+        says("Choose a changelist for //depot/a", false, cx);
+        cx.simulate_keystrokes("escape");
+        says("Not moved", false, cx);
+        click("move", cx);
+        click("row-2", cx);
+        click("move", cx);
+        says("reopened; change 7", false, cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.listing.rows[2].change, "change 7");
+            assert!(this.moving.is_none() && this.listing.rows[1].kind == Kind::Change);
+        });
+        server.join().unwrap();
+        click("change-delete", cx);
+        says("This changelist has open files", true, cx);
+    }
+
+    #[gpui::test]
     fn a_shelf_is_replaced_or_deleted_only_after_a_question(cx: &mut TestAppContext) {
         use query::tests::{message, serve_all, Reply};
         let base = std::env::temp_dir().canonicalize().unwrap();
@@ -1507,6 +1601,9 @@ mod tests {
             });
         };
         click("open-files", cx);
+        click("shelve", cx);
+        says("The default changelist has no shelf", true, cx);
+        click("row-1", cx);
         for id in ["unshelve", "unshelf"] {
             click(id, cx);
             says("This changelist has no shelf", true, cx);

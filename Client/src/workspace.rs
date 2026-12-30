@@ -5,7 +5,7 @@
 //! nor notices that the workspace changed meanwhile, so both happen here.
 //!
 //! Also gets files of that workspace, checks them out, adds,
-//! deletes, reverts, shelves and submits them.
+//! deletes, reverts, shelves and submits them, and edits changelists.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
@@ -702,6 +702,78 @@ pub fn shelf(
     }
 }
 
+/// A change to the pending changelists. No file on disk is touched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Creates one with this description.
+    New(String),
+    Describe(u32, String),
+    /// Refused while it holds open files or a shelf.
+    Delete(u32),
+    /// Puts an open file, named by its depot path, into this changelist; the
+    /// other half of a move goes along. 0 is the default changelist.
+    Move(String, u32),
+}
+
+/// Never tries twice. Returns what happened.
+pub fn edit(
+    cfg: &Config,
+    what: &Edit,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let ask = |args: &[&str], func| run(cfg, func, args, true, cancel, proxy);
+    // The server reports some refusals as if they were not.
+    let done = |said: Option<String>, word: &str| match said {
+        Some(said) if said.contains(word) => Ok(said),
+        said => Err(said.unwrap_or_else(|| "the server gave no answer".into())),
+    };
+    let (number, text) = match what {
+        Edit::Delete(number) => {
+            let (_, said) = ask(&["-d", &number.to_string()], "user-change")?;
+            return done(said, " deleted.");
+        }
+        Edit::Move(path, change) => {
+            if !path.starts_with("//") || !plain(path) {
+                return Err("This name cannot be requested safely; use fcc".into());
+            }
+            let change = match change {
+                0 => "default".to_string(),
+                n => n.to_string(),
+            };
+            let (_, said) = ask(&["-c", &change, path], "user-reopen")?;
+            return done(said, " - reopened");
+        }
+        Edit::New(text) => (None, text),
+        Edit::Describe(number, text) => (Some(number.to_string()), text),
+    };
+    let mut args = vec!["-o"];
+    args.extend(number.as_deref());
+    let (outcome, _) = run(cfg, "user-change", &args, false, cancel, proxy)?;
+    let form = outcome.spec.ok_or("the server sent no changelist form")?;
+    let form = without_help(&form);
+    if let Some(number) = &number {
+        let status = values(&form, "Status").join(" ");
+        if values(&form, "Change") != [number.clone()] || !matches!(&*status, "pending" | "shelved")
+        {
+            return Err(format!("Changelist {number} is not pending any more"));
+        }
+        if values(&form, "Description").len() > 1 {
+            return Err(format!(
+                "The description of changelist {number} has several lines, which would be lost; \
+                 use fcc change {number}"
+            ));
+        }
+    }
+    let mut cfg = cfg.clone();
+    cfg.input_spec = Some(replace(&form, "Description", &[text.clone()], true));
+    let (_, said) = run(&cfg, "user-change", &["-i"], true, cancel, proxy)?;
+    match number {
+        Some(number) => Ok(format!("Description of changelist {number} saved")),
+        None => done(said, " created"),
+    }
+}
+
 /// One changelist as the user saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Submission {
@@ -993,6 +1065,95 @@ mod tests {
         let mut fields = vec![("depotFile", "//depot/a"), ("func", "client-FstatInfo")];
         fields.extend(revs);
         send(stream, &fields);
+    }
+
+    #[test]
+    fn a_changelist_edit_keeps_what_it_was_not_asked_to_change() {
+        fn form(stream: &mut TcpStream, number: &str, status: &str, text: &str) {
+            let form = format!(
+                "# Help\n\nChange:\t{number}\n\nStatus:\t{status}\n\n\
+                 Description:\n\t{text}\n\nFiles:\n\t//depot/a\t# edit\n"
+            );
+            send(stream, &[("data", &form), ("func", "client-OutputData")]);
+        }
+        fn saved(command: &Message, stream: &mut TcpStream) -> String {
+            assert_eq!(command.func(), Some("user-change"));
+            assert_eq!(command.args(), [&b"-i"[..]]);
+            let ask = [
+                ("confirm", "dm-UpdateChangeSpec"),
+                ("func", "client-InputData"),
+            ];
+            send(stream, &ask);
+            let form = decode(stream).unwrap().unwrap();
+            form.get_str("data").unwrap().to_string()
+        }
+        let try_it = |what: Edit, steps: Vec<Step>| {
+            let (port, server) = serve(steps);
+            let said = edit(&config(port), &what, &CancelToken::new(), None);
+            server.join().unwrap();
+            said
+        };
+        let said = try_it(
+            Edit::New("fix it".into()),
+            vec![
+                |command, stream| {
+                    assert_eq!(command.args(), [&b"-o"[..]]);
+                    form(stream, "new", "new", "<enter description here>");
+                },
+                |command, stream| {
+                    let form = saved(command, stream);
+                    assert!(form.starts_with("Change:\tnew\n"), "{form}");
+                    assert!(form.contains("Description:\n\tfix it\n"), "{form}");
+                    say(stream, "318773448", "Change 8 created.");
+                },
+            ],
+        );
+        assert_eq!(said.unwrap(), "Change 8 created.");
+        let said = try_it(
+            Edit::Describe(7, "new text".into()),
+            vec![
+                |command, stream| {
+                    assert_eq!(command.args(), [&b"-o"[..], b"7"]);
+                    form(stream, "7", "pending", "old");
+                },
+                |command, stream| {
+                    let form = saved(command, stream);
+                    assert!(form.contains("\tnew text\n") && !form.contains("old"));
+                    assert!(form.contains("//depot/a\t# edit"), "{form}");
+                    say(stream, "318773448", "Change 7 created.");
+                },
+            ],
+        );
+        assert_eq!(said.unwrap(), "Description of changelist 7 saved");
+        // Neither a submitted changelist nor a longer text is overwritten.
+        let steps: [(Step, &str); 2] = [
+            (|_, s| form(s, "7", "submitted", "old"), "not pending"),
+            (|_, s| form(s, "7", "pending", "a\n\tb"), "several lines"),
+        ];
+        for (step, why) in steps {
+            let said = try_it(Edit::Describe(7, "x".into()), vec![step]);
+            assert!(said.unwrap_err().contains(why));
+        }
+        // The server sends this refusal like any other answer.
+        let said = try_it(
+            Edit::Delete(7),
+            vec![|command, stream| {
+                assert_eq!(command.args(), [&b"-d"[..], b"7"]);
+                say(stream, "301996234", "Change 7 has 1 open file(s)");
+            }],
+        );
+        assert!(said.unwrap_err().contains("open file"));
+        let said = try_it(
+            Edit::Move("//depot/a".into(), 0),
+            vec![|command, stream| {
+                assert_eq!(command.func(), Some("user-reopen"));
+                assert_eq!(command.args(), [&b"-c"[..], b"default", b"//depot/a"]);
+                say(stream, "318773544", "//depot/a#1 - nothing changed");
+            }],
+        );
+        assert!(said.is_err());
+        let said = try_it(Edit::Move("//depot/...".into(), 7), vec![]);
+        assert!(said.unwrap_err().contains("safely"));
     }
 
     #[test]
