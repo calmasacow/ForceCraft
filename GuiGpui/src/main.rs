@@ -553,7 +553,8 @@ impl Browser {
                 } = row.clone();
                 let current = ix == self.cursor;
                 let label = match kind {
-                    Kind::Change => format!("{path}, {action}"),
+                    Kind::Change if filetype.is_empty() => format!("{path}, {action}"),
+                    Kind::Change => format!("{path}, {action}, {filetype}"),
                     _ => format!("{path}, {rev}, {action}, {change}, {filetype}"),
                 };
                 cells([path, rev, action, change, filetype].map(SharedString::from))
@@ -1381,6 +1382,160 @@ mod tests {
         view.read_with(cx, |this, cx| {
             assert_eq!(this.description.read(cx).text(), "");
         });
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_shelf_is_replaced_or_deleted_only_after_a_question(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-shelf-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.to_str().unwrap().to_string();
+        let workspace = || -> Reply {
+            let form = format!("Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{root}\n");
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        // Changelist 7 with one open file, or only with its shelf.
+        let open = |shelved: bool, file: bool| -> Vec<Reply> {
+            let change = move |wanted: bool| -> Reply {
+                Box::new(move |_, stream| {
+                    let fields = [
+                        ("code0", "352327887"),
+                        ("fmt0", "%change%%description%"),
+                        ("change", "Change 7"),
+                        ("description", "fix"),
+                        ("func", "client-Message"),
+                    ];
+                    if wanted {
+                        send(stream, &message(&fields));
+                    }
+                })
+            };
+            vec![
+                change(!shelved),
+                change(shelved),
+                Box::new(move |command, stream| {
+                    assert_eq!(command.func(), Some("user-opened"));
+                    let fields = [
+                        ("depotFile", "//depot/a"),
+                        ("action", "edit"),
+                        ("change", "change 7"),
+                        ("func", "client-FstatInfo"),
+                    ];
+                    if file {
+                        send(stream, &message(&fields));
+                    }
+                }),
+            ]
+        };
+        type Said = &'static [(&'static str, &'static str)];
+        let shelf = |func: &'static str, args: &'static [&'static str], said: Said| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some(func));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                for (code, text) in said {
+                    let said = [
+                        ("code0", *code),
+                        ("fmt0", *text),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&said));
+                }
+            })
+        };
+        let shelve = || {
+            let said: Said = &[
+                ("285219968", "Shelving files for change 7."),
+                ("285219968", "edit //depot/a#1"),
+                ("285219968", "Change 7 files shelved."),
+            ];
+            shelf("user-shelve", &["-c", "7"], said)
+        };
+        let mut replies = open(false, true);
+        replies.push(workspace());
+        // Another window shelved it meanwhile: nothing is sent.
+        replies.push(workspace());
+        replies.extend(open(true, true));
+        replies.extend(open(false, true));
+        replies.push(workspace());
+        replies.extend(open(false, true));
+        replies.push(shelve());
+        replies.extend(open(true, true));
+        replies.push(workspace());
+        replies.push(shelve());
+        replies.extend(open(true, true));
+        replies.push(workspace());
+        replies.push(shelf(
+            "user-unshelve",
+            &["-s", "7", "-c", "7"],
+            &[
+                ("285219968", "//depot/b#1 - unshelved, opened for edit"),
+                ("805379471", "//depot/a - not unshelved, already open"),
+            ],
+        ));
+        replies.extend(open(true, false));
+        replies.push(workspace());
+        replies.push(shelf(
+            "user-shelve",
+            &["-d", "-c", "7"],
+            &[("285219968", "Change 7 shelved files deleted.")],
+        ));
+        replies.extend(open(false, false));
+        let (port, server) = serve_all(replies);
+
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        click("open-files", cx);
+        for id in ["unshelve", "unshelf"] {
+            click(id, cx);
+            says("This changelist has no shelf", true, cx);
+        }
+        click("shelve", cx);
+        says("The server says this workspace is in", false, cx);
+        click("act", cx);
+        says("has a shelf by now", true, cx);
+        click("shelve", cx);
+        says("Change 7 files shelved.", false, cx);
+
+        click("shelve", cx);
+        says("Replace the shelf of Changelist 7: fix", false, cx);
+        // Another button is another question.
+        click("unshelf", cx);
+        says("Delete the shelf of Changelist 7: fix?", false, cx);
+        click("shelve", cx);
+        says("Replace the shelf", false, cx);
+        click("shelve", cx);
+        says("Change 7 files shelved.", false, cx);
+
+        click("unshelve", cx);
+        says("already open · 1 file unshelved", true, cx);
+        // Nothing is open now, but the shelf is still within reach.
+        click("shelve", cx);
+        says("This changelist has no open files", true, cx);
+        click("unshelf", cx);
+        click("unshelf", cx);
+        says("Change 7 shelved files deleted.", false, cx);
         server.join().unwrap();
         std::fs::remove_dir_all(&base).unwrap();
     }

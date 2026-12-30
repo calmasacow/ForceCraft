@@ -15,7 +15,8 @@ pub enum Kind {
     Depot,
     /// Open in the workspace; the revision is the one it was opened from.
     Open,
-    /// Heads the open files of one changelist.
+    /// Heads the open files of one changelist. The action is their number, the
+    /// file type is `shelved` if the server keeps copies for the changelist.
     Change,
 }
 
@@ -117,6 +118,7 @@ pub fn open_files(
     for query::Pending {
         number,
         description,
+        shelved,
         files,
     } in changes
     {
@@ -124,6 +126,10 @@ pub fn open_files(
             (0, _) => "Default changelist".into(),
             (n, "") => format!("Changelist {n}"),
             (n, text) => format!("Changelist {n}: {text}"),
+        };
+        let change = match number {
+            0 => "default".into(),
+            n => format!("change {n}"),
         };
         let count = match files.len() {
             1 => "1 file".into(),
@@ -133,6 +139,8 @@ pub fn open_files(
             kind: Kind::Change,
             path: name,
             action: count,
+            change: change.clone(),
+            filetype: if shelved { "shelved" } else { "" }.into(),
             ..Row::default()
         });
         rows.extend(files.into_iter().map(|file| Row {
@@ -140,10 +148,7 @@ pub fn open_files(
             path: file.path,
             rev: file.rev,
             action: file.action,
-            change: match number {
-                0 => "default".into(),
-                n => format!("change {n}"),
-            },
+            change: change.clone(),
             filetype: file.filetype,
         }));
     }

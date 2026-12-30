@@ -265,6 +265,8 @@ pub struct Pending {
     /// 0 is the default changelist.
     pub number: u32,
     pub description: String,
+    /// The server keeps copies of files for it.
+    pub shelved: bool,
     pub files: Vec<OpenFile>,
 }
 
@@ -304,8 +306,9 @@ pub fn pending(
                 let first = text.lines().find(|line| !line.trim().is_empty());
                 let number = number(record);
                 if number > 0 {
-                    changes.entry(Reverse(number)).or_default().description =
-                        display(first.unwrap_or_default().trim());
+                    let change = changes.entry(Reverse(number)).or_default();
+                    change.description = display(first.unwrap_or_default().trim());
+                    change.shelved |= status == "shelved";
                 }
             },
         )?;
@@ -588,6 +591,7 @@ mod tests {
             .iter()
             .map(|c| {
                 let files: Vec<_> = c.files.iter().map(|f| f.path.as_str()).collect();
+                assert_eq!(c.shelved, c.number == 8);
                 (c.number, c.description.as_str(), files)
             })
             .collect();

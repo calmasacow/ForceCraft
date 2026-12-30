@@ -5,7 +5,7 @@
 //! nor notices that the workspace changed meanwhile, so both happen here.
 //!
 //! Also gets files of that workspace, checks them out, adds,
-//! deletes, reverts and submits them.
+//! deletes, reverts, shelves and submits them.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
@@ -379,8 +379,8 @@ pub fn local_root(spec: &Spec, host: &str) -> Result<String, String> {
     Ok(root.to_string())
 }
 
-/// What a sync or an add did. The server announces a file before it is
-/// written, so `seen` only tells how far a sync is.
+/// What a sync, an add or a shelf command did. The server announces a file
+/// before it is written, so `seen` only tells how far a sync is.
 struct Synced<'a> {
     seen: &'a AtomicUsize,
     removed: usize,
@@ -388,20 +388,30 @@ struct Synced<'a> {
     failed: usize,
     first: Option<String>,
     note: Option<String>,
+    /// The last line about no file in particular.
+    last: Option<String>,
 }
 
 impl Ui for Synced<'_> {
     fn line(&mut self, text: &str, error: bool) {
         if error {
             self.failed += 1;
+            let text = text.strip_prefix("fcc: ").unwrap_or(text);
             self.first
                 .get_or_insert_with(|| crate::query::display(text));
-        } else if text.contains(" - refreshing ") || text.ends_with(" - opened for add") {
+        } else if text.contains(" - refreshing ")
+            || text.ends_with(" - opened for add")
+            || text.contains(" - unshelved, opened for ")
+            // `edit //depot/a#1`, from a shelve.
+            || (!text.starts_with("//") && text.contains(" //"))
+        {
             self.seen.fetch_add(1, Ordering::Relaxed);
         } else if text.contains(" - deleted as ") {
             self.removed += 1;
         } else if text.ends_with(" - is opened and not being changed") {
             self.open += 1;
+        } else if !text.starts_with("//") {
+            self.last = Some(crate::query::display(text));
         }
     }
 
@@ -427,6 +437,7 @@ impl<'a> Synced<'a> {
             failed: 0,
             first: None,
             note: None,
+            last: None,
         }
     }
 
@@ -624,6 +635,71 @@ pub fn act(
     };
     let (_, said) = run(&cfg, func, &[path], true, cancel, proxy)?;
     said.ok_or_else(|| "the server gave no answer".into())
+}
+
+/// What to do with the shelf of a changelist: the copies the server keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shelf {
+    /// Shelves the open files. Refused when there is a shelf by now.
+    Save,
+    /// Shelves the open files in place of the shelf there is.
+    Replace,
+    /// Opens the shelved files here. Never replaces local work.
+    Restore,
+    Delete,
+}
+
+/// Runs `what` for the numbered changelist `change`. `root` is as for [`act`].
+/// Never tries twice. Returns what happened. `seen` counts the files while it
+/// runs.
+pub fn shelf(
+    cfg: &Config,
+    root: &str,
+    what: Shelf,
+    change: u32,
+    seen: &AtomicUsize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    if what == Shelf::Save {
+        // ponytail: a shelf made between this and the shelve is still replaced.
+        let (changes, summary) = crate::query::pending(cfg, cancel, proxy)?;
+        if summary.truncated {
+            return Err("Too much is open to look for an older shelf; use fcc shelve".into());
+        }
+        if changes.iter().any(|c| c.number == change && c.shelved) {
+            return Err("This changelist has a shelf by now; look at the new list".into());
+        }
+    }
+    let number = change.to_string();
+    let (func, args) = match what {
+        Shelf::Save | Shelf::Replace => ("user-shelve", vec!["-c", &number]),
+        Shelf::Restore => ("user-unshelve", vec!["-s", &number, "-c", &number]),
+        Shelf::Delete => ("user-shelve", vec!["-d", "-c", &number]),
+    };
+    let args: Vec<String> = args.into_iter().map(String::from).collect();
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let mut ui = Synced::new(seen);
+    let session =
+        Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
+            .map_err(RunFailure::message)?;
+    let result = session.run_cancellable(func, &args);
+    let restored = files(seen.load(Ordering::Relaxed), "unshelved");
+    let restored = restored.filter(|_| what == Shelf::Restore);
+    match result {
+        Ok(outcome) if outcome.error || ui.failed > 0 => {
+            Err(ui.failure(&restored.unwrap_or_default()))
+        }
+        Ok(_) => restored
+            .or(ui.last)
+            .or(ui.note)
+            .ok_or_else(|| "the server gave no answer".into()),
+        Err(failure) => Err(format!(
+            "{}. The server may already have done it; look before trying again",
+            failure.message()
+        )),
+    }
 }
 
 /// One changelist as the user saw it.

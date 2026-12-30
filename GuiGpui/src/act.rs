@@ -1,12 +1,12 @@
 //! Checks out, reverts, deletes and gets the chosen file, gets a whole folder,
-//! adds new files, or submits a changelist.
+//! adds new files, shelves and unshelves, or submits a changelist.
 
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
-use forcecraft_client::workspace::{self, Action, Submission};
+use forcecraft_client::workspace::{self, Action, Shelf, Submission};
 use gpui::{
     actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions,
 };
@@ -23,6 +23,7 @@ const SUBMIT: &str = "Submit";
 pub enum Task {
     File(Action, String),
     Add(Vec<PathBuf>),
+    Shelf(Shelf, u32),
     Submit(Submission),
 }
 
@@ -32,6 +33,8 @@ pub enum Ask {
     Revert,
     /// The server named this folder; the user has not agreed to it yet.
     Folder(String, Task),
+    /// A shelf is lost.
+    Shelf(Shelf),
     Submit,
     /// Closing the window while the server still has to answer.
     Close,
@@ -85,7 +88,13 @@ impl Browser {
             return;
         }
         let confirmed = self.ask.take() == Some(Ask::Submit);
-        let Some((name, change, files)) = changelist(self) else {
+        let Some(Change {
+            name,
+            number: change,
+            files,
+            ..
+        }) = changelist(self).filter(|change| !change.files.is_empty())
+        else {
             return self.refuse("This changelist has no open files".into(), cx);
         };
         if self.listing.truncated {
@@ -112,6 +121,31 @@ impl Browser {
         };
         self.ask = Some(Ask::Submit);
         self.say(format!("Submit {count} of {name}?"), cx);
+    }
+
+    /// Asks first where a shelf would be lost.
+    fn press_shelf(&mut self, what: Shelf, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.listed.is_some() {
+            return;
+        }
+        let confirmed = self.ask.take() == Some(Ask::Shelf(what));
+        let Some(change) = changelist(self) else {
+            return;
+        };
+        if let Some(reason) = change.no_shelf(what) {
+            return self.refuse(reason.into(), cx);
+        }
+        let name = &change.name;
+        let question = match what {
+            Shelf::Replace => format!("Replace the shelf of {name} with its open files?"),
+            Shelf::Delete => format!("Delete the shelf of {name}? Open files stay as they are"),
+            Shelf::Save | Shelf::Restore => String::new(),
+        };
+        if confirmed || question.is_empty() {
+            return self.start(Task::Shelf(what, change.number), cx);
+        }
+        self.ask = Some(Ask::Shelf(what));
+        self.say(question, cx);
     }
 
     /// An empty description field.
@@ -198,6 +232,9 @@ impl Browser {
             Task::Add(_) => ("Adding…", true),
             Task::File(Action::Revert, _) => ("Reverting…", false),
             Task::File(Action::Sync, _) => ("Getting the newest…", true),
+            Task::Shelf(Shelf::Restore, _) => ("Unshelving…", true),
+            Task::Shelf(Shelf::Delete, _) => ("Deleting the shelf…", false),
+            Task::Shelf(..) => ("Shelving…", true),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
@@ -219,11 +256,14 @@ impl Browser {
                     workspace::act(&cfg, &root, *action, path, &seen, &cancel, proxy)
                 }
                 Task::Add(paths) => workspace::add(&cfg, &root, paths, &seen, &cancel, proxy),
+                Task::Shelf(what, change) => {
+                    workspace::shelf(&cfg, &root, *what, *change, &seen, &cancel, proxy)
+                }
                 Task::Submit(what) => workspace::submit(&cfg, &root, what, &seen, &cancel, proxy),
             };
             let same = match doing {
                 Task::File(action, _) => action == Action::Sync,
-                Task::Add(_) => false,
+                Task::Add(_) | Task::Shelf(..) => false,
                 Task::Submit(_) => said.as_ref().is_err_and(|error| error == CANCELLED),
             };
             if same {
@@ -315,23 +355,56 @@ impl Browser {
     }
 }
 
-/// The changelist the chosen row belongs to: its name, its number and its files.
-fn changelist(browser: &Browser) -> Option<(String, u32, Vec<(String, String)>)> {
+struct Change {
+    name: String,
+    /// 0 is the default changelist.
+    number: u32,
+    shelved: bool,
+    /// Depot path and action of each open file.
+    files: Vec<(String, String)>,
+}
+
+impl Change {
+    /// Why `what` cannot be done.
+    fn no_shelf(&self, what: Shelf) -> Option<&'static str> {
+        match what {
+            Shelf::Save if self.number == 0 => {
+                Some("The default changelist has no shelf; use a numbered one")
+            }
+            Shelf::Save | Shelf::Replace if self.files.is_empty() => {
+                Some("This changelist has no open files")
+            }
+            Shelf::Restore | Shelf::Delete if !self.shelved => Some("This changelist has no shelf"),
+            _ => None,
+        }
+    }
+}
+
+/// The changelist the chosen row belongs to.
+fn changelist(browser: &Browser) -> Option<Change> {
     let rows = &browser.listing.rows;
     let head = rows
         .get(..=browser.cursor)?
         .iter()
         .rposition(|row| row.kind == Kind::Change)?;
-    let files: Vec<&Row> = rows[head + 1..]
+    let files = rows[head + 1..]
         .iter()
         .take_while(|row| row.kind == Kind::Open)
+        .map(|row| (row.path.clone(), row.action.clone()))
         .collect();
-    let number = files.first()?.change.strip_prefix("change ");
-    let number = number.map_or(Some(0), |n| n.parse().ok())?;
-    let files = files
-        .iter()
-        .map(|row| (row.path.clone(), row.action.clone()));
-    Some((rows[head].path.clone(), number, files.collect()))
+    let Row {
+        path,
+        change,
+        filetype,
+        ..
+    } = &rows[head];
+    let number = change.strip_prefix("change ");
+    Some(Change {
+        name: path.clone(),
+        number: number.map_or(Some(0), |n| n.parse().ok())?,
+        shelved: !filetype.is_empty(),
+        files,
+    })
 }
 
 /// Everything below the listed folder, also where the list stops at it.
@@ -356,20 +429,35 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let file = idle && kind == Some(Kind::Depot);
     let folder = folder(browser).filter(|_| idle);
     let open = browser.listed.is_none() && kind.is_some();
+    let change = changelist(browser);
+    let filled = change.as_ref().is_some_and(|c| !c.files.is_empty());
+    let number = change.as_ref().map_or(0, |c| c.number);
+    let save = match change.as_ref().is_some_and(|c| c.shelved) {
+        true => Shelf::Replace,
+        false => Shelf::Save,
+    };
+    let shelves = [
+        (save, "shelve", "Shelve", "Confirm shelve"),
+        (Shelf::Restore, "unshelve", "Unshelve", ""),
+        (Shelf::Delete, "unshelf", "Delete shelf", "Confirm delete"),
+    ]
+    .map(|(what, id, label, confirm)| {
+        let asked = browser.ask == Some(Ask::Shelf(what));
+        let ready = idle && change.as_ref().is_some_and(|c| c.no_shelf(what).is_none());
+        button(id, if asked { confirm } else { label }, ready).on_click(cx.listener(
+            move |this, event: &gpui::ClickEvent, _, cx| {
+                if this.ask.is_none() || event.click_count() < 2 {
+                    this.press_shelf(what, cx);
+                }
+            },
+        ))
+    });
     let submit = match browser.ask {
         Some(Ask::Submit) => "Confirm submit",
         _ => "Submit changelist",
     };
-    div()
-        .flex()
-        .flex_none()
-        .items_end()
-        .gap_3()
-        .px_4()
-        .py_2()
-        .bg(rgb(PANEL))
-        .border_t_1()
-        .border_color(rgb(BORDER))
+    let line = || div().flex().items_end().gap_3();
+    let buttons = line()
         .child(button("act", label, ready).on_click(cx.listener(
             |this, event: &gpui::ClickEvent, _, cx| {
                 // A double click must not answer the question it just raised.
@@ -411,29 +499,44 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             button("add", "Add files…", idle && !browser.choosing)
                 .on_click(cx.listener(|this, _, _, cx| this.choose(cx))),
         )
+        .when(open, |s| s.children(shelves));
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .px_4()
+        .py_2()
+        .bg(rgb(PANEL))
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .child(buttons)
         .when(open, |s| {
-            let label = match changelist(browser) {
-                Some((_, number, _)) if number > 0 => "Description (empty: keep the present one)",
-                _ => "Description",
+            let label = match number {
+                0 => "Description",
+                _ => "Description (empty: keep the present one)",
             };
             s.child(
-                labelled(label, &browser.description)
-                    .key_context(SUBMIT)
-                    // Never the second answer: a held key would give both.
-                    .on_action(cx.listener(|this, _: &AskSubmit, _, cx| {
-                        if this.ask.is_none() {
-                            this.press_submit(cx);
-                        }
-                    })),
-            )
-            .child(
-                button("submit", submit, idle && changelist(browser).is_some()).on_click(
-                    cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                        if this.ask.is_none() || event.click_count() < 2 {
-                            this.press_submit(cx);
-                        }
-                    }),
-                ),
+                line()
+                    .child(
+                        labelled(label, &browser.description)
+                            .key_context(SUBMIT)
+                            // Never the second answer: a held key would give both.
+                            .on_action(cx.listener(|this, _: &AskSubmit, _, cx| {
+                                if this.ask.is_none() {
+                                    this.press_submit(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("submit", submit, idle && filled).on_click(cx.listener(
+                            |this, event: &gpui::ClickEvent, _, cx| {
+                                if this.ask.is_none() || event.click_count() < 2 {
+                                    this.press_submit(cx);
+                                }
+                            },
+                        )),
+                    ),
             )
         })
 }
