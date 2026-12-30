@@ -5022,3 +5022,4 @@ ships in both 17-entry release archives.
 | [`1800-whole-moves.txt`](1800-whole-moves.txt) | fork #85, #87 | Both names of a move stay together; opening an open file again changes nothing by surprise. |
 | [`1801-native-add-delete.txt`](1801-native-add-delete.txt) | fork #89, #90 | The native window adds and deletes files; adding many files keeps every type. |
 | [`1802-safe-unshelve.txt`](1802-safe-unshelve.txt) | fork #92, #93 | Unshelve leaves local work alone; a shelf keeps its revision, type and moves. |
+| [`1803-native-shelves.txt`](1803-native-shelves.txt) | fork #97 | The native window shelves, unshelves and deletes shelves, and asks before a shelf is lost. |

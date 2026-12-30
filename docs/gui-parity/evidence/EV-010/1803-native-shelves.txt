@@ -1,0 +1,39 @@
+EV-010 1803 — Fork #97 at 599f6ec
+
+The native window shelves, unshelves and deletes shelves. Release build on a
+private display, driven by keyboard against a live local server. Changelist 2
+holds an edit of a and a new file c. After each step fcc was asked too.
+
+  step                              window                        fcc
+  Shelve                            asks for the folder once;    2 is shelved
+                                    heading says "shelved"
+  Shelve again                      asks to replace the shelf    unchanged
+  Confirm shelve                    shelf replaced               2 is shelved
+  Unshelve while both are open      names one file "(and 1       both files open,
+                                    more)", in red               as before
+  both reverted, list loaded again  "0 files", "shelved"         nothing open
+  Unshelve                          "2 files unshelved"          both open in 2 with
+                                                                 their shelved text
+  Delete shelf                      asks; open files stay        unchanged
+  Confirm delete                    "shelved" is gone            no shelf, both open
+
+The first try had the new buttons beside the description field, which left it
+too narrow. The field and Submit now have a line of their own.
+
+A window test with a scripted server covers: nothing sent when another window
+shelved the changelist meanwhile, a question that does not carry over to
+another button, a partial unshelve, and a changelist with only a shelf.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1751 passed, 2 ignored. Server 878, client 307, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with desktop and ui-tests: 40 passed.
+After the gate the button layout changed and Shelve got a refusal for lists that
+were cut off; the client and GPUI suites were run again.
+
+Limits: a changelist is shelved whole, and only numbered ones. Files of a shelf
+are not listed. A shelf made by someone else in the moment between the check and
+the shelve is replaced. Shelves of other workspaces are not shown. Loading the
+list again takes the keyboard focus off the buttons.
+Not tried: a mouse, the reference client, replicas, the reference parity suites,
+macOS, a Windows window, screen readers.
