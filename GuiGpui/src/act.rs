@@ -299,7 +299,8 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         (_, Some(Kind::Open)) => "Revert",
         _ => "Check out",
     };
-    let ready = browser.running.is_none() && kind.is_some_and(|k| k != Kind::Change);
+    let asked = matches!(browser.ask, Some(Ask::Folder(..)));
+    let ready = browser.running.is_none() && (asked || kind.is_some_and(|k| k != Kind::Change));
     let idle = browser.running.is_none();
     let file = idle && kind == Some(Kind::Depot);
     let folder = folder(browser).filter(|_| idle);
@@ -346,7 +347,10 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             )
         })
         .when(open, |s| {
-            let label = "Description (empty: the one the changelist has)";
+            let label = match changelist(browser) {
+                Some((_, number, _)) if number > 0 => "Description (empty: keep the present one)",
+                _ => "Description",
+            };
             s.child(
                 labelled(label, &browser.description)
                     .key_context(SUBMIT)
