@@ -2384,6 +2384,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
                 row.map_err(io_err)?;
             let mut record: OpenedFile = if body.trim().is_empty() {
                 OpenedFile {
+                    moved: String::new(),
                     depot_file: String::new(),
                     action: String::new(),
                     local_file: String::new(),
@@ -3650,6 +3651,7 @@ mod tests {
 
     fn opened_file(local: &str) -> OpenedFile {
         OpenedFile {
+            moved: String::new(),
             depot_file: format!("//depot/{}", local.rsplit('/').next().unwrap_or(local)),
             action: "edit".to_string(),
             local_file: local.to_string(),

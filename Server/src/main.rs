@@ -1206,6 +1206,10 @@ struct OpenedFile {
     /// them to the new epoch or lists them for re-establishment.
     #[serde(default)]
     epoch: u64,
+    /// Depot path of the other half of a move. Empty for opens saved before
+    /// this was kept, and for unshelved ones.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    moved: String,
 }
 
 impl OpenedFile {
@@ -19859,6 +19863,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             open_key(&client, &local),
                             OpenedFile {
+                                moved: String::new(),
                                 epoch: server_epoch(root),
                                 depot_file: depot.clone(),
                                 action: "add".to_string(),
@@ -20044,6 +20049,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             open_key(&client, &local),
                             OpenedFile {
+                                moved: String::new(),
                                 epoch: server_epoch(root),
                                 depot_file: depot.clone(),
                                 action: action.to_string(),
@@ -20326,25 +20332,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if !request.preview {
                     let file_type = move_type;
                     let mut st = state.write_ok();
-                    if let Some(of) = st.opened.get_mut(&open_key(&client, &from_local)) {
-                        of.action = "move/delete".to_string();
-                        if request.change.is_some() {
-                            of.change = change_number;
-                        }
-                    }
-                    st.opened.insert(
-                        open_key(&client, &to_local),
-                        OpenedFile {
-                            epoch: server_epoch(root),
-                            depot_file: to_depot.clone(),
-                            action: "move/add".to_string(),
-                            local_file: to_local.clone(),
-                            change: change_number,
-                            locked: move_exclusive,
-                            client: client.clone(),
-                            file_type,
-                        },
-                    );
+                    let target = OpenedFile {
+                        epoch: server_epoch(root),
+                        depot_file: to_depot.clone(),
+                        action: "move/add".to_string(),
+                        local_file: to_local.clone(),
+                        change: change_number,
+                        locked: move_exclusive,
+                        client: client.clone(),
+                        file_type,
+                        moved: String::new(),
+                    };
+                    open_move(&mut st, &open_key(&client, &from_local), target, request.change.is_some());
                 }
                 send_release(&mut stream)?;
             }
@@ -20379,8 +20378,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 };
                 let operands = file_operands(&args, &["-c"]);
-                let (targets, missed) =
+                let (mut targets, missed) =
                     opened_by_operands(&state.read_ok(), &client, &cwd, &operands, change);
+                add_move_halves(&state.read_ok(), &mut targets);
                 for path in &missed {
                     send_message_line(
                         &mut stream,
@@ -20410,7 +20410,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let local_path = std::path::Path::new(&local);
                         let changed = if !allow_local_io || !local_path.is_file() {
                             true
-                        } else if action == "add" || action == "branch" || action == "move/add" || action == "delete" {
+                        } else if action == "add" || action == "branch" || action.starts_with("move/") || action == "delete" {
                             true
                         } else {
                             rec.as_ref()
@@ -20861,6 +20861,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             st.opened.insert(
                                 open_key(&client, &local),
                                 OpenedFile {
+                                    moved: String::new(),
                                     epoch: server_epoch(root),
                                     depot_file: depot,
                                     action: action.to_string(),
@@ -20894,6 +20895,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             open_key(&client, &path),
                             OpenedFile {
+                                moved: String::new(),
                                 epoch: server_epoch(root),
                                 depot_file: depot,
                                 action: "add".to_string(),
@@ -21223,6 +21225,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     st.opened.insert(
                         open_key(&client, &local),
                         OpenedFile {
+                            moved: String::new(),
                             epoch: server_epoch(root),
                             depot_file: to_depot.clone(),
                             action: "branch".to_string(),
@@ -21809,6 +21812,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             state.write_ok().opened.insert(
                                 open_key(&client, &local),
                                 OpenedFile {
+                                    moved: String::new(),
                                     epoch: server_epoch(root),
                                     depot_file: f.depot_file.clone(),
                                     action: f.action.clone(),
@@ -21974,8 +21978,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if operands.is_empty() {
                     operands.push(String::new());
                 }
-                let (targets, missed) =
+                let (mut targets, missed) =
                     opened_by_operands(&state.read_ok(), &client, &cwd, &operands, None);
+                if change_arg.is_some() && type_arg.is_empty() {
+                    add_move_halves(&state.read_ok(), &mut targets);
+                }
                 for path in &missed {
                     send_message_line(
                         &mut stream,
@@ -22960,6 +22967,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             st.opened.insert(
                                 open_key(&client, &local),
                                 OpenedFile {
+                                    moved: String::new(),
                                     epoch: server_epoch(root),
                                     depot_file: to_depot.clone(),
                                     action: "branch".to_string(),
@@ -23834,6 +23842,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             open_key(&client, &local),
                             OpenedFile {
+                                moved: String::new(),
                                 epoch: server_epoch(root),
                                 depot_file: depot.clone(),
                                 action: "integrate".to_string(),
@@ -29166,8 +29175,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let shelf = requested_change.and_then(|n| shelf_blocks_submit(&state.read_ok(), n));
-                if let Some(message) = shelf {
+                let blocked = {
+                    let st = state.read_ok();
+                    let shelf = requested_change.and_then(|n| shelf_blocks_submit(&st, n));
+                    shelf.or_else(|| half_move(&st, &opened))
+                };
+                if let Some(message) = blocked {
                     send_message_line(
                         &mut stream,
                         "805379471",
@@ -30111,6 +30124,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 st.opened.insert(
                                     open_key(&client, &local),
                                     OpenedFile {
+                                        moved: String::new(),
                                         epoch: server_epoch(root),
                                         depot_file: depot.clone(),
                                         action: "edit".to_string(),
@@ -32068,6 +32082,77 @@ fn outdated_for_submit(
             (old && !(adds && deleted)).then(|| (file.clone(), head.head_rev, had.unwrap_or(0)))
         })
         .collect()
+}
+
+/// Opens `target` as the new name of the open file at key `from`. A name that
+/// was never submitted leaves nothing behind.
+fn open_move(st: &mut State, from: &str, mut target: OpenedFile, own_change: bool) {
+    if let Some(mut source) = st.opened.remove(from) {
+        if !own_change {
+            target.change = source.change;
+        }
+        let other = move_partner(st, &source).map(OpenedFile::key);
+        if matches!(source.action.as_str(), "add" | "branch") {
+            target.action = source.action;
+        } else if let Some(first) = other.and_then(|key| st.opened.get_mut(&key)) {
+            target.moved = first.depot_file.clone();
+            first.moved = target.depot_file.clone();
+            first.change = target.change;
+        } else {
+            source.action = "move/delete".to_string();
+            source.change = target.change;
+            source.moved = target.depot_file.clone();
+            target.moved = source.depot_file.clone();
+            st.opened.insert(from.to_string(), source);
+        }
+    }
+    st.opened.insert(target.key(), target);
+}
+
+/// The other half of a move, if it is still open.
+fn move_partner<'a>(st: &'a State, file: &OpenedFile) -> Option<&'a OpenedFile> {
+    if file.moved.is_empty() {
+        return None;
+    }
+    st.opened.values().find(|o| {
+        o.client == file.client && o.depot_file == file.moved && o.moved == file.depot_file
+    })
+}
+
+/// Adds the other half of every move in `files`.
+fn add_move_halves(st: &State, files: &mut Vec<OpenedFile>) {
+    if files.iter().all(|file| file.moved.is_empty()) {
+        return;
+    }
+    let moved = st.opened.values().filter(|o| !o.moved.is_empty());
+    let moved: HashMap<_, _> = moved.map(|o| ((&o.client, &o.depot_file), o)).collect();
+    let mut chosen: HashSet<String> = files.iter().map(OpenedFile::key).collect();
+    let others: Vec<OpenedFile> = files
+        .iter()
+        .filter_map(|file| {
+            let other = moved.get(&(&file.client, &file.moved))?;
+            (other.moved == file.depot_file).then_some(*other)
+        })
+        .filter(|other| chosen.insert(other.key()))
+        .cloned()
+        .collect();
+    files.extend(others);
+}
+
+/// Why `opened` cannot be submitted: half of a move would leave the file under
+/// both names or under none.
+fn half_move(st: &State, opened: &[OpenedFile]) -> Option<String> {
+    let mut all = opened.to_vec();
+    add_move_halves(st, &mut all);
+    let other = all.get(opened.len())?;
+    let list = match other.change {
+        0 => "the default changelist".to_string(),
+        n => format!("change {n}"),
+    };
+    Some(format!(
+        "{} was moved together with {}, which is open in {list}. Submit both at once.",
+        other.moved, other.depot_file
+    ))
 }
 
 /// A submitted changelist keeps no shelf, so its shelved files would be lost.
@@ -40056,6 +40141,7 @@ mod type_lock_tests {
         st.clients
             .insert("w1".to_string(), "Client:\tw1\n\nOwner:\tu1\n".to_string());
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/a.bin".to_string(),
             action: "edit".to_string(),
@@ -40083,6 +40169,7 @@ mod type_lock_tests {
         st.clients
             .insert("w2".to_string(), "Client:\tw2\n\nOwner:\tu2\n".to_string());
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/a.bin".to_string(),
             action: "edit".to_string(),
@@ -40156,6 +40243,7 @@ mod lock_enforcement_tests {
         kind: &str,
     ) -> OpenedFile {
         OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -42574,6 +42662,7 @@ mod stream_creation_tests {
                 let file = st.files.get_mut(&depot).unwrap();
                 (file.head_rev, file.head_action) = (head, head_action.to_string());
                 st.opened.open(OpenedFile {
+                    moved: String::new(),
                     epoch: 0,
                     depot_file: depot.clone(),
                     action: action.to_string(),
@@ -42736,6 +42825,7 @@ mod stream_creation_tests {
                 st.have.insert(hk.clone(), local.clone());
                 st.have_rev.insert(hk.clone(), 1);
                 st.opened.open(OpenedFile {
+                    moved: String::new(),
                     epoch: 0,
                     depot_file: depot.clone(),
                     action: action.to_string(),
@@ -42776,6 +42866,87 @@ mod stream_creation_tests {
     }
 
     #[test]
+    fn a_move_stays_whole() {
+        let (root, state, ws) = case_workspace("whole-move");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        let local = |name: &str| format!("{ws}/{name}");
+        let open = |name: &str, action: &str| OpenedFile {
+            epoch: 0,
+            moved: String::new(),
+            depot_file: format!("//depot/{name}"),
+            action: action.to_string(),
+            local_file: local(name),
+            change: 0,
+            locked: false,
+            client: "wsa".to_string(),
+            file_type: "text".to_string(),
+        };
+        let go = |func: &str, args: &[&str]| run(&root, &state, &[cwd_args(func, &ws, args)]);
+        let opened = || {
+            let st = state.read_ok();
+            let mut all: Vec<String> = st
+                .opened
+                .values()
+                .map(|o| format!("{} {} {}", o.depot_file.trim_start_matches("//depot/"), o.action, o.change))
+                .collect();
+            all.sort();
+            all
+        };
+        state.write_ok().changes.insert(9, ChangeRecord {
+            number: 9,
+            user: "u".to_string(),
+            client: "wsa".to_string(),
+            time: 0,
+            description: "x".to_string(),
+            files: Vec::new(),
+            status: "pending".to_string(),
+            shelved: Vec::new(),
+            unsubmitted: false,
+            shelf_specs: Vec::new(),
+            global: false,
+        });
+        let user = {
+            let probe = cwd_args("user-info", &ws, &[]);
+            probe.get_str("user").unwrap_or_default().to_string()
+        };
+        state.write_ok().changes.get_mut(&9).unwrap().user = user;
+
+        // Two moves in a row are one, and keep their changelist.
+        let mut file = open("x.txt", "edit");
+        file.change = 9;
+        state.write_ok().opened.open(file);
+        go("user-move", &["//depot/x.txt", "//depot/y.txt"]);
+        go("user-move", &["//depot/y.txt", "//depot/z.txt"]);
+        assert_eq!(opened(), ["x.txt move/delete 9", "z.txt move/add 9"]);
+
+        // Either name brings the other along, except in a submit.
+        go("user-reopen", &["-c", "default", "//depot/z.txt"]);
+        assert_eq!(opened(), ["x.txt move/delete 0", "z.txt move/add 0"]);
+        for name in ["//depot/x.txt", "//depot/z.txt"] {
+            let frames = go("user-submit", &["-d", "half", name]);
+            let told = |f: &Message| f.get_str("message").is_some_and(|t| t.contains("Submit both"));
+            assert!(frames.iter().any(told), "{frames:?}");
+            assert_eq!(opened().len(), 2);
+        }
+        let asks = |frames: &[Message]| frames.iter().any(|f| f.func() == Some("client-SendFile"));
+        assert!(asks(&go("user-submit", &["-d", "all"])));
+        go("user-revert", &["-k", "//depot/x.txt"]);
+        assert!(opened().is_empty());
+
+        // Halves saved before the link was kept still go one by one.
+        state.write_ok().opened.open(open("x.txt", "move/delete"));
+        state.write_ok().opened.open(open("z.txt", "move/add"));
+        assert!(asks(&go("user-submit", &["-d", "old", "//depot/z.txt"])));
+        state.write_ok().opened.clear();
+
+        // A name that was never submitted leaves nothing to delete.
+        state.write_ok().opened.open(open("new.txt", "add"));
+        go("user-move", &["//depot/new.txt", "//depot/newer.txt"]);
+        assert_eq!(opened(), ["newer.txt add 0"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_submit_never_drops_a_shelf() {
         let (root, state, ws) = case_workspace("submit-shelf");
         let depot = "//depot/x.txt".to_string();
@@ -42787,6 +42958,7 @@ mod stream_creation_tests {
             st.have.insert(hk.clone(), local.clone());
             st.have_rev.insert(hk, 1);
             st.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: depot.clone(),
                 action: "edit".to_string(),
@@ -43222,6 +43394,7 @@ mod stream_creation_tests {
 
         let mut st = state.write_ok();
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/keep.txt".to_string(),
             action: "edit".to_string(),
@@ -43277,6 +43450,7 @@ mod stream_creation_tests {
         {
             let mut st = state.write_ok();
             st.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: "//depot/pending.txt".to_string(),
                 action: "add".to_string(),
@@ -46089,6 +46263,7 @@ mod stability_tests {
             "/ws/a".to_string(),
         );
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/a".to_string(),
             action: "edit".to_string(),
@@ -46099,6 +46274,7 @@ mod stability_tests {
             file_type: String::new(),
         });
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/b".to_string(),
             action: "edit".to_string(),
@@ -46749,6 +46925,7 @@ mod quota_tests {
 
     fn opened(depot: &str, local: &str, action: &str) -> OpenedFile {
         OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: action.to_string(),
@@ -47457,6 +47634,7 @@ mod resolve_tests {
         rec.revisions[1].content = b"head2".to_vec();
         st.files.insert(depot.to_string(), rec);
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -47544,6 +47722,7 @@ mod resolve_tests {
         );
         st.files.insert(depot.to_string(), file_record(b"head3", 3));
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -47613,6 +47792,7 @@ mod resolve_tests {
         st.files
             .insert(depot.to_string(), file_record(head_content.as_bytes(), head_rev));
         st.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -48200,6 +48380,7 @@ mod resolve_tests {
         );
         assert_eq!(lines[2], "//ws1/file.txt - resolve skipped.");
         let opened = vec![OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
@@ -48311,6 +48492,7 @@ mod resolve_tests {
             format!("{local} - edit from //depot/source.txt#2")
         );
         let opened = vec![OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
@@ -48466,6 +48648,7 @@ mod resolve_tests {
     fn submit_is_blocked_while_unresolved_and_allowed_after_accept() {
         let (mut st, local) = conflicted_state("local edit");
         let opened = vec![OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
@@ -48499,6 +48682,7 @@ mod resolve_tests {
     fn revert_and_submit_cleanup_remove_records() {
         let (mut st, local) = conflicted_state("local edit");
         let opened = vec![OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
@@ -48532,6 +48716,7 @@ mod legacy_open_tests {
 
     fn open(local: &str) -> OpenedFile {
         OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/f.txt".to_string(),
             action: "edit".to_string(),
@@ -50998,6 +51183,7 @@ mod replication_tests {
 
     fn opened_record(depot: &str) -> OpenedFile {
         OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -52618,6 +52804,7 @@ mod parity_tests {
 
     fn opened_file(depot: &str, client: &str, local: &str, locked: bool) -> OpenedFile {
         OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -53955,6 +54142,7 @@ mod metadata_read_tests {
         // A pending add has no FileRecord; an existing record has an opened
         // entry that must be reported once, by the first matching client.
         state.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/pending.bin".to_string(),
             action: "add".to_string(),
@@ -53965,6 +54153,7 @@ mod metadata_read_tests {
             file_type: String::new(),
         });
         state.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/dir/b.txt".to_string(),
             action: "edit".to_string(),
@@ -53975,6 +54164,7 @@ mod metadata_read_tests {
             file_type: String::new(),
         });
         state.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/dir/b.txt".to_string(),
             action: "edit".to_string(),
@@ -54111,6 +54301,7 @@ mod metadata_read_tests {
             HashMap::from([("note".to_string(), "kept".to_string())]),
         );
         state.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//proj/dev/src/hello.txt".to_string(),
             action: "edit".to_string(),
@@ -54592,6 +54783,7 @@ mod lazy_write_tests {
                     file_with_blob(&root_s, "one", "add", 1),
                 );
                 state.opened.open(OpenedFile {
+                    moved: String::new(),
                     epoch: 0,
                     depot_file: depot.to_string(),
                     action: "edit".to_string(),
@@ -54667,6 +54859,7 @@ mod lazy_write_tests {
             // Simulate a stale or pre-fix open whose stored type dropped the
             // head marker. The submit guard must not publish it.
             state.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
@@ -54819,6 +55012,7 @@ mod lazy_write_tests {
         seed.files
             .insert(depot.to_string(), file_with_blob(&root_s, "one", "add", 1));
         seed.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -54910,6 +55104,7 @@ mod lazy_write_tests {
         seed.files
             .insert(depot.to_string(), file_with_blob(&root_s, "one", "add", 1));
         seed.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
@@ -55121,6 +55316,7 @@ mod lazy_write_tests {
                     file_with_blob(&root_s, "one", "add", 1),
                 );
                 state.opened.open(OpenedFile {
+                    moved: String::new(),
                     epoch: 0,
                     depot_file: depot.to_string(),
                     action: "edit".to_string(),
@@ -55481,6 +55677,7 @@ mod lazy_write_tests {
                 );
             }
             state.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: a.to_string(),
                 action: "edit".to_string(),
@@ -55491,6 +55688,7 @@ mod lazy_write_tests {
                 file_type: "text".to_string(),
             });
             state.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: b.to_string(),
                 action: "edit".to_string(),
@@ -56198,6 +56396,7 @@ mod lazy_write_tests {
             });
             state.files.insert(depot.to_string(), record);
             state.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
@@ -56411,6 +56610,7 @@ mod lazy_write_tests {
                     file_with_blob(&root_s, "one", "add", 1),
                 );
                 state.opened.open(OpenedFile {
+                    moved: String::new(),
                     epoch: 0,
                     depot_file: depot.to_string(),
                     action: "edit".to_string(),
@@ -56592,6 +56792,7 @@ mod lazy_write_tests {
     fn quota_add_state(root: &str, depot: &str, local: &str) -> Arc<RwLock<State>> {
         loaded_for_write(root, false, |state| {
             state.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: depot.to_string(),
                 action: "add".to_string(),
@@ -58218,6 +58419,7 @@ mod download_resume_tests {
         if opened {
             std::fs::write(&local, "local edit").unwrap();
             state.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: "//depot/a.bin".to_string(),
                 action: "edit".to_string(),
@@ -59862,6 +60064,7 @@ mod admin_surface_tests {
             st.clients.insert("ws2".to_string(), client_spec("ws2", "bob"));
             st.files.insert("//depot/a.txt".to_string(), file_record("one"));
             st.opened.open(OpenedFile {
+                moved: String::new(),
                 epoch: 0,
                 depot_file: "//depot/a.txt".to_string(),
                 action: "edit".to_string(),
@@ -60756,6 +60959,7 @@ mod charset_protocol_tests {
         let original = record(&root_s, b"one\n", kind);
         initial.files.insert("//depot/a.txt".to_string(), original);
         initial.opened.open(OpenedFile {
+            moved: String::new(),
             epoch: 0,
             depot_file: "//depot/a.txt".to_string(),
             action: "edit".to_string(),
