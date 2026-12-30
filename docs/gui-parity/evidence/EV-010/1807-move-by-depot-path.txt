@@ -1,0 +1,44 @@
+EV-010 1807 — Fork #106 at 1b25c75
+"where" answers from the view, and fcc move takes depot and client paths.
+
+Live local server, fcc before (d6e126a) and after. View: //depot/far/... to
+near/..., //depot/... to the root, //depot/no/... left out.
+
+  where                    before              after
+  new/x, //depot/new/x,    no such file(s)     ROOT/new/x
+  //ws/new/x (no file)
+  //depot/far/q (no file)  no such file(s)     ROOT/near/q
+  //depot/no/q, //other/x, no such file(s)     not in client view, exit 1
+  /etc/passwd
+
+"where" also names only files the user may list. One that is hidden is mapped
+like a name with no file.
+
+  move, a is open          before              after
+  //depot/a //depot/x      recorded, file      file renamed
+  //ws/a //ws/new/x        stays "a", nothing  file renamed
+  a //depot/far/x          said, exit 0        renamed to near/x
+  //depot/a, x exists      recorded            refused, a still open for edit
+  -f, x exists             (not comparable)    x replaced
+  to //depot/no/x          recorded            refused, a still open for edit
+  from the folder sub      (not comparable)    refused, says to run it from
+                                               the workspace folder
+  -k, -n                   disk unchanged      disk unchanged
+
+"Not comparable": the case before it had already recorded the move.
+
+The server names the place on disk, so fcc accepts it only below the current
+folder, with links resolved. A test server that names places outside it, by
+"..", by a link or directly, is refused.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1758 passed, 2 ignored. Server 882,
+client 310, egui 566.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 42 passed.
+
+Limits: a depot path moves only from a folder above both files; before, it was
+recorded from any folder without touching the disk, which -k still does. A name
+with a wildcard is refused. -k and -n do not ask the disk.
+
+Not tried: the reference client, the reference parity suites, replicas, macOS,
+Windows by hand.
