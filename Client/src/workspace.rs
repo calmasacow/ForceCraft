@@ -633,6 +633,46 @@ pub fn locate(
     Ok(local)
 }
 
+/// Where this workspace keeps `path`, a depot or client path, whether or not a
+/// file is there. The server names the place, so it counts only below the
+/// folder `cfg.cwd`, as in a sync.
+pub fn mapped(cfg: &Config, path: &str, proxy: Option<&ProxyConfig>) -> Result<PathBuf, String> {
+    if path.contains("...") || path.contains('*') {
+        return Err(format!("{path} names more than one file"));
+    }
+    let mut places = Vec::new();
+    crate::query::records(
+        cfg,
+        "user-where",
+        &[path],
+        "localPath",
+        1,
+        &CancelToken::new(),
+        proxy,
+        &mut |record| places.extend(record["localPath"].as_str().map(PathBuf::from)),
+    )?;
+    let place = match places.as_slice() {
+        [place] => place,
+        _ => return Err(format!("{path} has no single place in this workspace")),
+    };
+    below(Path::new(&cfg.cwd), place)
+}
+
+/// `path` with its folders resolved, if they stay below `root`. The name itself
+/// is kept: a link is renamed, not what it points at.
+fn below(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let folder = path.parent().and_then(|folder| folder.to_str());
+    folder
+        .and_then(|folder| crate::session::safe_local_in(root, folder))
+        .and_then(|folder| Some(folder.join(path.file_name()?)))
+        .ok_or_else(|| {
+            let (path, root) = (shown(path), root.display());
+            format!(
+                "{path} is not below the current folder {root}; run this from the workspace folder"
+            )
+        })
+}
+
 /// Gives the open file `path`, a depot path, the name `to` on this disk and in
 /// the depot. `root` came from [`local_root`]. Never replaces a file and never
 /// tries twice. Returns what happened.
@@ -1275,6 +1315,57 @@ mod tests {
         assert!(!ws.join("a").exists());
         let said = rename(ws.join("y"), vec![at_a]).unwrap_err();
         assert!(said.contains("source file not found"), "{said}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_place_the_server_names_counts_only_below_the_current_folder() {
+        fn answer(command: &Message, stream: &mut TcpStream) {
+            assert_eq!(command.func(), Some("user-where"));
+            let base = std::env::temp_dir().canonicalize().unwrap();
+            let base = base.join(format!("fc-mapped-{}", std::process::id()));
+            let name = std::str::from_utf8(&command.args()[0]).unwrap();
+            let local = format!("{}/{}", base.display(), name.trim_start_matches("//depot/"));
+            let fields = [
+                ("code0", "335550828"),
+                ("fmt0", "%depotFile% %clientFile% %localPath%"),
+                ("depotFile", name),
+                ("clientFile", "//ws/a"),
+                ("localPath", &local),
+                ("func", "client-Message"),
+            ];
+            send(stream, &fields);
+        }
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let place = |name: &str| {
+            let (port, server) = serve(vec![answer]);
+            let mut cfg = config(port);
+            cfg.cwd = base.join("ws").to_str().unwrap().into();
+            let place = mapped(&cfg, &format!("//depot/{name}"), None);
+            server.join().unwrap();
+            place
+        };
+        for name in ["ws/a", "ws/new/deep/a"] {
+            assert_eq!(place(name).unwrap(), base.join(name));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(base.join("other"), base.join("ws/out")).unwrap();
+            symlink("a", base.join("ws/link")).unwrap();
+            // The link itself, not what it points at.
+            assert_eq!(place("ws/link").unwrap(), base.join("ws/link"));
+            assert!(place("ws/out/a").is_err());
+        }
+        for name in ["other/a", "ws/../other/a", "ws/..", "ws"] {
+            let said = place(name).unwrap_err();
+            assert!(said.contains("not below the current folder"), "{said}");
+        }
+        let said = mapped(&config(1), "//depot/...", None).unwrap_err();
+        assert!(said.contains("more than one file"), "{said}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

@@ -2140,7 +2140,7 @@ pub fn md5_hex(data: &[u8]) -> String {
 /// Resolve a server-supplied path only when it stays inside the workspace
 /// root. This blocks a malicious/compromised server from writing, deleting,
 /// chmodding, hashing or uploading arbitrary local files.
-fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
+pub(crate) fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return None;

@@ -18904,7 +18904,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-where" => {
                 for pattern in listing_operands(&msg, &[]) {
-                    send_where(&mut stream, state, root, &client, &cwd, &pattern, metadata_store_reads())?;
+                    send_where(&mut stream, state, root, &client, &user, &cwd, &pattern, metadata_store_reads())?;
                 }
                 send_release(&mut stream)?;
             }
@@ -38839,6 +38839,7 @@ fn send_where(
     state: &Arc<RwLock<State>>,
     root: &str,
     client: &str,
+    user: &str,
     cwd: &str,
     pattern: &str,
     use_store: bool,
@@ -38860,12 +38861,22 @@ fn send_where(
     let mut selected: Vec<String> = files
         .keys()
         .filter(|d| depot_matches(&depot_pat, d))
+        .filter(|d| has_list_access(&state.read_ok(), user, d))
         .cloned()
         .collect();
     selected.sort();
+    // The view answers for a name that has no file, or none the user may see.
     if selected.is_empty() {
-        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return Ok(());
+        selected.push(depot_pat);
+    }
+    VIEW_CTX.with(|v| {
+        let view = v.borrow();
+        let here = view.rules.is_empty() || view.allows_local(pattern, cwd);
+        selected.retain(|depot| here && view.in_view(depot));
+    });
+    if selected.is_empty() {
+        let args = [("path", pattern)];
+        send_message_line(stream, "822220069", "%path% - file(s) not in client view.", &args)?;
     }
     for depot in selected {
         let rel = depot.trim_start_matches("//depot/");
@@ -43162,6 +43173,39 @@ mod stream_creation_tests {
         // Nobody answers for a refused file.
         let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["x"])]);
         assert_eq!(frames.iter().filter(|f| f.func() == Some("release")).count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn where_answers_from_the_view_also_without_a_file() {
+        let (root, state, ws) = case_workspace("where-view");
+        for name in ["a", "no/b", "secret/c"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+        }
+        {
+            let mut st = state.write_ok();
+            let spec = st.clients.get_mut(&"wsa".to_string()).unwrap();
+            // ponytail: the first matching line wins here, so the narrow one leads.
+            *spec = spec.replace("View:\n", "View:\n\t//depot/far/... //wsa/near/...\n");
+            spec.push_str("\t-//depot/no/... //wsa/no/...\n");
+            st.protects = "write user * * //...\nlist user alice * -//depot/secret/...\nsuper user root * //...\n".to_string();
+        }
+        let find = |name: &str| -> Vec<String> {
+            let frames = run(&root, &state, &[cwd_args("user-where", &ws, &[name])]);
+            let field = |f: &Message| f.get_str("localPath").or(f.get_str("fmt0")).map(String::from);
+            frames.iter().filter_map(field).collect()
+        };
+        for name in ["//depot/x/new", "//wsa/x/new", "x/new", "./x/new"] {
+            assert_eq!(find(name), [format!("{ws}/x/new")], "{name}");
+        }
+        assert_eq!(find("//depot/far/n"), [format!("{ws}/near/n")]);
+        assert_eq!(find("//depot/x/..."), [format!("{ws}/x/...")]);
+        // What the user may not see is mapped like a name with no file.
+        assert_eq!(find("//depot/secret/c"), [format!("{ws}/secret/c")]);
+        assert_eq!(find("//depot/..."), [format!("{ws}/a")]);
+        for name in ["//depot/no/b", "no/new", "//elsewhere/x", "/etc/passwd"] {
+            assert!(find(name)[0].contains("not in client view"), "{name}: {:?}", find(name));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -53809,9 +53853,9 @@ mod metadata_read_tests {
         assert!(sizes_text.contains("//depot/dir/..."));
 
         let mut snapshot = Vec::new();
-        send_where(&mut snapshot, &state, &root_s, "ws", "/ws", "//depot/...", false).unwrap();
+        send_where(&mut snapshot, &state, &root_s, "ws", "alice", "/ws", "//depot/...", false).unwrap();
         let mut stored = Vec::new();
-        send_where(&mut stored, &state, &root_s, "ws", "/ws", "//depot/...", true).unwrap();
+        send_where(&mut stored, &state, &root_s, "ws", "alice", "/ws", "//depot/...", true).unwrap();
         assert_eq!(snapshot, stored);
         let where_text = String::from_utf8_lossy(&stored);
         assert!(where_text.contains("//depot/a.txt"));
@@ -53828,9 +53872,9 @@ mod metadata_read_tests {
         assert!(String::from_utf8_lossy(&stored).contains("335550918"));
 
         let mut snapshot = Vec::new();
-        send_where(&mut snapshot, &state, &root_s, "ws", "/ws", "//depot/a.txt", false).unwrap();
+        send_where(&mut snapshot, &state, &root_s, "ws", "alice", "/ws", "//depot/a.txt", false).unwrap();
         let mut stored = Vec::new();
-        send_where(&mut stored, &state, &root_s, "ws", "/ws", "//depot/a.txt", true).unwrap();
+        send_where(&mut stored, &state, &root_s, "ws", "alice", "/ws", "//depot/a.txt", true).unwrap();
         assert_eq!(snapshot, stored);
 
         let snapshot_dirs = directory_children(&state, &root_s, "alice", "//depot/", false);

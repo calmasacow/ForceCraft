@@ -1133,16 +1133,24 @@ fn run_one(
         None
     };
     // A move the disk cannot follow is refused before the server records it.
-    let on_disk = |mv: &MoveCommand| {
-        !mv.preview && !mv.keep_local && !mv.from.starts_with("//") && !mv.to.starts_with("//")
+    let on_disk = match &move_command {
+        Some(mv) if !mv.preview && !mv.keep_local => {
+            let place = |path: &str| match path.starts_with("//") {
+                true => workspace::mapped(base, path, proxy),
+                false => Ok(session_local_path(&base.cwd, path)),
+            };
+            let paths = place(&mv.from).and_then(|from| {
+                let to = place(&mv.to)?;
+                workspace::check_move(&from, &to, mv.force)?;
+                Ok((from, to))
+            });
+            Some(paths.map_err(|error| {
+                let error = error.trim_end_matches('.');
+                format!("{error}. Nothing was moved; -f replaces a file, -k leaves the disk alone")
+            })?)
+        }
+        _ => None,
     };
-    if let Some(mv) = move_command.as_ref().filter(|mv| on_disk(mv)) {
-        let from = session_local_path(&base.cwd, &mv.from);
-        let to = session_local_path(&base.cwd, &mv.to);
-        workspace::check_move(&from, &to, mv.force).map_err(|error| {
-            format!("{error}. Nothing was moved; -f replaces a file, -k leaves the disk alone")
-        })?;
-    }
     // Send the operands plus the move options the server needs. Option values
     // such as a changelist number or filetype are never mistaken for paths.
     let mut server_args: Vec<String> = match &move_command {
@@ -1266,12 +1274,12 @@ fn run_one(
         write_outcome(out, opts.output, func, data);
     }
     let mut exit = if outcome.error { 1 } else { 0 };
-    if let Some(mv) = &move_command {
+    if let (Some(mv), Some((from, to))) = (&move_command, &on_disk) {
         // The server has created the move records. Mirror the reference CLI by
         // renaming the workspace file, except for previews, `-k` (server-side
-        // rename only), server errors, and depot-only arguments.
-        if !outcome.error && on_disk(mv) {
-            if let Err(error) = move_workspace_file(&cfg.cwd, mv) {
+        // rename only) and server errors.
+        if !outcome.error {
+            if let Err(error) = workspace::move_file(from, to, mv.force) {
                 report_error(
                     opts.output,
                     err,
@@ -2514,13 +2522,6 @@ fn session_local_path(cwd: &str, path: &str) -> PathBuf {
     } else {
         Path::new(cwd).join(path)
     }
-}
-
-/// Rename the workspace file after the server accepted a move.
-fn move_workspace_file(cwd: &str, command: &MoveCommand) -> Result<(), String> {
-    let from = session_local_path(cwd, &command.from);
-    let to = session_local_path(cwd, &command.to);
-    workspace::move_file(&from, &to, command.force)
 }
 
 fn default_user() -> String {
@@ -5747,19 +5748,6 @@ mod tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
-    fn command(from: &str, to: &str) -> MoveCommand {
-        MoveCommand {
-            from: from.to_string(),
-            to: to.to_string(),
-            preview: false,
-            force: false,
-            keep_local: false,
-            strict: false,
-            change: None,
-            filetype: None,
-        }
-    }
-
     fn unique_dir(tag: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5860,29 +5848,27 @@ mod tests {
     }
 
     #[test]
-    fn move_workspace_file_renames_and_handles_existing_destinations() {
+    fn a_moved_file_is_renamed_and_handles_existing_destinations() {
         let dir = unique_dir("rename");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"source").unwrap();
 
-        move_workspace_file(&dir.to_string_lossy(), &command("a.txt", "sub/b.txt")).unwrap();
+        workspace::move_file(&dir.join("a.txt"), &dir.join("sub/b.txt"), false).unwrap();
         assert!(!dir.join("a.txt").exists());
         assert_eq!(std::fs::read(dir.join("sub/b.txt")).unwrap(), b"source".to_vec());
 
         std::fs::write(dir.join("a.txt"), b"new source").unwrap();
         std::fs::write(dir.join("sub/b.txt"), b"old target").unwrap();
         let error =
-            move_workspace_file(&dir.to_string_lossy(), &command("a.txt", "sub/b.txt")).unwrap_err();
+            workspace::move_file(&dir.join("a.txt"), &dir.join("sub/b.txt"), false).unwrap_err();
         assert!(error.contains("destination already exists"), "{error}");
         assert!(dir.join("a.txt").exists());
 
-        let mut overwrite = command("a.txt", "sub/b.txt");
-        overwrite.force = true;
-        move_workspace_file(&dir.to_string_lossy(), &overwrite).unwrap();
+        workspace::move_file(&dir.join("a.txt"), &dir.join("sub/b.txt"), true).unwrap();
         assert!(!dir.join("a.txt").exists());
         assert_eq!(std::fs::read(dir.join("sub/b.txt")).unwrap(), b"new source".to_vec());
 
-        let missing = move_workspace_file(&dir.to_string_lossy(), &command("missing", "x"))
+        let missing = workspace::move_file(&dir.join("missing"), &dir.join("x"), false)
             .unwrap_err();
         assert!(missing.contains("source file not found"), "{missing}");
 
