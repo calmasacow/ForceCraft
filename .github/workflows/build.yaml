@@ -63,11 +63,12 @@ jobs:
           done
           series=${product_version%.*}
           patch=$(git tag -l "v${series}.*" | awk -F. '$3 ~ /^[0-9]+$/ { print $3 }' | sort -n | tail -1)
-          [[ -n "$patch" ]] || patch=0
           head_sha=$(git rev-parse HEAD)
           latest_sha=""
           if [[ -n "$patch" ]]; then
             latest_sha=$(git rev-list -n 1 "v${series}.${patch}")
+          else
+            patch=0
           fi
           if [[ "$head_sha" != "$latest_sha" ]]; then
             patch=$((patch + 1))
