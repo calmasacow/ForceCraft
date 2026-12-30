@@ -507,6 +507,19 @@ impl<'a> Session<'a> {
         Self::open_inner(cfg, ui, cancel, None)
     }
 
+    /// Open a session through an optional proxy while keeping a deliberate
+    /// cancel separate from a transport failure. A token that is already
+    /// cancelled reports an empty cancellation before dialing the proxy or
+    /// server.
+    pub fn open_with_proxy_and_cancel_report(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        cancel: Option<CancelToken>,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self, RunFailure> {
+        Self::open_inner(cfg, ui, cancel, proxy)
+    }
+
     fn open_inner(
         cfg: &'a Config,
         ui: &'a mut dyn Ui,
@@ -5164,6 +5177,340 @@ mod tests {
 
         server.join().unwrap();
         proxy.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(fs::read(&target).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_proxy_and_cancel_report_stops_before_dialing_when_pre_cancelled() {
+        use std::net::TcpListener;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+
+        let token = CancelToken::new();
+        token.cancel();
+        let cfg = test_config(1);
+        let proxy_cfg = ProxyConfig {
+            kind: net::ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let mut ui = SilentUi;
+        let failure = Session::open_with_proxy_and_cancel_report(
+            &cfg,
+            &mut ui,
+            Some(token),
+            Some(&proxy_cfg),
+        )
+        .err()
+        .expect("pre-cancelled proxy open must fail");
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert_eq!(report, CancelReport::default());
+            }
+            RunFailure::Transport(message) => {
+                panic!("a pre-cancelled proxied open is not a transport error: {message}")
+            }
+        }
+        assert_eq!(
+            proxy_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a pre-cancelled open must not dial the proxy"
+        );
+    }
+
+    #[test]
+    fn open_with_proxy_and_cancel_report_routes_through_http_connect_proxy() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let dir = temp_dir("proxy-cancel-sync").canonicalize().unwrap();
+        let target = dir.join("proxied.txt");
+        let data = b"proxied cancellable content".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_path = target.clone();
+        let digest_for_server = digest.clone();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_path, size, &digest_for_server, false),
+            );
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let expected = format!("CONNECT 127.0.0.1:{port} HTTP/1.1");
+            let text = String::from_utf8_lossy(&head);
+            assert_eq!(text.lines().next(), Some(expected.as_str()));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+
+            let mut upstream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut client_read = stream.try_clone().unwrap();
+            let mut upstream_write = upstream.try_clone().unwrap();
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client_read, &mut upstream_write);
+                let _ = upstream_write.shutdown(Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut stream);
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = up.join();
+        });
+
+        let cfg = sync_config(port, &dir);
+        let proxy_cfg = ProxyConfig {
+            kind: net::ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let token = CancelToken::new();
+        let outcome = {
+            let mut ui = SilentUi;
+            let session = Session::open_with_proxy_and_cancel_report(
+                &cfg,
+                &mut ui,
+                Some(token),
+                Some(&proxy_cfg),
+            )
+            .unwrap();
+            session
+                .run_cancellable("user-sync", &[String::from("//depot/proxied.txt")])
+                .unwrap()
+        };
+
+        server.join().unwrap();
+        proxy.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(fs::read(&target).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_proxy_and_cancel_report_reports_cancel_for_proxied_session() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            started_tx.send(()).unwrap();
+            // Hold the proxied command open until the client shuts down the socket.
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte);
+            assert!(read.is_err() || read.unwrap() == 0);
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let expected = format!("CONNECT 127.0.0.1:{port} HTTP/1.1");
+            let text = String::from_utf8_lossy(&head);
+            assert_eq!(text.lines().next(), Some(expected.as_str()));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+
+            let mut upstream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut client_read = stream.try_clone().unwrap();
+            let mut upstream_write = upstream.try_clone().unwrap();
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client_read, &mut upstream_write);
+                let _ = upstream_write.shutdown(Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut stream);
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = up.join();
+        });
+
+        let cfg = test_config(port);
+        let proxy_cfg = ProxyConfig {
+            kind: net::ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            let mut ui = SilentUi;
+            let session = Session::open_with_proxy_and_cancel_report(
+                &cfg,
+                &mut ui,
+                Some(worker_token),
+                Some(&proxy_cfg),
+            )
+            .unwrap();
+            session.run_cancellable("user-sync", &[String::from("//depot/...")])
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the proxied command must reach the server");
+        token.cancel();
+
+        let failure = worker
+            .join()
+            .unwrap()
+            .err()
+            .expect("the cancelled proxied command must fail");
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert_eq!(report.command, "user-sync");
+                assert!(report.transferred.is_empty());
+                assert_eq!(report.transferred_bytes, 0);
+                assert_eq!(report.partial_bytes, 0);
+                assert!(report.uploaded.is_empty());
+                assert_eq!(report.commit_requested, None);
+            }
+            RunFailure::Transport(message) => {
+                panic!("a deliberate cancel over a proxy is not a transport error: {message}")
+            }
+        }
+        server.join().unwrap();
+        proxy.join().unwrap();
+    }
+
+    #[test]
+    fn open_with_proxy_and_cancel_report_reports_proxy_rejection_as_transport_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        server_listener.set_nonblocking(true).unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                .unwrap();
+        });
+
+        let cfg = test_config(server_port);
+        let proxy_cfg = ProxyConfig {
+            kind: net::ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let mut ui = SilentUi;
+        let failure = Session::open_with_proxy_and_cancel_report(
+            &cfg,
+            &mut ui,
+            Some(CancelToken::new()),
+            Some(&proxy_cfg),
+        )
+        .err()
+        .expect("a rejected proxy tunnel must fail");
+        match failure {
+            RunFailure::Transport(message) => {
+                assert!(message.contains("403"), "expected 403 in {message}");
+            }
+            RunFailure::Cancelled(report) => {
+                panic!("a proxy rejection must not be classified as cancel: {report:?}")
+            }
+        }
+        assert_eq!(
+            server_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a rejected proxy tunnel must not fall back to a direct connection"
+        );
+        proxy.join().unwrap();
+    }
+
+    #[test]
+    fn open_with_proxy_and_cancel_report_connects_directly_when_proxy_is_none() {
+        use std::net::TcpListener;
+
+        let dir = temp_dir("proxy-cancel-direct").canonicalize().unwrap();
+        let target = dir.join("direct.txt");
+        let data = b"direct content".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_path = target.clone();
+        let digest_for_server = digest.clone();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_path, size, &digest_for_server, false),
+            );
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let outcome = {
+            let mut ui = SilentUi;
+            let session = Session::open_with_proxy_and_cancel_report(
+                &cfg,
+                &mut ui,
+                Some(CancelToken::new()),
+                None,
+            )
+            .unwrap();
+            session
+                .run_cancellable("user-sync", &[String::from("//depot/direct.txt")])
+                .unwrap()
+        };
+
+        server.join().unwrap();
         assert!(!outcome.error);
         assert_eq!(fs::read(&target).unwrap(), data);
         let _ = fs::remove_dir_all(&dir);
