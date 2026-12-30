@@ -5005,3 +5005,4 @@ ships in both 17-entry release archives.
 | [`1783-shared-connection.txt`](1783-shared-connection.txt) | fork #24, #26 | Shared settings, handshake cancellation and refusal. |
 | [`1784-native-proxy-discovery.txt`](1784-native-proxy-discovery.txt) | fork #34–#37 | Native proxy routing, opt-in history and workspace discovery. |
 | [`1785-native-workspace-editor.txt`](1785-native-workspace-editor.txt) | fork #43 | Create, edit and delete workspaces in the native window. |
+| [`1786-native-depot-tree.txt`](1786-native-depot-tree.txt) | fork #45 | Bounded depot folder tree in the native window. |

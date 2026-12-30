@@ -1,0 +1,26 @@
+EV-010 1786 — Fork #45 at 308b889
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+32 passed. New: opening and closing in place, answers for folders that are
+gone, the row bound, keyboard and mouse use, and a reset on another user.
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1723 passed, 2 ignored. Server 860, client 297, egui 566.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+Real window, release binary, headless sway at 1100x760, keyboard only, local
+server with 6004 files, 6000 of them in folders under //depot/many:
+opened the depots, a depot and //depot/many; the last showed the first 5000
+folders and said so. //depot/src/* listed main.rs and left out the file one
+folder deeper. Folder names with a space worked.
+Resident memory 143.2 MiB at start, 145.4 MiB with 5000 folders open. CPU time
+in the five idle seconds at the end: at most two clock ticks. One run each.
+
+Limits: in a files pattern the server lets * run into deeper folders, so a
+folder above a large subtree can show an incomplete list; the window says so
+(#46). The server scans everything under a folder to list its folders, and
+includes folders whose files are all deleted. The folder limit was reached
+with 6000 folders; a million files were not tried.
+Not checked: mouse on a real display, screen readers, macOS, and the
+reference parity suites, whose binaries are not on this host.
