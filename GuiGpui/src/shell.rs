@@ -2,11 +2,12 @@
 //! edit and switch them.
 
 use crate::path_input::PathInput;
-use crate::{Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, TEXT};
+use crate::{tree, Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, TEXT};
 use forcecraft_client::net::ServerAddr;
 use forcecraft_client::session::Config;
 use gpui::{
-    div, prelude::*, px, rgb, App, Context, Div, Entity, FontWeight, Role, Stateful, Window,
+    div, prelude::*, px, relative, rgb, App, Context, Div, Entity, FontWeight, Role, Stateful,
+    Window,
 };
 use std::net::IpAddr;
 
@@ -207,7 +208,7 @@ pub fn labelled(label: &'static str, field: &Entity<PathInput>) -> Div {
 
 /// Lists every connection that is remembered or has answered in this window.
 /// Choosing one only fills in the fields; it never contacts the server.
-pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
+pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let current = browser.fields.read(cx);
     let items = browser.known.iter().enumerate().flat_map(|(ix, item)| {
         let selected = *item == current;
@@ -273,7 +274,7 @@ pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
             );
         [switch, history]
     });
-    div()
+    let connections = div()
         .id("connections")
         .role(Role::Navigation)
         .aria_label("Connections")
@@ -281,11 +282,10 @@ pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
         .flex_col()
         .flex_none()
         .gap_1()
-        .w(px(220.))
+        .max_h(relative(0.45))
         .p_2()
         .overflow_y_scroll()
-        .bg(rgb(PANEL))
-        .border_r_1()
+        .border_b_1()
         .border_color(rgb(BORDER))
         .child(
             div()
@@ -318,7 +318,17 @@ pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
                 .text_color(rgb(MUTED))
                 .child(format!("Workspaces of {}", found.user))
         }))
-        .children(found(browser, cx))
+        .children(found(browser, cx));
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(240.))
+        .bg(rgb(PANEL))
+        .border_r_1()
+        .border_color(rgb(BORDER))
+        .child(connections)
+        .child(tree::render(browser, cx))
 }
 
 #[cfg(test)]

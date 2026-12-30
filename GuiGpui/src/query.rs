@@ -58,16 +58,24 @@ pub fn list(
     proxy: Option<&ProxyConfig>,
 ) -> Result<Listing, String> {
     let mut rows = Vec::new();
+    // In a `files` pattern the server lets `*` run on into deeper folders. Those
+    // rows still count towards the limit, so a big folder may come out cut.
+    let folder = path.strip_suffix('*').filter(|dir| dir.ends_with('/'));
     let summary = query::records(
         cfg,
         "user-files",
-        &[path],
+        &["-m", &(MAX_ROWS + 1).to_string(), path],
         "depotFile",
         MAX_ROWS,
         cancel,
         proxy,
         &mut |record| {
             let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            let file = record["depotFile"].as_str().unwrap_or_default();
+            let inside = folder.and_then(|dir| file.strip_prefix(dir));
+            if inside.is_some_and(|rest| rest.contains('/')) {
+                return;
+            }
             rows.push(Row {
                 path: field("depotFile"),
                 rev: field("depotRev"),

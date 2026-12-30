@@ -10,6 +10,7 @@ mod history;
 mod path_input;
 mod query;
 mod shell;
+mod tree;
 
 use forcecraft_client::net::{CancelToken, ProxyConfig, CANCELLED};
 use forcecraft_client::session::Config;
@@ -66,6 +67,7 @@ struct Browser {
     fields: Fields,
     /// Workspaces the server reported for one server and user.
     found: Option<Found>,
+    tree: tree::Tree,
     /// Takes the place of the file list while it is open.
     editor: Option<editor::Editor>,
     /// Connections to switch between: the first one, each remembered one and
@@ -122,6 +124,7 @@ impl Browser {
             proxy,
             fields,
             found: None,
+            tree: tree::Tree::new(cx),
             editor: None,
             known: vec![first],
             remembered: Vec::new(),
@@ -155,6 +158,7 @@ impl Browser {
         if matches!(event, PathEvent::Edited) {
             // Rows of one identity must never show under another.
             self.listing = Listing::default();
+            self.tree.reset();
             // Choosing one of the found workspaces keeps the others on offer.
             let now = self.fields.read(cx);
             self.found
@@ -344,6 +348,9 @@ impl Browser {
             return;
         };
         self.status = match (listing.rows.len(), listing.truncated, &listing.notice) {
+            (n, true, _) if self.listed.ends_with("/*") => {
+                format!("{n} files shown, maybe not all: too many lie in deeper folders")
+            }
             (n, true, _) => format!("First {n} files; narrow the path to see the rest"),
             (0, _, Some(notice)) => notice.clone(),
             (n, _, Some(notice)) => format!("{n} files · {notice}"),
@@ -585,6 +592,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Load, Some(path_input::CONTEXT)),
     ]);
     path_input::bind_keys(cx);
+    tree::bind_keys(cx);
 }
 
 /// Everything that reads files or arguments happens here, before the UI runs.
@@ -649,9 +657,9 @@ mod tests {
     use gpui::{Modifiers, TestAppContext};
     use query::tests::{file, send, serve, test_config};
 
-    /// From a new window: past the one connection, its history button, its
+    /// From a new window: past the one connection, its history button, the tree, its
     /// three fields, the workspace search and its editor.
-    const TO_PATH: &str = "tab tab tab tab tab tab tab tab";
+    const TO_PATH: &str = "tab tab tab tab tab tab tab tab tab";
 
     #[gpui::test]
     fn a_click_loads_and_only_visible_rows_are_built(cx: &mut TestAppContext) {
@@ -820,7 +828,7 @@ mod tests {
         assert!(cx.debug_bounds("row-0").is_some());
 
         // The first edited character already drops the rows of the old identity.
-        cx.simulate_keystrokes("tab tab tab end x");
+        cx.simulate_keystrokes("tab tab tab tab end x");
         assert!(cx.debug_bounds("row-0").is_none());
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, CONNECTION_CHANGED);
@@ -896,7 +904,7 @@ mod tests {
         });
         cx.simulate_accessibility_activation();
         // Works while the workspace is still unknown.
-        cx.simulate_keystrokes("tab tab tab tab tab ctrl-a backspace");
+        cx.simulate_keystrokes("tab tab tab tab tab tab ctrl-a backspace");
         let find = cx.debug_bounds("find-workspaces").unwrap().center();
         cx.simulate_click(find, Modifiers::default());
         cx.run_until_parked();
@@ -918,6 +926,77 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |this, _| assert!(this.found.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_tree_opens_folders_and_lists_only_their_files(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let folders = |asked: &'static str, names: &'static [&'static str]| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-dirs"));
+                assert_eq!(command.args(), [asked.as_bytes()]);
+                for name in names {
+                    let row = [
+                        ("code0", "285219025"),
+                        ("fmt0", "%dirName%"),
+                        ("dirName", name),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            })
+        };
+        let (port, server) = serve_all(vec![
+            folders("//*", &["//depot"]),
+            folders("//depot/*", &["//depot/a", "//depot/b"]),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-files"));
+                assert_eq!(command.args()[2], b"//depot/b/*");
+                for path in ["//depot/b/1.txt", "//depot/b/deep/2.txt"] {
+                    let row = [
+                        ("code0", "352327915"),
+                        ("fmt0", "%depotFile%"),
+                        ("depotFile", path),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes("tab tab tab right");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right right");
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        for part in ["Depot folders", "Depots", "depot"] {
+            assert!(tree.contains(part), "{part} missing from {tree}");
+        }
+        cx.simulate_keystrokes("end enter");
+        cx.run_until_parked();
+        server.join().unwrap();
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.status, "1 file");
+            assert_eq!(this.path.read(cx).text(), "//depot/b/*");
+            assert_eq!(this.listing.rows[0].path, "//depot/b/1.txt");
+        });
+
+        // Closing needs no server; another user sees nothing of this tree.
+        assert!(cx.debug_bounds("folder-3").is_some());
+        let toggle = cx.debug_bounds("toggle-1").unwrap().center();
+        cx.simulate_click(toggle, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("folder-1").is_some() && cx.debug_bounds("folder-2").is_none());
+        view.update_in(cx, |this, window, cx| {
+            let user = this.fields.user.clone();
+            user.update(cx, |user, cx| user.set_text("bob", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("folder-0").is_some() && cx.debug_bounds("folder-1").is_none());
     }
 
     #[gpui::test]

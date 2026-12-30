@@ -8,6 +8,8 @@ use serde_json::Value;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_WORKSPACES: usize = 200;
+/// Folders kept of one level.
+pub const MAX_FOLDERS: usize = 5_000;
 /// The same bound the server puts on a workspace name.
 const MAX_NAME: usize = 256;
 
@@ -80,8 +82,9 @@ pub fn display(text: &str) -> String {
     text.trim_end().replace(char::is_control, "\u{fffd}")
 }
 
-/// Runs `func -m <max + 1> args…` and hands each record holding `key` to `row`,
-/// at most `max` of them. Give it a read-only config, see
+/// Runs `func args…` and hands each record holding `key` to `row`, at most `max`
+/// of them. Where the command has `-m`, ask for one more than `max`: that tells a
+/// full answer apart from a cut one. Give it a read-only config, see
 /// [`crate::connection::ResolvedConnection::into_read_only_config_with_proxy`].
 ///
 /// Blocks on the network. Routes through `proxy` when configured, with no
@@ -107,9 +110,7 @@ pub fn records(
         bytes: 0,
         cancel: cancel.clone(),
     };
-    // One extra row tells a full window apart from a cut one.
-    let mut all = vec!["-m".to_string(), (max + 1).to_string()];
-    all.extend(args.iter().map(|arg| arg.to_string()));
+    let all: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     let result =
         Session::open_with_proxy_and_cancel_report(cfg, &mut sink, Some(cancel.clone()), proxy)
             .and_then(|session| {
@@ -145,7 +146,7 @@ pub fn workspaces(
     let summary = records(
         cfg,
         "user-clients",
-        &["-u", &cfg.user],
+        &["-m", &(MAX_WORKSPACES + 1).to_string(), "-u", &cfg.user],
         "domainName",
         MAX_WORKSPACES,
         cancel,
@@ -159,6 +160,47 @@ pub fn workspaces(
             }
         },
     )?;
+    Ok((names, summary))
+}
+
+/// Names of the folders directly inside one, sorted.
+pub type Folders = (Vec<String>, Summary);
+
+/// The folders directly inside `parent`, a depot path without a slash at the
+/// end, or `//` for the depots. At most [`MAX_FOLDERS`]; `dirs` has no limit of
+/// its own, so a longer answer is cut off here.
+pub fn folders(
+    cfg: &Config,
+    parent: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Folders, String> {
+    let prefix = match parent {
+        "//" => "//".to_string(),
+        _ => format!("{parent}/"),
+    };
+    let mut names = Vec::new();
+    let summary = records(
+        cfg,
+        "user-dirs",
+        &[&format!("{prefix}*")],
+        "dirName",
+        MAX_FOLDERS,
+        cancel,
+        proxy,
+        &mut |record| {
+            // The name becomes part of the next request: take direct children
+            // only, and nothing that would read as a pattern.
+            let path = record["dirName"].as_str().unwrap_or_default();
+            let name = path.strip_prefix(&prefix).unwrap_or_default();
+            let odd = |c: char| c.is_control() || matches!(c, '/' | '*');
+            if !name.is_empty() && !name.contains(odd) && !name.contains("...") {
+                names.push(name.to_string());
+            }
+        },
+    )?;
+    names.sort();
+    names.dedup();
     Ok((names, summary))
 }
 
@@ -212,6 +254,14 @@ mod tests {
     }
 
     fn serve(reply: impl FnOnce(&mut TcpStream) + Send + 'static) -> (u16, JoinHandle<()>) {
+        serve_command("user-clients", &["-m", "201", "-u", "ann"], reply)
+    }
+
+    fn serve_command(
+        func: &'static str,
+        args: &'static [&'static str],
+        reply: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -219,8 +269,9 @@ mod tests {
             decode(&mut stream).unwrap().unwrap();
             send(&mut stream, &[("func", "protocol")]);
             let command = decode(&mut stream).unwrap().unwrap();
-            assert_eq!(command.func(), Some("user-clients"));
-            assert_eq!(command.args(), [&b"-m"[..], b"201", b"-u", b"ann"]);
+            assert_eq!(command.func(), Some(func));
+            let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+            assert_eq!(command.args(), args);
             reply(&mut stream);
             send(&mut stream, &[("func", "release")]);
             let _ = decode(&mut stream);
@@ -250,6 +301,50 @@ mod tests {
         server.join().unwrap();
         assert!(summary.truncated);
         assert_eq!(names.len(), MAX_WORKSPACES);
+    }
+
+    fn folder(stream: &mut TcpStream, path: &str) {
+        send(
+            stream,
+            &[
+                ("code0", "285219025"),
+                ("fmt0", "%dirName%"),
+                ("dirName", path),
+                ("func", "client-Message"),
+            ],
+        );
+    }
+
+    #[test]
+    fn folders_are_direct_children_and_bounded() {
+        let (port, server) = serve_command("user-dirs", &["//depot/a b/*"], |stream| {
+            for path in [
+                "//depot/a b/z",
+                "//depot/a b/c d",
+                "//depot/a b/z",
+                "//depot/a b/x/y",
+                "//depot/other",
+                "//depot/a b/",
+                "//depot/a b/...",
+                "//depot/a b/*",
+                "//depot/a b/n\nl",
+            ] {
+                folder(stream, path);
+            }
+        });
+        let (names, summary) =
+            folders(&config(port), "//depot/a b", &CancelToken::new(), None).unwrap();
+        server.join().unwrap();
+        assert_eq!(names, ["c d", "z"]);
+        assert!(!summary.truncated);
+
+        let (port, server) = serve_command("user-dirs", &["//*"], |stream| {
+            (0..MAX_FOLDERS + 50).for_each(|ix| folder(stream, &format!("//d{ix}")));
+        });
+        let (names, summary) = folders(&config(port), "//", &CancelToken::new(), None).unwrap();
+        server.join().unwrap();
+        assert!(summary.truncated);
+        assert_eq!(names.len(), MAX_FOLDERS);
     }
 
     #[test]

@@ -121,7 +121,7 @@ impl Browser {
         }
     }
 
-    fn say(&mut self, status: impl Into<gpui::SharedString>, cx: &mut Context<Self>) {
+    pub fn say(&mut self, status: impl Into<gpui::SharedString>, cx: &mut Context<Self>) {
         self.failed = false;
         self.status = status.into();
         cx.notify();
