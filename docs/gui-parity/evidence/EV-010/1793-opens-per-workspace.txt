@@ -1,0 +1,35 @@
+EV-010 1793 — Fork #64 at e448836
+
+Two workspaces that use the same folder path each keep their own open files.
+The server used to store an open file under its local path alone.
+
+Live local server, release binaries, ann-pc and bob-pc in one folder:
+
+                              before (56c7efd)        after
+ann edits x, bob edits x      ann's open is gone      both hold x
+bob reverts x                 ann has nothing open    ann still holds x
+ann submits                   "No files to submit."   change 2 submitted
+
+Upgrade, database written by the 56c7efd server (x edit, y edit and locked,
+z add):
+
+started on the new server     all three open, y still locked
+bob edits x                   ann's three opens unchanged
+submit, restart               opens closed, no old row comes back
+
+Covered by tests: two workspaces at one path through edit, reopen, lock and
+revert; an exclusive type still allows one open only; rows and serialized
+state from older versions move to the new key; renaming a workspace.
+
+cargo test --locked, suites in separate processes, the large server suite in
+six shards: 1737 passed, 2 ignored. Server 869, client 302, egui 566.
+GPUI, 1.100.0 with ui-tests: 36 passed.
+cargo build --release --locked --workspace  Passed.
+
+Limits: going back to an older server is not supported while files are open;
+it looks for the bare path and does not find the new rows. Submit or revert
+first. Upgrade replicas together with their source for the same reason.
+Edit does not tell a user that another workspace has the file open unless the
+type is exclusive; that is unchanged.
+Found, not fixed: the journal follower's check for a local open never matches
+(#66). Reference parity suites not run; the binaries are not on this host.
