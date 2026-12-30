@@ -1676,9 +1676,10 @@ impl<'a> Session<'a> {
                 Some(safe) => match md5_file(&safe) {
                     Ok((_, actual)) if actual == digest => "same",
                     Ok(_) => "modified",
-                    Err(_) => "missing",
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+                    Err(_) => "unreadable",
                 },
-                None => "missing",
+                None => "unreadable",
             };
             reply
                 .put("path", path.as_str())

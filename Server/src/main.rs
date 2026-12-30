@@ -7247,6 +7247,40 @@ fn stored_size_digest(content: &[u8], size: u64, digest: &str) -> (u64, String) 
     }
 }
 
+/// Whether a revision with this action leaves no file behind.
+fn deletes_file(action: &str) -> bool {
+    matches!(action, "delete" | "move/delete")
+}
+
+/// A synced file whose depot revision is now a deletion. Its row stays until
+/// the client reports the copy gone, so an interrupted sync tries again.
+struct SyncDelete {
+    depot: String,
+    rev: u32,
+    digest: String,
+    /// Remove the copy even when it has local changes.
+    force: bool,
+    /// The row already names a deletion, so a file here is not a synced one.
+    stale: bool,
+    asked: bool,
+    quiet: bool,
+}
+
+/// Ask the client whether its copy still is what the last sync put there.
+fn send_sync_delete_check(stream: &mut impl Write, local: &str, digest: &str) -> std::io::Result<()> {
+    let token = new_token();
+    let mut check = Message::new();
+    check
+        .put("func2", token.as_str())
+        .put("path", local)
+        .put("type", "000")
+        .put("handle", "sync")
+        .put("digest", digest)
+        .put("confirm", "server-ReleaseFile")
+        .put("func", "client-CheckFile");
+    send(stream, &check)
+}
+
 /// The digest of what a sync of `rev` put into the workspace, so the client can
 /// tell an untouched copy from local work. Empty when nothing is known.
 fn synced_digest(
@@ -15746,6 +15780,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut revert_pending: usize = 0;
     let mut diff_pending: usize = 0;
     let mut sync_pending: usize = 0;
+    let mut sync_deletes: HashMap<String, SyncDelete> = HashMap::new(); // by local path
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
     let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
@@ -19012,7 +19047,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             continue;
                         };
                         let hk = have_key(&client, &depot);
-                        let current = !force && have.contains_key(&hk) && have_rev.get(&hk) == Some(&rv.rev);
+                        let gone = deletes_file(&rv.action);
+                        let current = match gone {
+                            true => !have.contains_key(&hk),
+                            false => !force && have.contains_key(&hk) && have_rev.get(&hk) == Some(&rv.rev),
+                        };
                         if current {
                             continue;
                         }
@@ -19072,6 +19111,36 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             if opened {
                                 continue;
                             }
+                        }
+                        if gone {
+                            if preview {
+                                send_message_line(
+                                    &mut stream,
+                                    "318773589",
+                                    "%depotFile%%haveRev% - deleted as %localPath%",
+                                    &[("depotFile", &depot), ("haveRev", &rev_str), ("localPath", &local)],
+                                )?;
+                                continue;
+                            }
+                            let had = have_rev.get(&hk).copied().unwrap_or(0);
+                            let digest = synced_digest(state, root, rec, &depot, had, wire_charset);
+                            send_sync_delete_check(&mut stream, &local, &digest)?;
+                            let stale = rec.revisions.iter().any(|r| r.rev == had && deletes_file(&r.action))
+                                || (had == rec.head_rev && deletes_file(&rec.head_action));
+                            sync_deletes.insert(
+                                local.clone(),
+                                SyncDelete {
+                                    depot: depot.clone(),
+                                    rev: rv.rev,
+                                    digest,
+                                    force: force || clobber,
+                                    stale,
+                                    asked: false,
+                                    quiet,
+                                },
+                            );
+                            sync_pending += 1;
+                            continue;
                         }
                         if !quiet {
                             send_message_line(
@@ -19259,6 +19328,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             continue;
                         }
                         let hk = have_key(&client, depot);
+                        if deletes_file(&rec.head_action) {
+                            st.have.remove(&hk);
+                            st.have_rev.remove(&hk);
+                            continue;
+                        }
                         if let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(depot)) {
                             st.have.insert(hk.clone(), local);
                             st.have_rev.insert(hk, rec.head_rev);
@@ -19363,9 +19437,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             )?;
                             continue;
                         };
-                        let current = !force
-                            && have.contains_key(&hk)
-                            && have_rev.get(&hk) == Some(&target_rev);
+                        let gone = deletes_file(&revision.action);
+                        let current = match gone {
+                            true => !have.contains_key(&hk),
+                            false => {
+                                !force
+                                    && have.contains_key(&hk)
+                                    && have_rev.get(&hk) == Some(&target_rev)
+                            }
+                        };
                         if current {
                             continue;
                         }
@@ -19419,6 +19499,36 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 }
                                 continue;
                             }
+                        }
+                        if gone {
+                            if preview {
+                                send_message_line(
+                                    &mut stream,
+                                    "318773589",
+                                    "%depotFile%%haveRev% - deleted as %localPath%",
+                                    &[("depotFile", &depot), ("haveRev", &rev), ("localPath", &local)],
+                                )?;
+                                continue;
+                            }
+                            let had = base_rev;
+                            let digest = synced_digest(state, root, &rec, &depot, had, wire_charset);
+                            send_sync_delete_check(&mut stream, &local, &digest)?;
+                            let stale = rec.revisions.iter().any(|r| r.rev == had && deletes_file(&r.action))
+                                || (had == rec.head_rev && deletes_file(&rec.head_action));
+                            sync_deletes.insert(
+                                local.clone(),
+                                SyncDelete {
+                                    depot: depot.clone(),
+                                    rev: target_rev,
+                                    digest,
+                                    force: force || clobber,
+                                    stale,
+                                    asked: false,
+                                    quiet,
+                                },
+                            );
+                            sync_pending += 1;
+                            continue;
                         }
                         if !quiet {
                             send_message_line(
@@ -20317,6 +20427,56 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "server-ReleaseFile" => {
                 let path = msg.get_str("path").unwrap_or_default().to_string();
+                if let Some(mut gone) = sync_deletes.remove(&path) {
+                    let status = msg.get_str("status").unwrap_or_default();
+                    let missing = status == "missing";
+                    let ours = gone.force || status == "same";
+                    let out_of_reach = status == "unreadable";
+                    if !missing && !out_of_reach && ours && !gone.asked {
+                        // ponytail: a change made between check and removal is lost.
+                        let mut delete = Message::new();
+                        delete.put("path", path.as_str()).put("func", "client-DeleteFile");
+                        send(&mut stream, &delete)?;
+                        send_sync_delete_check(&mut stream, &path, &gone.digest)?;
+                        gone.asked = true;
+                        sync_deletes.insert(path, gone);
+                        continue;
+                    }
+                    if missing || (gone.stale && !ours && !out_of_reach) {
+                        let hk = have_key(&client, &gone.depot);
+                        let mut st = state.write_ok();
+                        st.have.remove(&hk);
+                        st.have_rev.remove(&hk);
+                    } else {
+                        let why = match gone.asked || out_of_reach {
+                            true => "could not be removed",
+                            false => "has local changes and was not removed; move it away, or use sync -f to drop them",
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "%message%",
+                            &[("message", &format!("{path} {why}"))],
+                        )?;
+                    }
+                    if missing && !gone.quiet {
+                        send_message_line(
+                            &mut stream,
+                            "318773589",
+                            "%depotFile%%haveRev% - deleted as %localPath%",
+                            &[
+                                ("depotFile", &gone.depot),
+                                ("haveRev", &format!("#{}", gone.rev)),
+                                ("localPath", &path),
+                            ],
+                        )?;
+                    }
+                    sync_pending = sync_pending.saturating_sub(1);
+                    if sync_pending == 0 && revert_pending == 0 {
+                        send_release(&mut stream)?;
+                    }
+                    continue;
+                }
                 let target = if let Some(t) = revert_targets.remove(&path) {
                     Some(t)
                 } else {
@@ -31777,7 +31937,7 @@ fn outdated_for_submit(
                 Some(had) => (adds || changes) && had < head.head_rev,
                 None => adds,
             };
-            let deleted = matches!(head.head_action.as_str(), "delete" | "move/delete");
+            let deleted = deletes_file(&head.head_action);
             (old && !(adds && deleted)).then(|| (file.clone(), head.head_rev, had.unwrap_or(0)))
         })
         .collect()
@@ -36079,6 +36239,9 @@ fn sync_current_at_head(
 ) -> bool {
     let hk = have_key(client, depot);
     if !st.have.contains_key(&hk) || st.have_rev.get(&hk) != Some(&record.head_rev) {
+        return false;
+    }
+    if deletes_file(&record.head_action) {
         return false;
     }
     if !record.history_lazy && !record.revisions.iter().any(|rv| rv.rev == record.head_rev) {
@@ -42328,6 +42491,69 @@ mod stream_creation_tests {
         assert_eq!(digest(&["-f", "//depot/x.txt"]), None);
         state.write_ok().have_rev.remove(&hk);
         assert_eq!(digest(&["//depot/x.txt"]).as_deref(), Some(""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A deleted file leaves the workspace, unless it holds local work.
+    #[test]
+    fn sync_removes_a_file_deleted_in_the_depot() {
+        let (root, state, ws) = case_workspace("gone");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            let file = st.files.get_mut(&depot).unwrap();
+            let mut last = file.revisions[0].clone();
+            (last.rev, last.action) = (2, "delete".to_string());
+            file.revisions.push(last);
+            (file.head_rev, file.head_action) = (2, "delete".to_string());
+        }
+        let hk = have_key("wsa", &depot);
+        let local = format!("{ws}/x.txt");
+        // The row before, the flag, the client's answers, whether the copy is
+        // to be deleted, and the row after.
+        for (had, flag, answers, deletes, left) in [
+            (1, "", vec!["same", "missing"], true, None),
+            (1, "", vec!["missing"], false, None),
+            (1, "", vec!["modified"], false, Some(1)),
+            (1, "", vec!["unreadable"], false, Some(1)),
+            (1, "", vec!["same", "same"], true, Some(1)),
+            (1, "", vec![], false, Some(1)),
+            (1, "-f", vec!["modified", "missing"], true, None),
+            (1, "-n", vec![], false, Some(1)),
+            (1, "-k", vec![], false, None),
+            // Recorded by an older server, which left the file there.
+            (2, "", vec!["same", "missing"], true, None),
+            (2, "", vec!["modified"], false, None),
+            (0, "-f", vec![], false, None),
+        ] {
+            let case = format!("{had} {flag} {answers:?}");
+            {
+                let mut st = state.write_ok();
+                st.have.remove(&hk);
+                st.have_rev.remove(&hk);
+                if had > 0 {
+                    st.have.insert(hk.clone(), local.clone());
+                    st.have_rev.insert(hk.clone(), had);
+                }
+            }
+            let args: Vec<&str> = [flag, "//depot/x.txt"].into_iter().filter(|a| !a.is_empty()).collect();
+            let mut talk = vec![cwd_args("user-sync", &ws, &args)];
+            for status in &answers {
+                let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+                answer.put("path", local.as_str()).put("status", *status);
+                talk.push(answer);
+            }
+            let frames = run(&root, &state, &talk);
+            let sent = |func: &str| frames.iter().any(|f| f.func() == Some(func));
+            assert!(!sent("client-OpenFile"), "{case}");
+            assert_eq!(sent("client-DeleteFile"), deletes, "{case}");
+            let waits = answers.is_empty() && had == 1 && flag.is_empty();
+            assert_eq!(sent("release"), !waits, "{case}");
+            let st = state.read_ok();
+            assert_eq!(st.have_rev.get(&hk).copied(), left, "{case}");
+            assert_eq!(st.have.contains_key(&hk), left.is_some(), "{case}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
