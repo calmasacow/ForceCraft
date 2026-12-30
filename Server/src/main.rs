@@ -15877,6 +15877,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut reconcile_queue: VecDeque<Message> = VecDeque::new();
     // Add opens whose type was left for the client's local detector to fill.
     let mut auto_adds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Files of the present add, edit or delete the client still has to answer.
+    let mut opening = 0usize;
     let mut clean_mode = false;
     let mut clean_preview = false;
     let mut passwd_first: Option<String> = None;
@@ -19718,13 +19720,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     i += 1;
                 }
+                opening = 0;
                 for arg in files {
                     let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
                     if !in_view {
                         let root = VIEW_CTX.with(|v| v.borrow().root.clone());
                         send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
-                        send_release(&mut stream)?;
-                        continue 'session;
+                        continue;
                     }
                     let depot = depot_for(&cwd, &arg);
                     let local = local_for(&cwd, &arg);
@@ -19734,8 +19736,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     };
                     if !allowed {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                        send_release(&mut stream)?;
-                        continue 'session;
+                        continue;
                     }
                     // Add is only for a path that is not in the depot and is
                     // not already open. Never turn a checked-out file into an
@@ -19763,8 +19764,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "%depotFile% - can't add existing file",
                             &[("depotFile", &depot)],
                         )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
+                        continue;
                     }
                     if let Some(action) = open_action {
                         send_message_line(
@@ -19773,8 +19773,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "%depotFile% - can't add (already open for %action%)",
                             &[("depotFile", &depot), ("action", &action)],
                         )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
+                        continue;
                     }
                     let mut auto_type = false;
                     let filetype = match explicit_type.clone() {
@@ -19797,8 +19796,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         ("reason", &reason),
                                     ],
                                 )?;
-                                send_release(&mut stream)?;
-                                continue 'session;
+                                continue;
                             }
                         },
                         None => {
@@ -19842,8 +19840,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ("client", &other_client),
                             ],
                         )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
+                        continue;
                     }
                     let work_rev = {
                         let st = state.read_ok();
@@ -19887,6 +19884,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("path", local.as_str())
                         .put("func", "client-CheckFile");
                     send(&mut stream, &ck)?;
+                    opening += 1;
                 }
                 fseq += 1;
                 let mut fl = Message::new();
@@ -19894,7 +19892,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .put("fseq", fseq.to_string())
                     .put("func", "flush1");
                 send(&mut stream, &fl)?;
-                if preview {
+                // The last answer to `dm-OpenFile` sends it otherwise.
+                if opening == 0 {
                     send_release(&mut stream)?;
                 }
             }
@@ -19937,14 +19936,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     ai += 1;
                 }
-                let mut asked = false;
+                opening = 0;
                 for arg in files {
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
                 if !in_view {
                     let root = VIEW_CTX.with(|v| v.borrow().root.clone());
                     send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
-                    send_release(&mut stream)?;
-                    continue 'session;
+                    continue;
                 }
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
                 let requested_depot = depot_for(&cwd, &arg);
@@ -19962,8 +19960,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                    send_release(&mut stream)?;
-                    continue 'session;
+                    continue;
                 }
                 if !target_exists {
                     send_message_line(
@@ -19972,8 +19969,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "%depotFile% - cannot open for %action%: no depot revision and no workspace file.",
                         &[("depotFile", &depot), ("action", action)],
                     )?;
-                    send_release(&mut stream)?;
-                    continue 'session;
+                    continue;
                 }
                 let had = state.read_ok().opened.get(&open_key(&client, &local)).cloned();
                 // Another action would forget that the file is new or moved.
@@ -20019,8 +20015,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             ("head", &head_type),
                         ],
                     )?;
-                    send_release(&mut stream)?;
-                    continue 'session;
+                    continue;
                 }
                 let had_type = had.as_ref().map(|open| open.file_type.clone());
                 let effective_type = if filetype.is_empty() {
@@ -20050,8 +20045,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             ("client", &other_client),
                         ],
                     )?;
-                    send_release(&mut stream)?;
-                    continue 'session;
+                    continue;
                 }
                 let rev_str = format!("#{}", head_rev);
                 send_message_line(
@@ -20102,7 +20096,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("type", "text")
                         .put("func", "client-Ack");
                     send(&mut stream, &ack)?;
-                    asked = true;
+                    opening += 1;
                 }
                 let mut fl = Message::new();
                 fl.put("himark", "0")
@@ -20110,8 +20104,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .put("func", "flush1");
                 send(&mut stream, &fl)?;
                 }
-                // The answer to `dm-OpenFile` sends it otherwise.
-                if !asked {
+                // The last answer to `dm-OpenFile` sends it otherwise.
+                if opening == 0 {
                     send_release(&mut stream)?;
                 }
             }
@@ -29120,8 +29114,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                 }
-                // Client acknowledged the file open; nothing more to send.
-                send_release(&mut stream)?;
+                // A release ends the command, and later answers would be lost.
+                opening = opening.saturating_sub(1);
+                if opening == 0 {
+                    send_release(&mut stream)?;
+                }
             }
 
             "user-submit" => {
@@ -43004,6 +43001,43 @@ mod stream_creation_tests {
             assert_eq!((open.action.as_str(), open.change, open.locked), (now, 9, true), "{case}");
             assert_eq!(open.file_type, "binary", "{case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_many_files_waits_for_every_answer() {
+        let (root, state, ws) = case_workspace("open-many");
+        for name in ["x", "y"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+        }
+        let answer = |name: &str| {
+            let mut answer = Message::new();
+            answer.put("path", format!("{ws}/{name}")).put("fileType", "binary").put("func", "dm-OpenFile");
+            answer
+        };
+        // The second name is refused each time; the others go on.
+        for (func, names) in [
+            ("user-add", ["a", "x", "b"]),
+            ("user-edit", ["x", "none", "y"]),
+            ("user-delete", ["x", "/elsewhere/z", "y"]),
+        ] {
+            state.write_ok().opened.clear();
+            let ask = cwd_args(func, &ws, &names);
+            let (first, last) = (answer(names[0]), answer(names[2]));
+            let released = |frames: &[Message]| frames.iter().filter(|f| f.func() == Some("release")).count();
+            assert_eq!(released(&run(&root, &state, &[ask.clone(), first.clone()])), 0, "{func}");
+            state.write_ok().opened.clear();
+            let frames = run(&root, &state, &[ask, first, last]);
+            assert_eq!(released(&frames), 1, "{func}: {frames:?}");
+            let st = state.read_ok();
+            assert_eq!(st.opened.len(), 2, "{func}");
+            if func == "user-add" {
+                assert!(st.opened.values().all(|open| open.file_type == "binary"));
+            }
+        }
+        // Nobody answers for a refused file.
+        let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["x"])]);
+        assert_eq!(frames.iter().filter(|f| f.func() == Some("release")).count(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
