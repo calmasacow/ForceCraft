@@ -5000,3 +5000,4 @@ ships in both 17-entry release archives.
 | [`1778-gpui-probe.txt`](1778-gpui-probe.txt) | fork #2 | Opt-in native browser feasibility and limitations. |
 | [`1779-proxy-session.txt`](1779-proxy-session.txt) | fork #13 | Proxy routing and command cancellation. |
 | [`1780-depot-input.txt`](1780-depot-input.txt) | fork #14 | Native depot input and stale results. |
+| [`1781-proxy-contract.txt`](1781-proxy-contract.txt) | fork #15 | Public proxy routing and isolation contracts. |

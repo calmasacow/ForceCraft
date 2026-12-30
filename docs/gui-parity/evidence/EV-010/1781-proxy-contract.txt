@@ -1,0 +1,7 @@
+EV-010 1781 — Fork #15, 36fef90
+
+cargo test --locked -p forcecraft-client --test proxy_contract
+Six tests passed on the integrated branch. Plaintext loopback peers
+checked direct, HTTP CONNECT and SOCKS5 destinations, refusal without
+fallback, session credentials outside proxy headers and reuse of the
+proxy for a second stream lookup. TLS was outside this suite.
