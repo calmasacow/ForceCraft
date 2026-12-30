@@ -1,0 +1,20 @@
+EV-010 1783 — Fork #24 and #26, f57d602 and e97a548
+
+cargo test --locked -p forcecraft-client
+Before #24, two stalled proxy reads surfaced as transport failures. After
+integration all ten proxy contracts passed. HTTP CONNECT and SOCKS5 stalls
+returned empty cancellation reports without dialing the target. Explicit
+refusal remained a transport error. All 283 client tests passed, including
+configuration and ticket-only checks. Empty FCC file overrides still mask
+legacy values. Proxy routing in GPUI remains disabled. Post-tunnel TLS
+handshake cancellation and DNS delays remain outside these checks.
+
+RUST_TEST_THREADS=4 cargo test --locked --workspace
+1709 passed, 2 ignored. All 23 replication forwarding tests passed.
+On c047dd0 an isolated 32-thread baseline failed two forwarding cases
+and a repeat passed. These results do not establish a root cause.
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+18 passed with the shared settings and shell combined.
+cargo build --release --locked --workspace
+Passed with default features. This excludes the opt-in desktop binary.

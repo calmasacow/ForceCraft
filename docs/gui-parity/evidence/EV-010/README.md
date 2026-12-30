@@ -5002,3 +5002,4 @@ ships in both 17-entry release archives.
 | [`1780-depot-input.txt`](1780-depot-input.txt) | fork #14 | Native depot input and stale results. |
 | [`1781-proxy-contract.txt`](1781-proxy-contract.txt) | fork #15 | Public proxy routing and isolation contracts. |
 | [`1782-connection-shell.txt`](1782-connection-shell.txt) | fork #25 | Identity switching and Linux window mapping. |
+| [`1783-shared-connection.txt`](1783-shared-connection.txt) | fork #24, #26 | Shared settings, handshake cancellation and refusal. |
