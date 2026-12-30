@@ -3974,8 +3974,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "opened",
         summary: "list open files",
-        usage: "opened [-a] [-C CLIENT] [-c CHANGE] [FILE ...]",
-        detail: "Lists files open on this client. `-a` shows every client and needs a super user; `-C` filters by client; `-c` filters by changelist number.",
+        usage: "opened [-a] [-C CLIENT] [-c CHANGE] [-m MAX] [-u USER] [FILE ...]",
+        detail: "Lists files open on this client. `-a` shows every client and needs a super user; `-C` filters by client; `-c` filters by changelist number, or `default`; `-u` filters by the workspace owner; `-m` stops after that many files.",
     },
     CommandDoc {
         topic: "submit",

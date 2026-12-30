@@ -8,8 +8,20 @@ use std::collections::BTreeMap;
 
 pub const MAX_ROWS: usize = 5_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// A submitted revision.
+    #[default]
+    Depot,
+    /// Open in the workspace; the revision is the one it was opened from.
+    Open,
+    /// Heads the open files of one changelist.
+    Change,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
+    pub kind: Kind,
     pub path: String,
     pub rev: String,
     pub action: String,
@@ -77,6 +89,7 @@ pub fn list(
                 return;
             }
             rows.push(Row {
+                kind: Kind::Depot,
                 path: field("depotFile"),
                 rev: field("depotRev"),
                 action: field("action"),
@@ -85,6 +98,55 @@ pub fn list(
             });
         },
     )?;
+    Ok(Listing {
+        rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
+}
+
+/// The open files of the workspace, each changelist under a row of its own.
+/// Blocks on the network, like [`list`].
+pub fn open_files(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Listing, String> {
+    let (changes, summary) = query::pending(cfg, cancel, proxy)?;
+    let mut rows = Vec::new();
+    for query::Pending {
+        number,
+        description,
+        files,
+    } in changes
+    {
+        let name = match (number, description.as_str()) {
+            (0, _) => "Default changelist".into(),
+            (n, "") => format!("Changelist {n}"),
+            (n, text) => format!("Changelist {n}: {text}"),
+        };
+        let count = match files.len() {
+            1 => "1 file".into(),
+            n => format!("{n} files"),
+        };
+        rows.push(Row {
+            kind: Kind::Change,
+            path: name,
+            action: count,
+            ..Row::default()
+        });
+        rows.extend(files.into_iter().map(|file| Row {
+            kind: Kind::Open,
+            path: file.path,
+            rev: file.rev,
+            action: file.action,
+            change: match number {
+                0 => "default".into(),
+                n => format!("change {n}"),
+            },
+            filetype: file.filetype,
+        }));
+    }
     Ok(Listing {
         rows,
         truncated: summary.truncated,
@@ -181,6 +243,7 @@ pub mod tests {
         assert_eq!(
             listing.rows,
             [Row {
+                kind: Kind::Depot,
                 path: "//depot/7.txt".into(),
                 rev: "#3".into(),
                 action: "edit".into(),

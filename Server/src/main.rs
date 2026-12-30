@@ -18723,7 +18723,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-opened" => send_opened(&mut stream, state, &client, &user, &msg)?,
+            "user-opened" => send_opened(&mut stream, state, &client, &cwd, &user, &msg)?,
 
             "user-have" => send_have(&mut stream, state, &client)?,
 
@@ -38068,6 +38068,7 @@ fn send_opened(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
     client: &str,
+    cwd: &str,
     user: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -38082,12 +38083,26 @@ fn send_opened(
     };
     let client_filter = flag_value(&msg.args(), "-C")
         .filter(|requested| super_user || requested == client);
-    let change_filter = msg
-        .args()
+    let args = msg.args();
+    let change_filter = flag_value(&args, "-c");
+    let change_number = change_filter.as_deref().and_then(reopen_change_token);
+    let limit = flag_value(&args, "-m");
+    let max = limit.as_deref().map_or(Some(usize::MAX), |value| value.parse().ok());
+    // A filter that cannot be read must not quietly list everything.
+    let bad = match (&change_filter, change_number, max) {
+        (Some(value), None, _) => Some(format!("Invalid changelist number '{value}'.")),
+        (_, _, None) => Some(format!("Invalid limit '{}'.", limit.unwrap_or_default())),
+        _ => None,
+    };
+    if let Some(reason) = bad {
+        send_message_line(stream, "805379477", "%reason%", &[("reason", &reason)])?;
+        return send_release(stream);
+    }
+    let owner_filter = flag_value(&args, "-u");
+    let operands: Vec<String> = file_operands(&args, &["-c", "-C", "-m", "-u"])
         .iter()
-        .position(|a| *a == b"-c".as_slice())
-        .and_then(|i| msg.args().get(i + 1).copied())
-        .and_then(|v| String::from_utf8_lossy(v).parse::<u32>().ok());
+        .map(|operand| depot_for(cwd, operand))
+        .collect();
     let (mut opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
         let st = state.read_ok();
         (
@@ -38099,13 +38114,25 @@ fn send_opened(
                         .map(|c| o.client == c)
                         .unwrap_or(all || o.client.is_empty() || o.client == client)
                 })
-                .filter(|o| change_filter.map(|c| o.change == c).unwrap_or(true))
+                .filter(|o| change_number.map_or(true, |c| o.change == c))
+                .filter(|o| {
+                    owner_filter.as_deref().map_or(true, |wanted| {
+                        stored_get(&st.clients, &o.client)
+                            .and_then(|spec| spec_field(spec, "Owner"))
+                            .is_some_and(|owner| owner == wanted)
+                    })
+                })
+                .filter(|o| {
+                    operands.is_empty()
+                        || operands.iter().any(|operand| depot_matches(operand, &o.depot_file))
+                })
                 .cloned()
                 .collect(),
             files_metadata(&st),
         )
     };
     opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+    opened.truncate(max.unwrap_or(usize::MAX));
     let empty = opened.is_empty();
     for of in opened {
         let rev = files
@@ -41976,6 +42003,37 @@ mod stream_creation_tests {
         assert_eq!(opened.file_type, "binary+x");
         drop(st);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opened_applies_every_filter_or_refuses_it() {
+        let (root, state, ws) = case_workspace("opened-filters");
+        state.write_ok().case_insensitive = false;
+        for name in ["a/x", "a/y", "b/z"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"body\n", "add");
+            run(&root, &state, &[cwd_args("user-edit", &ws, &[name])]);
+        }
+        for open in state.write_ok().opened.values_mut() {
+            if open.depot_file == "//depot/a/y" {
+                open.change = 5;
+            }
+        }
+        for (args, listed) in [
+            (vec![], vec!["//depot/a/x", "//depot/a/y", "//depot/b/z"]),
+            (vec!["-c", "default"], vec!["//depot/a/x", "//depot/b/z"]),
+            (vec!["-c", "5"], vec!["//depot/a/y"]),
+            (vec!["-m", "2"], vec!["//depot/a/x", "//depot/a/y"]),
+            (vec!["-u", "alice", "-c", "5"], vec!["//depot/a/y"]),
+            (vec!["-u", "bob"], vec![]),
+            (vec!["a/..."], vec!["//depot/a/x", "//depot/a/y"]),
+            (vec!["-c", "nine"], vec![]),
+            (vec!["-m", "few"], vec![]),
+        ] {
+            let frames = run(&root, &state, &[cwd_args("user-opened", &ws, &args)]);
+            let found: Vec<_> = frames.iter().filter_map(|f| f.get_str("depotFile")).collect();
+            assert_eq!(found, listed, "{args:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

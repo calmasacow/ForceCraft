@@ -21,7 +21,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 use path_input::{PathEvent, PathInput};
-use query::{Listing, Row};
+use query::{Kind, Listing, Row};
 use shell::{Connection, Fields};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -30,6 +30,7 @@ actions!(
     forcecraft_gpui,
     [
         Load,
+        LoadOpen,
         Cancel,
         FocusNext,
         FocusPrevious,
@@ -83,8 +84,9 @@ struct Browser {
     /// The connection `listing` was requested from.
     source: Connection,
     path: Entity<PathInput>,
-    /// The path `listing` was requested for; the editor may have moved on.
-    listed: String,
+    /// The path `listing` was requested for; the editor may have moved on. `None`
+    /// for the open files of the workspace.
+    listed: Option<String>,
     listing: Listing,
     status: SharedString,
     failed: bool,
@@ -139,7 +141,7 @@ impl Browser {
             syncing: false,
             source: Connection::default(),
             path,
-            listed: String::new(),
+            listed: None,
             listing: Listing::default(),
             status: "Not loaded".into(),
             failed: false,
@@ -254,6 +256,18 @@ impl Browser {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        let Ok(path) = query::depot_path(self.path.read(cx).text()) else {
+            if self.running.is_none() {
+                let reason = "Enter a depot path that starts with //, such as //depot/...";
+                self.refuse(reason.into(), cx);
+            }
+            return;
+        };
+        self.fill(Some(path), cx);
+    }
+
+    /// Fills the rows with the files under `path`, or with the open files.
+    fn fill(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -264,18 +278,18 @@ impl Browser {
             Ok(cfg) => cfg,
             Err(reason) => return self.refuse(reason, cx),
         };
-        let Ok(path) = query::depot_path(self.path.read(cx).text()) else {
-            let reason = "Enter a depot path that starts with //, such as //depot/...";
-            return self.refuse(reason.into(), cx);
-        };
         let cancel = self.occupy("Loading…", cx);
         self.source = Connection::of(&cfg);
         self.listed = path.clone();
         self.clear_rows();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let proxy = self.proxy.clone();
-        let work =
-            cx.background_spawn(async move { query::list(&cfg, &path, &cancel, proxy.as_ref()) });
+        let work = cx.background_spawn(async move {
+            match path {
+                Some(path) => query::list(&cfg, &path, &cancel, proxy.as_ref()),
+                None => query::open_files(&cfg, &cancel, proxy.as_ref()),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             // The window may be gone by now; there is nothing left to update.
@@ -362,8 +376,20 @@ impl Browser {
         let Some(listing) = self.settle(result, cx) else {
             return;
         };
-        self.status = match (listing.rows.len(), listing.truncated, &listing.notice) {
-            (n, true, _) if self.listed.ends_with("/*") => {
+        let files = listing
+            .rows
+            .iter()
+            .filter(|row| row.kind != Kind::Change)
+            .count();
+        let path = self.listed.as_deref();
+        self.status = match (files, listing.truncated, &listing.notice) {
+            (n, true, _) if path.is_none() => {
+                format!("First {n} open files; there may be more files or changelists")
+            }
+            (0, ..) if path.is_none() => "No open files".into(),
+            (1, _, None) if path.is_none() => "1 open file".into(),
+            (n, _, None) if path.is_none() => format!("{n} open files"),
+            (n, true, _) if path.is_some_and(|path| path.ends_with("/*")) => {
                 format!("{n} files shown, maybe not all: too many lie in deeper folders")
             }
             (n, true, _) => format!("First {n} files; narrow the path to see the rest"),
@@ -430,14 +456,19 @@ impl Browser {
                     }))
                     .child(label),
             )
+            .child(
+                shell::button("open-files", "Open files", self.running.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.fill(None, cx))),
+            )
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
         let count = self.listing.rows.len();
         // Rows stay readable while the path is edited, under their own path.
-        let file = match count {
-            0 => "File".into(),
-            _ => format!("Files in {}", self.listed),
+        let file = match (count, &self.listed) {
+            (0, _) => "File".into(),
+            (_, Some(path)) => format!("Files in {path}"),
+            (_, None) => format!("Open files in workspace {}", self.source.workspace),
         };
         div()
             .flex()
@@ -493,6 +524,7 @@ impl Browser {
             .filter_map(|ix| Some((ix, self.listing.rows.get(ix)?)))
             .map(|(ix, row)| {
                 let Row {
+                    kind,
                     path,
                     rev,
                     action,
@@ -500,7 +532,10 @@ impl Browser {
                     filetype,
                 } = row.clone();
                 let current = ix == self.cursor;
-                let label = format!("{path}, {rev}, {action}, {change}, {filetype}");
+                let label = match kind {
+                    Kind::Change => format!("{path}, {action}"),
+                    _ => format!("{path}, {rev}, {action}, {change}, {filetype}"),
+                };
                 cells([path, rev, action, change, filetype].map(SharedString::from))
                     .id(ix)
                     .debug_selector(|| format!("row-{ix}"))
@@ -509,6 +544,7 @@ impl Browser {
                     .aria_label(label)
                     .aria_selected(current)
                     .when(ix % 2 == 1, |s| s.bg(rgb(STRIPE)))
+                    .when(kind == Kind::Change, |s| s.text_color(rgb(ACCENT)))
                     .when(current, |s| s.bg(rgb(SELECTION)))
                     .when(current && focused, |s| s.aria_active_descendant())
                     .when(!current, |s| s.hover(|s| s.bg(rgb(HOVER))))
@@ -550,6 +586,7 @@ impl Render for Browser {
             .aria_label("ForceCraft depot browser")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Load, _, cx| this.load(cx)))
+            .on_action(cx.listener(|this, _: &LoadOpen, _, cx| this.fill(None, cx)))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
@@ -611,6 +648,7 @@ impl Render for Browser {
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-r", Load, None),
+        KeyBinding::new("ctrl-o", LoadOpen, None),
         KeyBinding::new("escape", Cancel, None),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -783,14 +821,14 @@ mod tests {
         server.join().unwrap();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "1 file");
-            assert_eq!(this.listed, "//depot/main/...");
+            assert_eq!(this.listed.as_deref(), Some("//depot/main/..."));
         });
 
         // Rows on screen keep the path they came from; tab moves to the button.
         cx.simulate_keystrokes("end backspace tab x");
         view.read_with(cx, |this, cx| {
             assert_eq!(this.path.read(cx).text(), "//depot/main/..");
-            assert_eq!(this.listed, "//depot/main/...");
+            assert_eq!(this.listed.as_deref(), Some("//depot/main/..."));
             assert_eq!(this.listing.rows.len(), 1);
         });
     }
@@ -1066,7 +1104,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         // Past the button, into the list.
-        cx.simulate_keystrokes("tab tab down down enter");
+        cx.simulate_keystrokes("tab tab tab down down enter");
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
@@ -1109,6 +1147,99 @@ mod tests {
         server.join().unwrap();
         view.read_with(cx, |this, _| {
             assert!(this.preview.is_none() && this.cursor == 0 && this.listing.rows.len() == 9);
+        });
+    }
+
+    #[gpui::test]
+    fn open_files_are_shown_under_their_changelist(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let changes =
+            |status: &'static str, texts: &'static [(&'static str, &'static str)]| -> Reply {
+                Box::new(move |command, stream| {
+                    assert_eq!(command.func(), Some("user-changes"));
+                    assert_eq!(
+                        command.args()[..4],
+                        [&b"-s"[..], status.as_bytes(), b"-c", b"ws"]
+                    );
+                    for (change, description) in texts {
+                        let row = [
+                            ("code0", "352327887"),
+                            ("fmt0", "%change%%description%"),
+                            ("change", change),
+                            ("description", description),
+                            ("func", "client-Message"),
+                        ];
+                        send(stream, &message(&row));
+                    }
+                })
+            };
+        let (port, server) = serve_all(vec![
+            changes("pending", &[("Change 7", " 'fix'")]),
+            changes("shelved", &[]),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-opened"));
+                for (path, action, change) in [
+                    ("//depot/a", "edit", "change 7"),
+                    ("//depot/b", "add", "default change"),
+                ] {
+                    let row = [
+                        ("code0", "352327982"),
+                        ("fmt0", "%depotFile%"),
+                        ("depotFile", path),
+                        ("workRev", "#4"),
+                        ("action", action),
+                        ("change", change),
+                        ("type", "text"),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            }),
+            Box::new(|command, stream| {
+                assert_eq!(command.args()[1], b"//depot/a#4");
+                let text = [("data", "old\n"), ("func", "client-OutputText")];
+                send(stream, &message(&text));
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let button = cx.debug_bounds("open-files").unwrap().center();
+        cx.simulate_click(button, Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "2 open files");
+            let rows: Vec<_> = this
+                .listing
+                .rows
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect();
+            let shown = [
+                "Default changelist",
+                "//depot/b",
+                "Changelist 7: fix",
+                "//depot/a",
+            ];
+            assert_eq!(rows, shown);
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("Changelist 7: fix, 1 file"), "{tree}");
+
+        // Neither a changelist nor a new file has text on the server.
+        cx.simulate_keystrokes("tab enter down enter");
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.running.is_none(), "{}", this.status);
+        });
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "//depot/a#4 without your edits, 1 line");
         });
     }
 

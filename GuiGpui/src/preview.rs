@@ -1,6 +1,6 @@
 //! The text of one revision, read-only, below the file list.
 
-use crate::query::{self, Row};
+use crate::query::{self, Kind, Row};
 use crate::shell::button;
 use crate::{Bottom, Browser, PageDown, PageUp, Top, ACCENT, BORDER, MUTED, PANEL};
 use forcecraft_client::net::CancelToken;
@@ -94,7 +94,10 @@ impl Browser {
         if self.running.is_some() {
             return;
         }
-        let title = format!("{}{}", row.path, row.rev);
+        let title = match row.kind {
+            Kind::Open => format!("{}{} without your edits", row.path, row.rev),
+            _ => format!("{}{}", row.path, row.rev),
+        };
         let spec = match text_of(row) {
             Ok(spec) => spec,
             Err(reason) => return self.refuse(reason, cx),
@@ -173,7 +176,20 @@ impl Browser {
 /// The request for exactly the revision the list showed.
 fn text_of(row: &Row) -> Result<String, String> {
     let Row { path, rev, .. } = row;
-    if row.action.ends_with("delete") {
+    let new = matches!(
+        row.action.as_str(),
+        "add" | "branch" | "move/add" | "import"
+    );
+    match row.kind {
+        Kind::Change => return Err("Choose a file to see its text".into()),
+        Kind::Open if new => {
+            return Err(format!(
+                "{path} is not submitted yet, so the server has no text"
+            ));
+        }
+        _ => {}
+    }
+    if row.kind == Kind::Depot && row.action.ends_with("delete") {
         return Err(format!("{path}{rev} is deleted, so it has no text"));
     }
     let number = rev.strip_prefix('#').unwrap_or_default();
@@ -367,13 +383,18 @@ mod tests {
             path: path.into(),
             rev: rev.into(),
             action: action.into(),
-            change: String::new(),
-            filetype: String::new(),
+            ..Row::default()
         };
         assert_eq!(
             text_of(&row("//depot/a b.txt", "#3", "edit")).unwrap(),
             "//depot/a b.txt#3"
         );
+        let open = |action: &str| Row {
+            kind: Kind::Open,
+            ..row("//depot/a", "#3", action)
+        };
+        assert!(text_of(&open("edit")).is_ok() && text_of(&open("delete")).is_ok());
+        assert!(text_of(&open("add")).is_err() && text_of(&open("move/add")).is_err());
         for (path, rev, action) in [
             ("//depot/a", "#3", "delete"),
             ("//depot/a", "#3", "move/delete"),

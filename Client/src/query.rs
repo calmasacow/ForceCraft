@@ -5,9 +5,14 @@ use crate::output::{Format, OutputOptions};
 use crate::session::{Config, Outcome, RunFailure, Session};
 use crate::ui::Ui;
 use serde_json::Value;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_WORKSPACES: usize = 200;
+/// Open files kept of one workspace.
+pub const MAX_OPEN: usize = 5_000;
+pub const MAX_CHANGES: usize = 200;
 /// Folders kept of one level.
 pub const MAX_FOLDERS: usize = 5_000;
 const LOGIN_FIRST: &str = "the server asked for a password; run `fcc login`, then try again";
@@ -245,6 +250,104 @@ pub fn workspaces(
     Ok((names, summary))
 }
 
+/// One file open in the workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFile {
+    pub path: String,
+    pub rev: String,
+    pub action: String,
+    pub filetype: String,
+}
+
+/// A changelist that is not submitted, with its open files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    /// 0 is the default changelist.
+    pub number: u32,
+    pub description: String,
+    pub files: Vec<OpenFile>,
+}
+
+/// The open files of the workspace `cfg.client` by changelist, the default one
+/// first, then the newest. At most [`MAX_OPEN`] files and [`MAX_CHANGES`]
+/// changelists of each kind; empty changelists are included.
+pub fn pending(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(Vec<Pending>, Summary), String> {
+    let mut changes: BTreeMap<Reverse<u32>, Pending> = BTreeMap::new();
+    // `change 7`, `Change 7` or `default change`.
+    let number = |record: &Value| {
+        let text = record["change"].as_str().unwrap_or_default();
+        text.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    };
+    let mut many = false;
+    // A changelist with shelved files is no longer listed as pending.
+    for status in ["pending", "shelved"] {
+        let mut seen = 0;
+        // Cutting an answer short cancels the token, which the next request
+        // still needs. So ask for the limit itself, not for one more.
+        let summary = records(
+            cfg,
+            "user-changes",
+            &["-s", status, "-c", &cfg.client, "-m", &MAX_CHANGES.to_string()],
+            "change",
+            MAX_CHANGES,
+            cancel,
+            proxy,
+            &mut |record| {
+                seen += 1;
+                let text = record["description"].as_str().unwrap_or_default().trim();
+                let text = text.strip_prefix('\'').unwrap_or(text);
+                let text = text.strip_suffix('\'').unwrap_or(text);
+                let first = text.lines().find(|line| !line.trim().is_empty());
+                let number = number(record);
+                if number > 0 {
+                    changes.entry(Reverse(number)).or_default().description =
+                        display(first.unwrap_or_default().trim());
+                }
+            },
+        )?;
+        if summary.truncated {
+            return Err("the server sent more changelists than asked for".into());
+        }
+        many |= seen == MAX_CHANGES;
+    }
+    let mut open = 0;
+    let mut summary = records(
+        cfg,
+        "user-opened",
+        &["-m", &(MAX_OPEN + 1).to_string()],
+        "depotFile",
+        MAX_OPEN,
+        cancel,
+        proxy,
+        &mut |record| {
+            open += 1;
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            let file = OpenFile {
+                path: field("depotFile"),
+                rev: field("workRev"),
+                action: field("action"),
+                filetype: field("type"),
+            };
+            changes.entry(Reverse(number(record))).or_default().files.push(file);
+        },
+    )?;
+    summary.truncated |= many;
+    // "Nothing is open" arrives as a warning; the empty answer says as much.
+    summary.notice = summary.notice.filter(|_| open > 0);
+    let mut out: Vec<Pending> = changes
+        .into_iter()
+        .map(|(Reverse(number), change)| Pending { number, ..change })
+        .collect();
+    if out.last().is_some_and(|last| last.number == 0) {
+        out.rotate_right(1);
+    }
+    Ok((out, summary))
+}
+
 /// Names of the folders directly inside one, sorted.
 pub type Folders = (Vec<String>, Summary);
 
@@ -427,6 +530,76 @@ mod tests {
         server.join().unwrap();
         assert!(summary.truncated);
         assert_eq!(names.len(), MAX_FOLDERS);
+    }
+
+    #[test]
+    fn open_files_are_grouped_by_changelist() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let change = |text: &'static str, description: &'static str| {
+            vec![
+                ("code0", "352327887"),
+                ("fmt0", "%change%%description%"),
+                ("change", text),
+                ("description", description),
+                ("func", "client-Message"),
+            ]
+        };
+        let open = |path: &'static str, text: &'static str| {
+            vec![
+                ("code0", "352327982"),
+                ("fmt0", "%depotFile%%workRev%"),
+                ("depotFile", path),
+                ("workRev", "#4"),
+                ("action", "edit"),
+                ("change", text),
+                ("type", "text"),
+                ("func", "client-Message"),
+            ]
+        };
+        let answers = [
+            ("pending", vec![change("Change 9", ""), change("Change 7", " '\nfix the\nthing'")]),
+            ("shelved", vec![change("Change 8", " 'it's'")]),
+            (
+                "5001",
+                vec![
+                    open("//depot/a", "change 7"),
+                    open("//depot/b", "default change"),
+                    open("//depot/c", "change 7"),
+                ],
+            ),
+        ];
+        let server = std::thread::spawn(move || {
+            for (word, records) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                decode(&mut stream).unwrap().unwrap();
+                send(&mut stream, &[("func", "protocol")]);
+                let command = decode(&mut stream).unwrap().unwrap();
+                assert_eq!(command.args()[1], word.as_bytes());
+                records.iter().for_each(|record| send(&mut stream, record));
+                send(&mut stream, &[("func", "release")]);
+                let _ = decode(&mut stream);
+            }
+        });
+        let (changes, summary) = pending(&config(port), &CancelToken::new(), None).unwrap();
+        server.join().unwrap();
+        assert!(!summary.truncated && summary.notice.is_none());
+        let shown: Vec<_> = changes
+            .iter()
+            .map(|c| {
+                let files: Vec<_> = c.files.iter().map(|f| f.path.as_str()).collect();
+                (c.number, c.description.as_str(), files)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (0, "", vec!["//depot/b"]),
+                (9, "", vec![]),
+                (8, "it's", vec![]),
+                (7, "fix the", vec!["//depot/a", "//depot/c"]),
+            ]
+        );
     }
 
     #[test]
