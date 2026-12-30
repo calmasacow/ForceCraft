@@ -1,0 +1,41 @@
+EV-010 1805 — Fork #101 #102 at 212aeea
+
+The native window creates, describes, fills and deletes changelists. Release
+build on a private display, driven by keyboard against a live local server.
+a is open for edit; b was moved to b2. After each step fcc was asked too.
+
+  step                               fcc afterwards
+  type "#12: fix", New changelist    change 2 is there with that text
+  choose b, Move to changelist…,     b and b2 are both in change 2, a stays in
+  choose change 2, Move here         the default one
+  type "better words",               change 2 has the new text and its files
+  Save description
+  files back to default with fcc,    change 2 is gone, all files still open
+  load again, Delete changelist
+
+These steps change no file here, so the window does not ask for the folder.
+The default changelist is now always listed, so that files can go back to it.
+The first layout broke the buttons over two lines at 1100 pixels; those about
+changelists now have a line of their own.
+
+Tests with a scripted server cover: a description with several lines and a
+changelist submitted meanwhile are not overwritten; refusals the server sends
+like ordinary answers count as refusals; Escape drops a move that was begun;
+changelists with open files are not deleted.
+
+Deleting a changelist with a shelf, fcc, before (f70bcc7) and after:
+
+  change -d 1        "Change 1 deleted."; the      refused, exit 1; names
+                     shelved files are gone        shelve -d; the shelf restores
+  shelve -d -c 1,    -                             deleted
+  change -d 1
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1754 passed, 2 ignored. Server 880, client 308, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 41 passed, also after the last layout change.
+
+Limits: one file at a time goes to another changelist. Descriptions of several
+lines are edited with fcc. Descriptions in the list show their first line.
+Not tried: a mouse, the reference client, replicas, the reference parity suites,
+macOS, a Windows window, screen readers, the egui delete dialog.
