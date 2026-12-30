@@ -1,0 +1,510 @@
+//! Read, save and delete one workspace specification.
+//!
+//! `cfg.client` names the workspace: the server stores a save under the
+//! connection's workspace, whatever the form says. It neither checks the view
+//! nor notices that the workspace changed meanwhile, so both happen here.
+
+use crate::net::{self, CancelToken, ProxyConfig};
+use crate::session::{Config, Outcome, RunFailure, Session};
+use crate::ui::Ui;
+
+/// The editable fields. Everything else keeps its bytes from `source`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spec {
+    pub root: String,
+    pub host: String,
+    pub stream: String,
+    pub description: Vec<String>,
+    pub view: Vec<String>,
+    /// False for the template of a workspace that is not stored yet.
+    pub exists: bool,
+    source: String,
+}
+
+/// The key of a line that starts a field.
+fn key(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once(':')?;
+    (!key.is_empty() && !key.starts_with('#') && !key.contains(char::is_whitespace)).then_some(key)
+}
+
+/// The line range of one field, up to the next field or top-level comment.
+fn block(lines: &[&str], name: &str) -> Option<std::ops::Range<usize>> {
+    let start = lines.iter().position(|line| key(line) == Some(name))?;
+    let more = lines[start + 1..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t']))
+        .count();
+    Some(start..start + 1 + more)
+}
+
+fn values(text: &str, name: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(range) = block(&lines, name) else {
+        return Vec::new();
+    };
+    let first = lines[range.start][name.len() + 1..].trim();
+    let mut all: Vec<String> = Some(first)
+        .filter(|first| !first.is_empty())
+        .into_iter()
+        .chain(lines[range.start + 1..range.end].iter().map(|l| l.trim()))
+        .map(|line| line.replace('\t', " "))
+        .collect();
+    while all.last().is_some_and(String::is_empty) {
+        all.pop();
+    }
+    all
+}
+
+/// Puts `new` into the field, or removes the field when `new` is empty.
+fn replace(text: &str, name: &str, new: &[String], list: bool) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let body = match new {
+        [] => String::new(),
+        [one] if !list => format!("{name}:\t{one}\n"),
+        many => format!("{name}:\n\t{}\n", many.join("\n\t")),
+    };
+    let range = block(&lines, name).unwrap_or(lines.len()..lines.len());
+    lines.splice(range, (!body.is_empty()).then_some(body.as_str()));
+    lines.join("\n").trim_end().to_string() + "\n"
+}
+
+/// Drops the help the server puts before every form; saving it would store it.
+fn without_help(text: &str) -> String {
+    let start = text
+        .lines()
+        .take_while(|line| line.trim().is_empty() || line.starts_with('#'))
+        .count();
+    text.lines()
+        .skip(start)
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
+/// Splits a view line at blanks outside quotes. `None` for an open quote.
+fn view_paths(line: &str) -> Option<Vec<String>> {
+    let (mut paths, mut path, mut quoted) = (Vec::new(), String::new(), false);
+    for ch in line.chars().chain([' ']) {
+        match ch {
+            '"' => quoted = !quoted,
+            ' ' | '\t' if !quoted => {
+                if !path.is_empty() {
+                    paths.push(std::mem::take(&mut path));
+                }
+            }
+            _ => path.push(ch),
+        }
+    }
+    (!quoted).then_some(paths)
+}
+
+impl Spec {
+    fn parse(text: &str, name: &str) -> Result<Self, String> {
+        let source = without_help(text);
+        let one = |field: &str| values(&source, field).join(" ");
+        let stored = one("Client");
+        if stored != name {
+            return Err(format!(
+                "Workspace: the server calls it '{stored}', not '{name}'"
+            ));
+        }
+        // The server stamps this on every stored workspace.
+        let exists = !one("Update").is_empty();
+        Ok(Self {
+            // The template suggests a directory of the server's choosing.
+            root: if exists { one("Root") } else { String::new() },
+            host: one("Host"),
+            stream: one("Stream"),
+            description: values(&source, "Description"),
+            view: values(&source, "View"),
+            exists,
+            source,
+        })
+    }
+
+    /// Says what the server would store without complaint but could not use.
+    fn check(&self, name: &str) -> Result<(), String> {
+        let texts = [&self.root, &self.host, &self.stream];
+        let mut all = texts.into_iter().chain(&self.description).chain(&self.view);
+        if all.any(|text| text.contains(char::is_control)) {
+            return Err("A field contains a control character".into());
+        }
+        if self.root.trim().is_empty() {
+            return Err("Root: enter the directory that holds the files".into());
+        }
+        if !self.stream.trim().is_empty() {
+            // The view is generated from the stream while saving.
+            return Ok(());
+        }
+        let mut mapped = false;
+        for line in self.view.iter().map(|line| line.trim()) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let paths = view_paths(line).unwrap_or_default();
+            let valid = match &paths[..] {
+                [depot, local] => {
+                    let depot = depot.strip_prefix(['-', '+', '&']).unwrap_or(depot);
+                    let local = local.strip_prefix(&format!("//{name}/"));
+                    depot.len() > 2
+                        && depot.starts_with("//")
+                        && local.is_some_and(|rest| !rest.is_empty())
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(format!(
+                    "View: '{line}' is not like //depot/... //{name}/... \
+                     (quote paths with spaces)"
+                ));
+            }
+            mapped = true;
+        }
+        if mapped {
+            Ok(())
+        } else {
+            Err("View: enter at least one mapping".into())
+        }
+    }
+
+    fn render(&self) -> String {
+        let one = |text: &str| -> Vec<String> {
+            Some(text.trim().to_string())
+                .filter(|text| !text.is_empty())
+                .into_iter()
+                .collect()
+        };
+        let mut description = self.description.clone();
+        while description.last().is_some_and(|l| l.trim().is_empty()) {
+            description.pop();
+        }
+        let view: Vec<String> = self
+            .view
+            .iter()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let mut text = self.source.clone();
+        for (name, new, list) in [
+            ("Host", one(&self.host), false),
+            ("Description", description, true),
+            ("Root", one(&self.root), false),
+            ("Stream", one(&self.stream), false),
+            ("View", view, true),
+        ] {
+            if values(&text, name) != new {
+                text = replace(&text, name, &new, list);
+            }
+        }
+        text
+    }
+
+    /// What identifies a version. Reading or using a workspace may move
+    /// `Access` without changing it.
+    fn version(&self) -> String {
+        replace(&self.source, "Access", &[], false)
+    }
+}
+
+#[derive(Default)]
+struct Reply {
+    said: Option<String>,
+    refused: Option<String>,
+}
+
+impl Ui for Reply {
+    fn line(&mut self, text: &str, error: bool) {
+        let slot = if error {
+            &mut self.refused
+        } else {
+            &mut self.said
+        };
+        slot.get_or_insert_with(|| crate::query::display(text));
+    }
+
+    fn text(&mut self, _data: &[u8]) {}
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, _prompt: &str) -> Result<String, String> {
+        Err("the server asked for a password; run `fcc login`, then try again".into())
+    }
+}
+
+/// Runs `user-client`. A write that breaks off after the connection stood may
+/// have been carried out, and the error says so.
+fn run(
+    cfg: &Config,
+    args: &[&str],
+    write: bool,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(Outcome, Option<String>), String> {
+    let mut reply = Reply::default();
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let session =
+        Session::open_with_proxy_and_cancel_report(cfg, &mut reply, Some(cancel.clone()), proxy)
+            .map_err(RunFailure::message)?;
+    let result = session.run_cancellable("user-client", &args);
+    let unknown = |error: String| match write {
+        true => format!("{error}. The server may already have done it; look before trying again"),
+        false => error,
+    };
+    match result {
+        Ok(outcome) if outcome.error => Err(reply
+            .refused
+            .unwrap_or_else(|| "the server refused the request".into())),
+        // An answered write is done, even if a cancel came in late.
+        Ok(_) if !write && cancel.is_cancelled() => Err(net::cancelled_message()),
+        Ok(outcome) => Ok((outcome, reply.said)),
+        Err(failure) => Err(unknown(failure.message())),
+    }
+}
+
+/// The workspace `cfg.client`, or the server's template if it is not stored.
+/// Blocks on the network, like everything here.
+pub fn read(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Spec, String> {
+    let (outcome, _) = run(cfg, &["-o", &cfg.client], false, cancel, proxy)?;
+    let text = outcome.spec.ok_or("the server sent no workspace form")?;
+    Spec::parse(&text, &cfg.client)
+}
+
+/// Saves `spec`, which came from [`read`] with the same `cfg`. Refuses when the
+/// stored workspace has changed since. Returns the server's answer.
+///
+/// ponytail: another writer can still slip in between the check and the save.
+/// Closing that gap needs a conditional save in the server.
+pub fn save(
+    cfg: &Config,
+    spec: &Spec,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    spec.check(&cfg.client)?;
+    if read(cfg, cancel, proxy)?.version() != spec.version() {
+        return Err(
+            "Someone changed this workspace meanwhile. Nothing saved; close it and open it again"
+                .into(),
+        );
+    }
+    let mut cfg = cfg.clone();
+    cfg.input_spec = Some(spec.render());
+    let (_, said) = run(&cfg, &["-i"], true, cancel, proxy)?;
+    Ok(said.unwrap_or_else(|| format!("Client {} saved.", cfg.client)))
+}
+
+/// Deletes the workspace `cfg.client`. Never forces: the server refuses while
+/// files are open in it. Files on disk stay.
+pub fn delete(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let (_, said) = run(cfg, &["-d", &cfg.client], true, cancel, proxy)?;
+    Ok(said.unwrap_or_else(|| format!("Client {} deleted.", cfg.client)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::ResolvedConnection;
+    use crate::net::{ServerAddr, TicketStoreMode};
+    use crate::protocol::{decode, encode, Message};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+
+    const STORED: &str = "# Help.\n#\n#  View:  text\n\nClient:\tws\n\n\
+        Update:\t2026/12/30 10:00:00\n\nAccess:\t2026/12/30 10:00:00\n\n\
+        Owner:\tann\n\nHost:\tpc\n\nDescription:\n\tFirst.\n\n\tSecond.\n\n\
+        Root:\t/home/ann/ws\n\nOptions:\tallwrite clobber\n\nFuture:\tkept\n\n\
+        View:\n\t//depot/...\t//ws/...\n\t-//depot/x/... //ws/x/...\n";
+
+    #[test]
+    fn a_form_keeps_what_the_editor_does_not_know() {
+        let mut spec = Spec::parse(STORED, "ws").unwrap();
+        assert!(spec.exists);
+        assert_eq!(spec.description, ["First.", "", "Second."]);
+        assert_eq!(spec.view[0], "//depot/... //ws/...");
+        // Untouched fields keep every byte; only the help is gone.
+        assert_eq!(spec.render(), STORED[STORED.find("Client:").unwrap()..]);
+
+        spec.root = " /srv/ws ".into();
+        spec.host.clear();
+        spec.view.push(String::new());
+        spec.view
+            .push("\"//depot/a b/...\" \"//ws/a b/...\"".into());
+        spec.check("ws").unwrap();
+        let text = spec.render();
+        assert!(!text.contains("Host:"), "{text}");
+        for part in [
+            "Root:\t/srv/ws\n",
+            "Options:\tallwrite clobber\n",
+            "Future:\tkept\n",
+            "\tFirst.\n\n\tSecond.\n",
+            "\t\"//depot/a b/...\" \"//ws/a b/...\"\n",
+        ] {
+            assert!(text.contains(part), "{part:?} missing from {text}");
+        }
+        let again = Spec::parse(&text, "ws").unwrap();
+        assert_eq!((again.view.len(), &*again.root), (3, "/srv/ws"));
+
+        // A template has no root to accept unseen, and names must match.
+        let new = STORED.replace("Update:\t2026/12/30 10:00:00\n", "");
+        let new = Spec::parse(&new, "ws").unwrap();
+        assert!(!new.exists && new.root.is_empty() && new.check("ws").is_err());
+        assert!(Spec::parse(STORED, "WS").is_err());
+    }
+
+    #[test]
+    fn unusable_fields_are_refused() {
+        let good = Spec::parse(STORED, "ws").unwrap();
+        for line in [
+            "//depot/...",
+            "depot/... //ws/...",
+            "//depot/... //other/...",
+            "//depot/... //ws/... more",
+            "\"//depot/... //ws/...",
+            "//depot/... //ws/a\nOwner:\tbob",
+            "",
+            "# note",
+        ] {
+            let mut spec = good.clone();
+            spec.view = vec![line.into()];
+            assert!(spec.check("ws").is_err(), "{line:?}");
+            spec.stream = "//depot/main".into();
+            assert_eq!(spec.check("ws").is_err(), line.contains('\n'), "{line:?}");
+        }
+        let mut spec = good;
+        spec.root = " ".into();
+        assert!(spec.check("ws").is_err());
+    }
+
+    fn config(port: u16) -> Config {
+        let missing = std::path::PathBuf::from("/nonexistent/forcecraft-workspace-test");
+        Config {
+            addr: ServerAddr::parse(&format!("127.0.0.1:{port}")).unwrap(),
+            user: "ann".into(),
+            client: "ws".into(),
+            tickets: missing.clone(),
+            trust: missing,
+            ticket_store: TicketStoreMode::File,
+            ca_file: None,
+            ..ResolvedConnection::resolve_ticket_only(&BTreeMap::new())
+                .unwrap()
+                .into_read_only_config()
+                .unwrap()
+        }
+    }
+
+    fn send(stream: &mut TcpStream, fields: &[(&str, &str)]) {
+        let mut msg = Message::new();
+        for (key, value) in fields {
+            msg.put(*key, *value);
+        }
+        // The client may already have hung up.
+        let _ = stream.write_all(&encode(&msg));
+    }
+
+    type Step = fn(&Message, &mut TcpStream);
+
+    /// Answers one connection per step.
+    fn serve(steps: Vec<Step>) -> (u16, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for step in steps {
+                let (mut stream, _) = listener.accept().unwrap();
+                decode(&mut stream).unwrap().unwrap();
+                send(&mut stream, &[("func", "protocol")]);
+                let command = decode(&mut stream).unwrap().unwrap();
+                assert_eq!(command.func(), Some("user-client"));
+                assert_eq!(command.get_str("client"), Some("ws"));
+                step(&command, &mut stream);
+                send(&mut stream, &[("func", "release")]);
+                let _ = decode(&mut stream);
+            }
+        });
+        (port, server)
+    }
+
+    fn stored(command: &Message, stream: &mut TcpStream) {
+        assert_eq!(command.args(), [&b"-o"[..], b"ws"]);
+        send(stream, &[("data", STORED), ("func", "client-OutputData")]);
+    }
+
+    fn ask_for_form(command: &Message, stream: &mut TcpStream) -> String {
+        assert_eq!(command.args(), [&b"-i"[..]]);
+        send(
+            stream,
+            &[
+                ("confirm", "dm-UpdateClientSpec"),
+                ("func", "client-InputData"),
+            ],
+        );
+        let form = decode(stream).unwrap().unwrap();
+        assert_eq!(form.func(), Some("dm-UpdateClientSpec"));
+        form.get_str("data").unwrap().to_string()
+    }
+
+    fn say(stream: &mut TcpStream, code: &str, text: &str) {
+        let fields = [("code0", code), ("fmt0", text), ("func", "client-Message")];
+        send(stream, &fields);
+    }
+
+    #[test]
+    fn a_save_checks_the_stored_version_first() {
+        let cancel = CancelToken::new();
+        let (port, server) = serve(vec![stored, stored, |command, stream| {
+            let form = ask_for_form(command, stream);
+            assert!(form.contains("Root:\t/srv/ws\n") && !form.contains('#'));
+            say(stream, "301996258", "Client ws saved.");
+        }]);
+        let cfg = config(port);
+        let mut spec = read(&cfg, &cancel, None).unwrap();
+        spec.root = "/srv/ws".into();
+        assert_eq!(
+            save(&cfg, &spec, &cancel, None).unwrap(),
+            "Client ws saved."
+        );
+        server.join().unwrap();
+
+        // No third connection: a changed workspace is never written.
+        let (port, server) = serve(vec![stored, |_, stream| {
+            let changed = STORED.replace("Owner:\tann", "Owner:\tbob");
+            send(stream, &[("data", &changed), ("func", "client-OutputData")]);
+        }]);
+        let cfg = config(port);
+        let spec = read(&cfg, &cancel, None).unwrap();
+        let error = save(&cfg, &spec, &cancel, None).unwrap_err();
+        assert!(error.contains("Nothing saved"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_broken_write_is_not_reported_as_harmless() {
+        let cancel = CancelToken::new();
+        let (port, server) = serve(vec![|command, stream| {
+            assert_eq!(command.args(), [&b"-d"[..], b"ws"]);
+            say(stream, "805379477", "Client 'ws' has files open.");
+        }]);
+        let error = delete(&config(port), &cancel, None).unwrap_err();
+        assert_eq!(error, "Client 'ws' has files open.");
+        server.join().unwrap();
+
+        let (port, server) = serve(vec![|_, stream| {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }]);
+        let error = delete(&config(port), &cancel, None).unwrap_err();
+        assert!(error.contains("may already have done it"), "{error}");
+        server.join().unwrap();
+
+        // Nothing listens: certainly not carried out.
+        let error = delete(&config(port), &cancel, None).unwrap_err();
+        assert!(!error.contains("may already"), "{error}");
+    }
+}
