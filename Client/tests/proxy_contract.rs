@@ -9,6 +9,11 @@
 //! report from `Session::open_with_proxy_and_cancel_report`. That open does
 //! not dial the server directly and does not put session secrets on the proxy
 //! handshake. A proxy that rejects the tunnel stays a transport failure.
+//!
+//! The same public open classifies the step after a successful CONNECT. A
+//! stalled TLS handshake is a cancellation. Bytes that are not a TLS
+//! handshake stay a transport failure. Neither path dials the server directly
+//! or puts session secrets on the CONNECT request or the client TLS flight.
 
 use forcecraft_client::charset::Charset;
 use forcecraft_client::net::{CancelToken, ProxyConfig, ProxyKind, ServerAddr, TicketStoreMode};
@@ -119,6 +124,12 @@ fn expect_for(cfg: &Config, func: &str, args: &[&str]) -> Expect {
         func: func.to_string(),
         args: args.iter().map(|arg| (*arg).to_string()).collect(),
     }
+}
+
+fn tls_config(port: u16, root: &Path) -> Config {
+    let mut cfg = config(port, root);
+    cfg.addr = ServerAddr::parse(&format!("ssl:127.0.0.1:{port}")).unwrap();
+    cfg
 }
 
 fn http_proxy(port: u16) -> ProxyConfig {
@@ -462,6 +473,72 @@ fn hold_until_peer_closes(stream: &mut TcpStream) -> Result<(), String> {
         }
         Err(_) => Ok(()),
     }
+}
+
+/// Complete CONNECT, then return the tunnel socket without dialing upstream.
+fn establish_connect(listener: &TcpListener) -> Result<(TcpStream, String), String> {
+    let mut client = accept_within(listener)?;
+    let head = read_http_head(&mut client)?;
+    client
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .map_err(|error| error.to_string())?;
+    client.flush().map_err(|error| error.to_string())?;
+    let text = String::from_utf8(head).map_err(|error| error.to_string())?;
+    Ok((client, text))
+}
+
+/// The first bytes after CONNECT must be a TLS handshake record (ClientHello).
+fn read_tls_client_prefix(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    stream
+        .set_read_timeout(Some(SERVER_BOUND))
+        .map_err(|error| error.to_string())?;
+    let mut prefix = Vec::with_capacity(5);
+    let mut byte = [0u8; 1];
+    while prefix.len() < 5 {
+        let read = stream.read(&mut byte).map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Err("client closed before the TLS ClientHello".to_string());
+        }
+        prefix.push(byte[0]);
+    }
+    if prefix[0] != 0x16 {
+        return Err(format!(
+            "expected a TLS handshake record after CONNECT, got {prefix:?}"
+        ));
+    }
+    Ok(prefix)
+}
+
+/// Read the rest of the client TLS flight until the peer closes or goes quiet.
+/// Extra bytes are the ClientHello, not a protocol error.
+fn drain_tls_flight(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    stream
+        .set_read_timeout(Some(SERVER_BOUND))
+        .map_err(|error| error.to_string())?;
+    let mut flight = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(flight),
+            Ok(n) => {
+                flight.extend_from_slice(&buf[..n]);
+                if flight.len() > 16 * 1024 {
+                    return Err("TLS client flight is unexpectedly large".to_string());
+                }
+            }
+            Err(error)
+                if error.kind() == ErrorKind::TimedOut || error.kind() == ErrorKind::WouldBlock =>
+            {
+                return Ok(flight);
+            }
+            Err(_) => return Ok(flight),
+        }
+    }
+}
+
+fn assert_flight_has_no_secrets(bytes: &[u8], where_: &str) {
+    let text = String::from_utf8_lossy(bytes);
+    assert_secrets_absent(&text, where_);
 }
 
 fn cancel_when_stalled(token: CancelToken, ready: Receiver<()>) -> Result<(), String> {
@@ -1031,4 +1108,76 @@ fn rejected_socks5_method_stays_a_transport_failure() {
     assert_no_direct_dial(&server_listener);
     finish(proxy, "rejecting proxy");
     assert_transport_rejection(stop, "no acceptable authentication method");
+}
+
+#[test]
+fn cancelled_tls_handshake_after_http_connect_reports_cancellation_without_a_direct_dial() {
+    let scratch = Scratch::new("tls-stall");
+    let (server_listener, server_port) = listen();
+    server_listener.set_nonblocking(true).unwrap();
+    let (proxy_listener, proxy_port) = listen();
+    let mut cfg = tls_config(server_port, scratch.path());
+    plant_secrets(&mut cfg);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let proxy = spawn_peer(move || {
+        let (mut client, head) = establish_connect(&proxy_listener)?;
+        let mut flight = read_tls_client_prefix(&mut client)?;
+        ready_tx
+            .send(())
+            .map_err(|_| "cancelled open left before the TLS handshake stalled".to_string())?;
+        flight.extend(drain_tls_flight(&mut client)?);
+        Ok((head, flight))
+    });
+    let token = CancelToken::new();
+    let canceller = spawn_peer({
+        let token = token.clone();
+        move || cancel_when_stalled(token, ready_rx)
+    });
+    let stop = open_stop(cfg, http_proxy(proxy_port), token.clone());
+    assert!(
+        token.is_cancelled(),
+        "the stall must be cancelled through the public token"
+    );
+    assert_no_direct_dial(&server_listener);
+    finish(canceller, "canceller");
+    let (head, flight) = finish(proxy, "stalled proxy");
+    assert_connect_target(&head, server_port);
+    assert_secrets_absent(&head, "CONNECT request");
+    assert_flight_has_no_secrets(&flight, "TLS client flight");
+    assert_cancelled_open(stop);
+}
+
+#[test]
+fn invalid_tls_after_http_connect_stays_a_transport_failure() {
+    // Fatal handshake_failure alert: a real TLS rejection, not a stall.
+    const INVALID_TLS_ALERT: &[u8] = &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+    let scratch = Scratch::new("tls-invalid");
+    let (server_listener, server_port) = listen();
+    server_listener.set_nonblocking(true).unwrap();
+    let (proxy_listener, proxy_port) = listen();
+    let mut cfg = tls_config(server_port, scratch.path());
+    plant_secrets(&mut cfg);
+    let proxy = spawn_peer(move || {
+        let (mut client, head) = establish_connect(&proxy_listener)?;
+        let mut flight = read_tls_client_prefix(&mut client)?;
+        client
+            .write_all(INVALID_TLS_ALERT)
+            .map_err(|error| error.to_string())?;
+        client.flush().map_err(|error| error.to_string())?;
+        let _ = client.shutdown(Shutdown::Write);
+        flight.extend(drain_tls_flight(&mut client)?);
+        Ok((head, flight))
+    });
+    let token = CancelToken::new();
+    let stop = open_stop(cfg, http_proxy(proxy_port), token.clone());
+    assert!(
+        !token.is_cancelled(),
+        "an invalid TLS handshake must not cancel the caller's token"
+    );
+    assert_no_direct_dial(&server_listener);
+    let (head, flight) = finish(proxy, "invalid TLS peer");
+    assert_connect_target(&head, server_port);
+    assert_secrets_absent(&head, "CONNECT request");
+    assert_flight_has_no_secrets(&flight, "TLS client flight");
+    assert_transport_rejection(stop, "TLS handshake");
 }

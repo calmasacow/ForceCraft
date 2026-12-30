@@ -1,0 +1,24 @@
+EV-010 1784 — Fork #34, #35, #36 and #37, integrated at 68a54f2
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+28 passed. File and workspace queries use the configured proxy. With a dead
+proxy both report a failure and the target listener sees no connection.
+History keeps server, user and workspace names only, on request. Found
+workspaces fill the field and disappear when the server or user changes.
+
+cargo test --locked, server, client and egui suites as separate processes
+with four or six threads each: 1718 passed, 2 ignored. Server 860,
+client 292, egui 566. All 12 proxy contracts passed, including cancellation
+during TLS startup after CONNECT.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+Live loopback server, release binaries, three workspaces and two users:
+fcc --json clients -m 201 -u ann  returned ann-dev and ann-rel only
+fcc --json clients -m 1 -u ann    returned ann-dev only
+fcc -u bob --json clients -m 201 -u bob  returned bob-dev only
+Each record carried domainName, the field the shared query reads.
+
+Not checked here: the window on a real display, screen readers, macOS, and
+the reference parity suites, whose reference binaries are not on this host.
+DNS lookups still cannot be cancelled.

@@ -2,7 +2,7 @@
 //! edit and switch them.
 
 use crate::path_input::PathInput;
-use crate::{Browser, ACCENT, BORDER, HOVER, MUTED, PANEL, SELECTION, TEXT};
+use crate::{Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, TEXT};
 use forcecraft_client::net::ServerAddr;
 use forcecraft_client::session::Config;
 use gpui::{
@@ -117,15 +117,74 @@ impl Fields {
             field.update(cx, |field, cx| field.set_text(text, window, cx));
         }
     }
+}
 
-    pub fn render(&self) -> Div {
-        div()
-            .flex()
-            .gap_3()
-            .child(labelled("Server", &self.server))
-            .child(labelled("User", &self.user))
-            .child(labelled("Workspace", &self.workspace))
-    }
+pub fn fields(browser: &Browser, cx: &mut Context<Browser>) -> Div {
+    let Fields {
+        server,
+        user,
+        workspace,
+    } = &browser.fields;
+    let busy = browser.running.is_some();
+    div()
+        .flex()
+        .items_end()
+        .gap_3()
+        .child(labelled("Server", server))
+        .child(labelled("User", user))
+        .child(labelled("Workspace", workspace))
+        .child(
+            div()
+                .id("find-workspaces")
+                .debug_selector(|| "find-workspaces".into())
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label("Find workspaces of this user")
+                .flex_none()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_2()
+                .border_color(rgb(BORDER))
+                .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                .when(busy, |s| s.opacity(0.5))
+                .when(!busy, |s| s.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+                .on_click(cx.listener(|this, _, _, cx| this.discover(cx)))
+                .child("Find"),
+        )
+}
+
+/// The workspaces the server reported. Choosing one only fills in the field.
+fn found(browser: &Browser, cx: &mut Context<Browser>) -> Vec<Stateful<Div>> {
+    let names = browser.found.iter().flat_map(|found| &found.names);
+    names
+        .enumerate()
+        .map(|(ix, name)| {
+            let chosen = name.clone();
+            div()
+                .id(("found", ix))
+                .debug_selector(|| format!("found-{ix}"))
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(format!("Use workspace {name}"))
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_2()
+                .border_color(rgb(PANEL))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let field = this.fields.workspace.clone();
+                    field.update(cx, |field, cx| field.set_text(&chosen, window, cx));
+                }))
+                .child(div().truncate().child(name.clone()))
+        })
+        .collect()
 }
 
 pub fn labelled(label: &'static str, field: &Entity<PathInput>) -> Div {
@@ -136,17 +195,40 @@ pub fn labelled(label: &'static str, field: &Entity<PathInput>) -> Div {
         .child(field.clone())
 }
 
-/// Lists every connection that has answered in this window. Choosing one only
-/// fills in the fields; it never contacts the server.
-pub fn sidebar(
-    known: &[Connection],
-    current: &Connection,
-    cx: &mut Context<Browser>,
-) -> Stateful<Div> {
-    let items = known.iter().enumerate().map(|(ix, item)| {
-        let selected = item == current;
+/// Lists every connection that is remembered or has answered in this window.
+/// Choosing one only fills in the fields; it never contacts the server.
+pub fn sidebar(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
+    let current = browser.fields.read(cx);
+    let items = browser.known.iter().enumerate().flat_map(|(ix, item)| {
+        let selected = *item == current;
         let origin = format!("{} on {}", item.user, item.server);
-        div()
+        let keep = !browser.remembered.contains(item);
+        let label = if keep { "Remember" } else { "Forget" };
+        let change = item.clone();
+        let history = div()
+            .id(("history", ix))
+            .debug_selector(|| format!("history-{ix}"))
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(format!("{label} workspace {}, {origin}", item.workspace))
+            .flex_none()
+            .px_3()
+            .rounded_md()
+            .border_2()
+            .border_color(rgb(PANEL))
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .when(browser.syncing, |s| s.opacity(0.5))
+            .when(!browser.syncing, |s| {
+                s.cursor_pointer().hover(|s| s.bg(rgb(HOVER)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.sync_history(Some((change.clone(), keep)), cx)
+            }))
+            .child(label);
+        let switch = div()
             .id(("connection", ix))
             .debug_selector(|| format!("connection-{ix}"))
             .focusable()
@@ -178,7 +260,8 @@ pub fn sidebar(
                     .text_sm()
                     .text_color(rgb(if selected { TEXT } else { MUTED }))
                     .child(origin),
-            )
+            );
+        [switch, history]
     });
     div()
         .id("connections")
@@ -202,7 +285,30 @@ pub fn sidebar(
                 .text_color(rgb(MUTED))
                 .child("Connections"),
         )
+        .children(browser.history_error.clone().map(|error| {
+            div()
+                .id("history-error")
+                .debug_selector(|| "history-error".into())
+                .role(Role::Alert)
+                .aria_label(error.clone())
+                .flex_none()
+                .px_3()
+                .text_sm()
+                .text_color(rgb(ERROR))
+                .child(error)
+        }))
         .children(items)
+        .children(browser.found.as_ref().map(|found| {
+            div()
+                .flex_none()
+                .px_3()
+                .pt_3()
+                .pb_1()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(format!("Workspaces of {}", found.user))
+        }))
+        .children(found(browser, cx))
 }
 
 #[cfg(test)]

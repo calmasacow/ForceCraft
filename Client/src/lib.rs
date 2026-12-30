@@ -15,6 +15,7 @@ pub mod mangle;
 pub mod net;
 pub mod output;
 pub mod protocol;
+pub mod query;
 pub mod session;
 pub mod stream;
 pub mod ui;
