@@ -20124,12 +20124,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // the source itself is the one allowed exception.
                 let target_collision = {
                     let st = state.read_ok();
-                    let live = st
-                        .files
-                        .get(&to_depot)
-                        .is_some_and(|rec| !deletes_file(&rec.head_action));
                     case_variant_key(&st.files, &to_depot)
-                        .or_else(|| live.then(|| to_depot.clone()))
                         .filter(|stored| !names_equal(stored, &from_depot))
                 };
                 if let Some(stored) = target_collision {
@@ -20214,6 +20209,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             ("user", &owner),
                             ("client", &other_client),
                         ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                let target_live = state
+                    .read_ok()
+                    .files
+                    .get(&to_depot)
+                    .is_some_and(|rec| !deletes_file(&rec.head_action));
+                if target_live && !names_equal(&to_depot, &from_depot) {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't move: target names the existing path %path%",
+                        &[("depotFile", &to_depot), ("path", &to_depot)],
                     )?;
                     send_release(&mut stream)?;
                     continue 'session;
