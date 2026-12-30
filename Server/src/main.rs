@@ -53260,9 +53260,11 @@ mod metadata_read_tests {
                 stored, snapshot,
                 "pattern {pattern} flags {args:?} changed the reply"
             );
-            assert!(
-                !stored.is_empty(),
-                "pattern {pattern} produced no fstat reply"
+            // A path the user may not see gets no record; all others get one.
+            assert_eq!(
+                stored.is_empty(),
+                pattern.contains("/deny/"),
+                "pattern {pattern} fstat reply"
             );
             assert!(
                 deferred.read_ok().files.is_empty(),
