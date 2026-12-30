@@ -5014,3 +5014,4 @@ ships in both 17-entry release archives.
 | [`1792-native-open-files.txt`](1792-native-open-files.txt) | fork #63 | The native window shows open files by changelist; opened honours its filters. |
 | [`1793-opens-per-workspace.txt`](1793-opens-per-workspace.txt) | fork #64 | Workspaces at the same folder path keep their own open files; older databases upgrade. |
 | [`1794-native-edit-revert.txt`](1794-native-edit-revert.txt) | fork #68 | The native window checks out and reverts one file, with consent. |
+| [`1795-no-lost-work.txt`](1795-no-lost-work.txt) | fork #69, #70 | Submit refuses out-of-date files; sync keeps local work. |

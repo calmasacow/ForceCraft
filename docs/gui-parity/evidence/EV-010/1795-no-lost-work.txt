@@ -1,0 +1,33 @@
+EV-010 1795 — Fork #69 and #70 at 51f063e
+
+Submit no longer undoes a newer revision, and sync no longer replaces local work.
+
+Live, release binaries, one local server and two workspaces. Before is fd3eaac.
+
+                                          before              after
+Edit of #1 submitted when #3 is newest    #4 without 2 and 3  refused, "must resolve"
+Same for a delete and for a second add    accepted            refused, "must resolve"
+  then resolve -ay, submit                -                   accepted
+  or revert                               -                   newest text on disk
+Another submit lands during this one      newer work undone   refused, submit again
+Sync onto a local file never synced       file replaced       file kept, exit 1
+Sync onto a file changed without opening  file replaced       file kept, exit 1
+  then have                               newest revision     what was there before
+  with sync -f, or clobber in the spec    replaced            replaced
+Undo of the newest revision, submit       accepted            accepted
+
+Mixed versions, live:
+  old client, new server   submit protected; sync still replaces local files
+  new client, old server   neither protected; works as before
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1741 passed, 2 ignored. Server 871, client 304, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 37 passed.
+
+Limits: an edit of a file the workspace never synced is still accepted. A local
+change made while the file is downloading is missed. resolve -am against a
+remote server still asks for local workspace access; -at and -ay work. Reference
+parity suites, macOS and replicas were not run.
+Found, not fixed: sync leaves a file on disk after its deletion in the depot
+(fork #72, older fault). undo takes only file#rev, not @change.
