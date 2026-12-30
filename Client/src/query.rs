@@ -1,0 +1,281 @@
+//! Bounded, read-only list queries for desktop views.
+
+use crate::net::{self, CancelToken, ProxyConfig};
+use crate::output::{Format, OutputOptions};
+use crate::session::{Config, RunFailure, Session};
+use crate::ui::Ui;
+use serde_json::Value;
+
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_WORKSPACES: usize = 200;
+/// The same bound the server puts on a workspace name.
+const MAX_NAME: usize = 256;
+
+#[derive(Debug, Default)]
+pub struct Summary {
+    /// The server had more to send than the caller keeps.
+    pub truncated: bool,
+    /// First warning or error the server reported.
+    pub notice: Option<String>,
+}
+
+struct Sink<'a> {
+    summary: Summary,
+    /// Every record has this field; others are not rows.
+    key: &'a str,
+    row: &'a mut dyn FnMut(&Value),
+    rows: usize,
+    max: usize,
+    bytes: usize,
+    cancel: CancelToken,
+}
+
+impl Sink<'_> {
+    fn notice(&mut self, text: &str) {
+        self.summary.notice.get_or_insert_with(|| display(text));
+    }
+}
+
+impl Ui for Sink<'_> {
+    fn line(&mut self, text: &str, error: bool) {
+        if error {
+            self.notice(text);
+        }
+    }
+
+    fn text(&mut self, data: &[u8]) {
+        let Ok(record) = serde_json::from_slice::<Value>(data) else {
+            return;
+        };
+        if record[self.key].is_null() || self.summary.truncated {
+            return;
+        }
+        self.bytes += data.len();
+        if self.rows == self.max || self.bytes > MAX_BYTES {
+            self.summary.truncated = true;
+            // A server that ignores `-m` must not keep the worker busy.
+            self.cancel.cancel();
+            return;
+        }
+        self.rows += 1;
+        (self.row)(&record);
+    }
+
+    fn error_text(&mut self, data: &[u8]) {
+        let record: Value = serde_json::from_slice(data).unwrap_or_default();
+        if let Some(text) = record["error"].as_str().or(record["warning"].as_str()) {
+            self.notice(text);
+        }
+    }
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, _prompt: &str) -> Result<String, String> {
+        Err("the server asked for a password; run `fcc login`, then try again".into())
+    }
+}
+
+/// Server text is shown on single lines; make control characters visible.
+pub fn display(text: &str) -> String {
+    text.trim_end().replace(char::is_control, "\u{fffd}")
+}
+
+/// Runs `func -m <max + 1> args…` and hands each record holding `key` to `row`,
+/// at most `max` of them. Give it a read-only config, see
+/// [`crate::connection::ResolvedConnection::into_read_only_config_with_proxy`].
+///
+/// Blocks on the network. Routes through `proxy` when configured, with no
+/// direct fallback. A cancelled query returns [`net::CANCELLED`]. `cancel` is
+/// also cancelled when the server sends more than `max` rows.
+#[allow(clippy::too_many_arguments)]
+pub fn records(
+    cfg: &Config,
+    func: &str,
+    args: &[&str],
+    key: &str,
+    max: usize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+    row: &mut dyn FnMut(&Value),
+) -> Result<Summary, String> {
+    let mut sink = Sink {
+        summary: Summary::default(),
+        key,
+        row,
+        rows: 0,
+        max,
+        bytes: 0,
+        cancel: cancel.clone(),
+    };
+    // One extra row tells a full window apart from a cut one.
+    let mut all = vec!["-m".to_string(), (max + 1).to_string()];
+    all.extend(args.iter().map(|arg| arg.to_string()));
+    let result =
+        Session::open_with_proxy_and_cancel_report(cfg, &mut sink, Some(cancel.clone()), proxy)
+            .and_then(|session| {
+                session
+                    .with_output(OutputOptions {
+                        format: Format::Json,
+                        ..Default::default()
+                    })
+                    .run_cancellable(func, &all)
+            });
+    let summary = sink.summary;
+    if summary.truncated {
+        return Ok(summary);
+    }
+    match result {
+        Ok(_) if cancel.is_cancelled() => Err(net::cancelled_message()),
+        Ok(outcome) if outcome.error => Err(summary
+            .notice
+            .unwrap_or_else(|| "the server refused the request".into())),
+        Ok(_) => Ok(summary),
+        Err(RunFailure::Cancelled(_)) => Err(net::cancelled_message()),
+        Err(RunFailure::Transport(error)) => Err(error),
+    }
+}
+
+/// Names of the workspaces `cfg.user` owns, at most [`MAX_WORKSPACES`].
+pub fn workspaces(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(Vec<String>, Summary), String> {
+    let mut names = Vec::new();
+    let summary = records(
+        cfg,
+        "user-clients",
+        &["-u", &cfg.user],
+        "domainName",
+        MAX_WORKSPACES,
+        cancel,
+        proxy,
+        &mut |record| {
+            // A name is used as an identity later: skip what cannot be one
+            // instead of showing an altered spelling.
+            let name = record["domainName"].as_str().unwrap_or_default();
+            if !name.is_empty() && name.len() <= MAX_NAME && !name.contains(char::is_control) {
+                names.push(name.to_string());
+            }
+        },
+    )?;
+    Ok((names, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::ResolvedConnection;
+    use crate::net::{ServerAddr, TicketStoreMode};
+    use crate::protocol::{decode, encode, Message};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+
+    fn config(port: u16) -> Config {
+        let missing = std::path::PathBuf::from("/nonexistent/forcecraft-query-test");
+        Config {
+            addr: ServerAddr::parse(&format!("127.0.0.1:{port}")).unwrap(),
+            user: "ann".into(),
+            tickets: missing.clone(),
+            trust: missing,
+            ticket_store: TicketStoreMode::File,
+            ca_file: None,
+            ..ResolvedConnection::resolve_ticket_only(&BTreeMap::new())
+                .unwrap()
+                .into_read_only_config()
+                .unwrap()
+        }
+    }
+
+    fn send(stream: &mut TcpStream, fields: &[(&str, &str)]) {
+        let mut msg = Message::new();
+        for (key, value) in fields {
+            msg.put(*key, *value);
+        }
+        // The client may already have hung up.
+        let _ = stream.write_all(&encode(&msg));
+    }
+
+    fn workspace(stream: &mut TcpStream, name: &str) {
+        send(
+            stream,
+            &[
+                ("code0", "352327909"),
+                ("fmt0", "%domainType% %domainName%"),
+                ("domainType", "Client"),
+                ("domainName", name),
+                ("func", "client-Message"),
+            ],
+        );
+    }
+
+    fn serve(reply: impl FnOnce(&mut TcpStream) + Send + 'static) -> (u16, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            decode(&mut stream).unwrap().unwrap();
+            send(&mut stream, &[("func", "protocol")]);
+            let command = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(command.func(), Some("user-clients"));
+            assert_eq!(command.args(), [&b"-m"[..], b"201", b"-u", b"ann"]);
+            reply(&mut stream);
+            send(&mut stream, &[("func", "release")]);
+            let _ = decode(&mut stream);
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn lists_only_usable_workspace_names_of_the_user() {
+        let (port, server) = serve(|stream| {
+            for name in ["ann-dev", "bad\nname", "", &"x".repeat(257), "ann-rel"] {
+                workspace(stream, name);
+            }
+        });
+        let (names, summary) = workspaces(&config(port), &CancelToken::new(), None).unwrap();
+        server.join().unwrap();
+        assert_eq!(names, ["ann-dev", "ann-rel"]);
+        assert!(!summary.truncated && summary.notice.is_none());
+    }
+
+    #[test]
+    fn workspace_rows_are_bounded_when_the_server_ignores_the_limit() {
+        let (port, server) = serve(|stream| {
+            (0..MAX_WORKSPACES + 50).for_each(|ix| workspace(stream, &format!("ws-{ix}")));
+        });
+        let (names, summary) = workspaces(&config(port), &CancelToken::new(), None).unwrap();
+        server.join().unwrap();
+        assert!(summary.truncated);
+        assert_eq!(names.len(), MAX_WORKSPACES);
+    }
+
+    #[test]
+    fn workspace_errors_and_cancellation_are_reported() {
+        let (port, server) = serve(|stream| {
+            send(
+                stream,
+                &[
+                    ("code0", "805306368"),
+                    ("fmt0", "No access."),
+                    ("func", "client-Message"),
+                ],
+            );
+        });
+        let error = workspaces(&config(port), &CancelToken::new(), None).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error, "No access.");
+
+        let cancel = CancelToken::new();
+        let from_server = cancel.clone();
+        let (port, server) = serve(move |stream| {
+            from_server.cancel();
+            assert!(!matches!(decode(stream), Ok(Some(_))));
+        });
+        let error = workspaces(&config(port), &cancel, None).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error, net::CANCELLED);
+    }
+}
