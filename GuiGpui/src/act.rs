@@ -227,16 +227,16 @@ impl Browser {
         self.start(Task::File(action, path), cx);
     }
 
-    /// Lets the user choose new files in the dialog of the system.
-    fn choose(&mut self, cx: &mut Context<Self>) {
+    /// Lets the user choose new files, or folders of them, in the dialog of the
+    /// system. Linux dialogs offer one or the other.
+    fn choose(&mut self, folders: bool, cx: &mut Context<Self>) {
         if self.running.is_some() || self.choosing {
             return;
         }
         self.ask = None;
-        // ponytail: files only, since Linux dialogs offer files or folders.
         let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folders,
+            directories: folders,
             multiple: true,
             prompt: Some("Add".into()),
         });
@@ -619,6 +619,7 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     );
     let line = || div().flex().items_end().gap_3();
     let buttons = line()
+        .flex_wrap()
         .child(button("act", label, ready).on_click(cx.listener(
             |this, event: &gpui::ClickEvent, _, cx| {
                 // A double click must not answer the question it just raised.
@@ -658,7 +659,11 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         })
         .child(
             button("add", "Add files…", idle && !browser.choosing)
-                .on_click(cx.listener(|this, _, _, cx| this.choose(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
+        )
+        .child(
+            button("add-folder", "Add folder…", idle && !browser.choosing)
+                .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
         )
         .when(open, |s| {
             let ready = idle && !browser.choosing && named(browser).is_some();

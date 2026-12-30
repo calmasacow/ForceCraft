@@ -385,6 +385,9 @@ struct Synced<'a> {
     seen: &'a AtomicUsize,
     removed: usize,
     open: usize,
+    /// New files are wanted, so one the server knows is no failure.
+    only_new: bool,
+    known: usize,
     failed: usize,
     first: Option<String>,
     note: Option<String>,
@@ -394,7 +397,11 @@ struct Synced<'a> {
 
 impl Ui for Synced<'_> {
     fn line(&mut self, text: &str, error: bool) {
-        if error {
+        let known = text.ends_with(" - can't add existing file")
+            || text.contains(" - can't add (already open for ");
+        if error && self.only_new && known {
+            self.known += 1;
+        } else if error {
             self.failed += 1;
             let text = text.strip_prefix("fcc: ").unwrap_or(text);
             self.first
@@ -434,6 +441,8 @@ impl<'a> Synced<'a> {
             seen,
             removed: 0,
             open: 0,
+            only_new: false,
+            known: 0,
             failed: 0,
             first: None,
             note: None,
@@ -534,6 +543,48 @@ fn inside(root: &str, path: &Path) -> Result<PathBuf, String> {
             shown(path)
         )),
     }
+}
+
+/// Most files one add names.
+const MAX_ADDS: usize = 20_000;
+
+/// The plain files in and below `folder`, seen from `root`, and how many hidden
+/// names and links were left out, each folder counting once. A folder that
+/// cannot be read ends it: half a folder would look complete.
+fn below(root: &str, folder: &Path, cancel: &CancelToken) -> Result<(Vec<PathBuf>, usize), String> {
+    let fail = |path: &Path, e: std::io::Error| format!("{}: {e}. Nothing added", shown(path));
+    let real = Path::new(root)
+        .canonicalize()
+        .map_err(|e| fail(Path::new(root), e))?;
+    let start = folder.canonicalize().map_err(|e| fail(folder, e))?;
+    let start = start
+        .strip_prefix(&real)
+        .map_err(|_| format!("{} is not in the workspace folder {root}", shown(folder)))?;
+    let (mut found, mut left) = (Vec::new(), 0);
+    let mut open = vec![start.to_path_buf()];
+    while let Some(inside) = open.pop() {
+        if cancel.is_cancelled() {
+            return Err(net::cancelled_message());
+        }
+        let here = real.join(&inside);
+        for entry in std::fs::read_dir(&here).map_err(|e| fail(&here, e))? {
+            let entry = entry.map_err(|e| fail(&here, e))?;
+            let kind = entry.file_type().map_err(|e| fail(&entry.path(), e))?;
+            let path = inside.join(entry.file_name());
+            // Hidden as for reconcile.
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                left += 1;
+            } else if kind.is_dir() {
+                open.push(path);
+            } else if kind.is_file() {
+                found.push(path);
+            } else {
+                left += 1;
+            }
+        }
+    }
+    found.sort();
+    Ok((found, left))
 }
 
 /// How a request names a file [`inside`] the workspace folder.
@@ -655,12 +706,12 @@ pub fn mapped(cfg: &Config, path: &str, proxy: Option<&ProxyConfig>) -> Result<P
         [place] => place,
         _ => return Err(format!("{path} has no single place in this workspace")),
     };
-    below(Path::new(&cfg.cwd), place)
+    under(Path::new(&cfg.cwd), place)
 }
 
 /// `path` with its folders resolved, if they stay below `root`. The name itself
 /// is kept: a link is renamed, not what it points at.
-fn below(root: &Path, path: &Path) -> Result<PathBuf, String> {
+fn under(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let folder = path.parent().and_then(|folder| folder.to_str());
     folder
         .and_then(|folder| crate::session::safe_local_in(root, folder))
@@ -719,6 +770,8 @@ pub fn rename(
 /// Opens new files for add. All must lie below `root`, which came from
 /// [`local_root`]; else none is opened. Files the ignore rules exclude are left
 /// out. Never tries twice. `seen` counts the opened files while it runs.
+///
+/// A folder stands for the new files in and below it.
 pub fn add(
     cfg: &Config,
     root: &str,
@@ -730,11 +783,31 @@ pub fn add(
     let folder = Path::new(root);
     let rules = IgnoreRules::load(&crate::config::load_settings(folder), folder);
     let mut names = Vec::new();
-    let mut ignored = 0;
+    let (mut ignored, mut odd) = (0, 0);
+    let mut only_new = false;
     for path in paths {
-        let shown = shown(path);
+        let kind = path.symlink_metadata().map(|meta| meta.file_type());
+        if kind.as_ref().is_ok_and(|kind| kind.is_dir()) {
+            only_new = true;
+            let (found, left) = below(root, path, cancel)?;
+            odd += left;
+            for inside in found {
+                let full = folder.join(&inside);
+                if rules.is_ignored(&full) {
+                    ignored += 1;
+                } else if full == cfg.tickets || full == cfg.trust {
+                    odd += 1;
+                } else if let Ok(name) = request_name(&inside) {
+                    names.push(name);
+                } else {
+                    odd += 1;
+                }
+            }
+            continue;
+        }
         let inside = inside(root, path)?;
-        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        if !kind.is_ok_and(|kind| kind.is_file()) {
+            let shown = shown(path);
             return Err(format!("{shown} is not a plain file; use fcc add"));
         }
         if rules.is_ignored(&folder.join(&inside)) {
@@ -744,20 +817,36 @@ pub fn add(
         names.push(request_name(&inside)?);
     }
     let ignored = files(ignored, "left out by the ignore rules");
+    let odd = files(odd, "left out: hidden, a link or an unusual name");
     if names.is_empty() {
-        return Err(ignored.unwrap_or_else(|| "No file chosen".into()));
+        let left: Vec<String> = [ignored, odd].into_iter().flatten().collect();
+        return Err(match left.is_empty() {
+            true => "There is no file to add".into(),
+            false => left.join(", "),
+        });
+    }
+    if names.len() > MAX_ADDS {
+        let n = names.len();
+        return Err(format!(
+            "{n} files are more than {MAX_ADDS}; choose a smaller folder or use fcc. Nothing added"
+        ));
     }
     let mut cfg = cfg.clone();
     cfg.cwd = root.to_string();
     let mut ui = Synced::new(seen);
+    ui.only_new = only_new;
     let result =
         Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
             .and_then(|session| session.run_cancellable("user-add", &names));
     let opened = files(seen.load(Ordering::Relaxed), "opened for add");
-    let did: Vec<String> = [opened, ignored].into_iter().flatten().collect();
+    let known = files(ui.known, "already in the depot or open");
+    let did: Vec<String> = [opened, known, ignored, odd]
+        .into_iter()
+        .flatten()
+        .collect();
     let did = did.join(", ");
     match result {
-        Ok(outcome) if outcome.error || ui.failed > 0 => Err(ui.failure(&did)),
+        Ok(outcome) if (outcome.error && ui.known == 0) || ui.failed > 0 => Err(ui.failure(&did)),
         Ok(_) if did.is_empty() => Err("the server gave no answer".into()),
         Ok(_) => Ok(did),
         Err(failure) => Err(format!(
@@ -1535,6 +1624,7 @@ mod tests {
         let base = std::env::temp_dir().canonicalize().unwrap();
         let base = base.join(format!("fc-add-{}", std::process::id()));
         std::fs::create_dir_all(base.join("ws/sub")).unwrap();
+        std::fs::create_dir_all(base.join("ws/.git")).unwrap();
         for name in ["out", "ws/-n", "ws/sub/b c", "ws/x.log", "ws/a#1"] {
             std::fs::write(base.join(name), "new").unwrap();
         }
@@ -1550,7 +1640,6 @@ mod tests {
         for (bad, why) in [
             ("out", "is not in the workspace"),
             ("ws/../out", "is not in the workspace"),
-            ("ws/sub", "not a plain file"),
             ("ws/gone", "not a plain file"),
             ("ws/a#1", "safely"),
             ("ws/x.log", "1 file left out"),
@@ -1569,7 +1658,10 @@ mod tests {
                 .unwrap_err()
                 .contains("not a plain file"));
             assert!(add(1, &["ws/dir/out"]).unwrap_err().contains("is not in"));
+            assert!(add(1, &["ws/dir"]).unwrap_err().contains("not a plain"));
         }
+        assert!(add(1, &["."]).unwrap_err().contains("is not in"));
+        assert!(add(1, &["ws/.git"]).unwrap_err().contains("no file to add"));
 
         let (port, server) = serve(vec![
             |command, stream| {
@@ -1597,6 +1689,53 @@ mod tests {
             "//depot/sub/b c - can't add existing file · 1 file opened for add"
         );
         server.join().unwrap();
+
+        // A folder: only what is new counts, and the rest is said.
+        std::fs::create_dir_all(base.join("ws/sub/deep")).unwrap();
+        for name in ["ws/sub/deep/z", "ws/sub/k", "ws/sub/y.log", "ws/sub/.env"] {
+            std::fs::write(base.join(name), "new").unwrap();
+        }
+        let answer: Step = |command, stream| {
+            let names = [&b"./sub/b c"[..], b"./sub/deep/z", b"./sub/k"];
+            assert_eq!(command.args(), names);
+            say(stream, "318773544", "//depot/sub/b c#1 - opened for add");
+            let open = "//depot/sub/deep/z - can't add (already open for edit)";
+            say(stream, "805379477", open);
+            let there = "//depot/sub/k - can't add existing file";
+            say(stream, "805379477", there);
+        };
+        let (port, server) = serve(vec![answer, |command, stream| {
+            assert_eq!(command.args().len(), 4);
+            say(stream, "805705769", "You don't have permission.");
+        }]);
+        assert_eq!(
+            add(port, &["ws/sub"]).unwrap(),
+            "1 file opened for add, 2 files already in the depot or open, \
+             1 file left out by the ignore rules, \
+             1 file left out: hidden, a link or an unusual name"
+        );
+        // The workspace folder itself.
+        let error = add(port, &["ws"]).unwrap_err();
+        assert!(
+            error.starts_with("You don't have permission. · 2 files left out by"),
+            "{error}"
+        );
+        server.join().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let deep = base.join("ws/sub/deep");
+            let mode = |mode| {
+                std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            mode(0);
+            // Root reads it all the same.
+            if std::fs::read_dir(&deep).is_err() {
+                let error = add(1, &["ws/sub"]).unwrap_err();
+                assert!(error.contains("Nothing added"), "{error}");
+            }
+            mode(0o755);
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

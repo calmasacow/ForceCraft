@@ -1151,7 +1151,7 @@ mod tests {
         );
 
         // The file actions and the close button come first, then the text.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab end");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab end");
         assert!(cx.debug_bounds("line-499").is_some() && cx.debug_bounds("line-0").is_none());
         assert!(cx.debug_bounds("row-2").is_some());
         cx.simulate_keystrokes("home down");
@@ -1907,6 +1907,8 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let new = base.join("new");
         std::fs::write(&new, "new").unwrap();
+        std::fs::create_dir_all(base.join("more")).unwrap();
+        std::fs::write(base.join("more/n"), "new").unwrap();
         let form = format!(
             "Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{}\n",
             base.display()
@@ -1937,6 +1939,9 @@ mod tests {
             // The folder is allowed; the chosen files are still known.
             workspace(),
             act("user-add", "./new", "//depot/new#1 - opened for add"),
+            list(),
+            workspace(),
+            act("user-add", "./more/n", "//depot/more/n#1 - opened for add"),
             list(),
             workspace(),
             Box::new(|_, stream| {
@@ -1984,6 +1989,13 @@ mod tests {
         cx.run_until_parked();
         says("The server says this workspace is in", false, cx);
         click("act", cx);
+        says("1 file opened for add", false, cx);
+        click("add-folder", cx);
+        cx.simulate_path_prompt_response(|asked| {
+            assert!(asked.directories && !asked.files);
+            Some(vec![base.join("more")])
+        });
+        cx.run_until_parked();
         says("1 file opened for add", false, cx);
         click("delete", cx);
         says("opened for delete", false, cx);
