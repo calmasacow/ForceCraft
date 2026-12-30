@@ -5,15 +5,17 @@
 //! Connection settings come from the same environment and settings files as
 //! `fcc`. Nothing is sent until the user asks for a listing.
 
+mod path_input;
 mod query;
 
 use forcecraft_client::net::{CancelToken, CANCELLED};
 use forcecraft_client::session::Config;
 use gpui::{
-    actions, div, prelude::*, px, rgb, size, uniform_list, App, Bounds, Context, Div, FocusHandle,
-    FontWeight, KeyBinding, Role, ScrollStrategy, SharedString, TitlebarOptions,
+    actions, div, prelude::*, px, rgb, size, uniform_list, App, Bounds, Context, Div, Entity,
+    FocusHandle, FontWeight, KeyBinding, Role, ScrollStrategy, SharedString, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
+use path_input::{PathEvent, PathInput};
 use query::{Listing, Row};
 use std::ops::Range;
 
@@ -40,16 +42,23 @@ const TEXT: u32 = 0xe4e8ee;
 const MUTED: u32 = 0x9aa5b4;
 const ACCENT: u32 = 0x7cc4ff;
 const ERROR: u32 = 0xff9b8f;
+const SELECTION: u32 = 0x2f5578;
+
+const PATH_CHANGED: &str = "Path changed. Press Enter to load it.";
 
 struct Browser {
     cfg: Config,
-    path: String,
+    path: Entity<PathInput>,
+    /// The path `listing` was requested for; the editor may have moved on.
+    listed: String,
     listing: Listing,
     status: SharedString,
     failed: bool,
     /// Set while the single worker is alive. A cancelled worker keeps the slot
     /// until it returns, so repeated clicks can never pile up threads.
     running: Option<CancelToken>,
+    /// The path was edited under the worker, so its result is not wanted.
+    stale: bool,
     visible: Range<usize>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -67,30 +76,61 @@ impl Browser {
     fn new(cfg: Config, path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let path = cx.new(|cx| PathInput::new(path, cx));
+        cx.subscribe(&path, Self::path_event).detach();
         Self {
             cfg,
             path,
+            listed: String::new(),
             listing: Listing::default(),
             status: "Not loaded".into(),
             failed: false,
             running: None,
+            stale: false,
             visible: 0..0,
             scroll: UniformListScrollHandle::new(),
             focus,
         }
     }
 
+    fn path_event(&mut self, _: Entity<PathInput>, event: &PathEvent, cx: &mut Context<Self>) {
+        self.failed = matches!(event, PathEvent::PasteRefused);
+        self.status = match event {
+            PathEvent::PasteRefused => format!(
+                "Nothing pasted: a path is one line of at most {} bytes",
+                path_input::MAX_BYTES
+            )
+            .into(),
+            PathEvent::Edited => {
+                if let Some(token) = &self.running {
+                    token.cancel();
+                    self.stale = true;
+                }
+                PATH_CHANGED.into()
+            }
+        };
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
+        let Ok(path) = query::depot_path(self.path.read(cx).text()) else {
+            self.failed = true;
+            self.status = "Enter a depot path that starts with //, such as //depot/...".into();
+            cx.notify();
+            return;
+        };
         let cancel = CancelToken::new();
         self.running = Some(cancel.clone());
+        self.stale = false;
+        self.listed = path.clone();
         self.listing = Listing::default();
         self.failed = false;
         self.status = "Loading…".into();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        let (cfg, path) = (self.cfg.clone(), self.path.clone());
+        let cfg = self.cfg.clone();
         let work = cx.background_spawn(async move { query::list(&cfg, &path, &cancel) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -111,6 +151,13 @@ impl Browser {
 
     fn finish(&mut self, result: Result<Listing, String>, cx: &mut Context<Self>) {
         self.running = None;
+        // The worker may have succeeded just before the edit cancelled it.
+        if std::mem::take(&mut self.stale) {
+            self.failed = false;
+            self.status = PATH_CHANGED.into();
+            cx.notify();
+            return;
+        }
         match result {
             Ok(listing) => {
                 self.status = match (listing.rows.len(), listing.truncated, &listing.notice) {
@@ -154,28 +201,19 @@ impl Browser {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.path.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(format!(
-                                "{} on {} · {}",
-                                self.cfg.user,
-                                self.cfg.addr.key(),
-                                self.cfg.client
-                            )),
-                    ),
+                div().flex_1().min_w_0().child(self.path.clone()).child(
+                    div()
+                        .truncate()
+                        .pt_1()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(format!(
+                            "{} on {} · {}",
+                            self.cfg.user,
+                            self.cfg.addr.key(),
+                            self.cfg.client
+                        )),
+                ),
             )
             .child(
                 div()
@@ -209,13 +247,18 @@ impl Browser {
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
         let count = self.listing.rows.len();
+        // Rows stay readable while the path is edited, under their own path.
+        let file = match count {
+            0 => "File".into(),
+            _ => format!("Files in {}", self.listed),
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .child(
-                cells(["File", "Rev", "Action", "Change", "Type"].map(SharedString::from))
+                cells([&file, "Rev", "Action", "Change", "Type"].map(SharedString::new))
                     .text_color(rgb(MUTED))
                     .border_b_1()
                     .border_color(rgb(BORDER)),
@@ -355,7 +398,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", Bottom, None),
         KeyBinding::new("pageup", PageUp, None),
         KeyBinding::new("pagedown", PageDown, None),
+        KeyBinding::new("enter", Load, Some(path_input::CONTEXT)),
     ]);
+    path_input::bind_keys(cx);
 }
 
 /// Everything that reads files or arguments happens here, before the UI runs.
@@ -457,6 +502,92 @@ mod tests {
         });
 
         cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        server.join().unwrap();
+        view.read_with(cx, |this, _| assert_eq!(this.status, "1 file"));
+    }
+
+    #[gpui::test]
+    fn an_edited_path_loads_only_on_enter(cx: &mut TestAppContext) {
+        let (port, server) = serve(|command, stream| {
+            assert_eq!(command.args()[2], b"//depot/main/...");
+            send(stream, &file(0));
+        });
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes("tab ctrl-a");
+        cx.simulate_input("main/...");
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        for part in ["Depot path", "main/..."] {
+            assert!(tree.contains(part), "{part} missing from {tree}");
+        }
+
+        // Not a depot path: refused here, without a connection.
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.running.is_none());
+        });
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("//depot/");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, PATH_CHANGED);
+            assert!(!this.failed && this.running.is_none());
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file");
+            assert_eq!(this.listed, "//depot/main/...");
+        });
+
+        // Rows on screen keep the path they came from; tab moves to the button.
+        cx.simulate_keystrokes("end backspace tab x");
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.path.read(cx).text(), "//depot/main/..");
+            assert_eq!(this.listed, "//depot/main/...");
+            assert_eq!(this.listing.rows.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn an_edit_drops_the_result_of_the_old_path(cx: &mut TestAppContext) {
+        let (port, server) = serve(|command, stream| {
+            assert_eq!(command.args()[2], b"//...x");
+            send(stream, &file(0));
+        });
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), "//...".into(), window, cx)
+        });
+        cx.simulate_keystrokes("tab");
+        // A worker that finished, but whose result has not been delivered yet.
+        view.update(cx, |this, _| this.running = Some(CancelToken::new()));
+        // Moving the caret is not an edit.
+        cx.simulate_keystrokes("left end");
+        view.read_with(cx, |this, _| {
+            assert!(!this.running.as_ref().unwrap().is_cancelled());
+        });
+        cx.simulate_input("x");
+        view.update(cx, |this, cx| {
+            assert!(this.running.as_ref().unwrap().is_cancelled());
+            // The slot is still taken, so nothing new can start.
+            this.load(cx);
+            assert!(this.running.as_ref().unwrap().is_cancelled());
+            let late = Listing {
+                truncated: true,
+                ..Listing::default()
+            };
+            this.finish(Ok(late), cx);
+            assert_eq!(this.status, PATH_CHANGED);
+            assert!(this.running.is_none() && !this.listing.truncated);
+        });
+
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         server.join().unwrap();
         view.read_with(cx, |this, _| assert_eq!(this.status, "1 file"));
