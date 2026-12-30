@@ -936,7 +936,7 @@ fn read_selected(
             patterns.is_empty()
                 || patterns
                     .iter()
-                    .any(|p| depot_matches(p, depot) || basename_eq(p, depot))
+                    .any(|p| depot_matches(p, depot) || bare_name_eq(p, depot))
         })
         .filter(|(depot, _)| has_list_access(&st, user, depot))
         .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -16186,6 +16186,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         });
         refresh_view_ctx(state, &client, &cwd);
         set_case_insensitive_mode(state.read_ok().case_insensitive);
+        resolve_listing_operands(&fname, &cwd, &mut msg);
 
         // Security levels 2+ require a successful ticket challenge before the
         // request may reach the replica forwarding/rejection decision. An
@@ -21260,8 +21261,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .filter(|of| {
                         !subset
                             || operands.iter().any(|pattern| {
-                                depot_matches(pattern, &of.depot_file)
-                                    || basename_eq(pattern, &of.depot_file)
+                                operand_names(&cwd, pattern, &of.depot_file)
                             })
                     })
                     .collect();
@@ -21498,8 +21498,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .filter(|file| {
                                 operands.is_empty()
                                     || operands.iter().any(|pattern| {
-                                        depot_matches(pattern, &file.depot_file)
-                                            || basename_eq(pattern, &file.depot_file)
+                                        operand_names(&cwd, pattern, &file.depot_file)
                                     })
                             })
                             .collect();
@@ -21883,7 +21882,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let depot = opened
                             .values()
                             .filter(|o| show_all || o.client.is_empty() || o.client == client)
-                            .find(|o| o.local_file == *p || o.depot_file == *p || basename_eq(&o.local_file, p))
+                            .find(|o| o.local_file == *p || o.depot_file == *p || operand_names(&cwd, p, &o.depot_file))
                             .map(|o| o.depot_file.clone())
                             .unwrap_or_else(|| depot_for(&cwd, p));
                         let local = opened
@@ -23240,7 +23239,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut st = state.write_ok();
                 let depots: Vec<String> = st.files.keys().cloned().collect();
                 for depot in depots {
-                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename_eq(p, &depot)) {
+                    if !patterns.iter().any(|p| operand_names(&cwd, p, &depot)) {
                         continue;
                     }
                     // Archiving rewrites the head row, so a lazy single
@@ -23321,7 +23320,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut any = false;
                 let depots: Vec<String> = st.files.keys().cloned().collect();
                 for depot in depots {
-                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename_eq(p, &depot)) {
+                    if !patterns.iter().any(|p| operand_names(&cwd, p, &depot)) {
                         continue;
                     }
                     let Some(idx) = st.archives.iter().rposition(|e| {
@@ -24000,7 +23999,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let patterns: Vec<String> = args
                     .iter()
                     .filter(|a| !a.starts_with('-'))
-                    .filter(|a| a.parse::<u32>().ok() != Some(source) && a.parse::<u32>().ok() != target_arg)
+                    .filter(|a| {
+                        a.parse::<u32>()
+                            .map_or(true, |n| n != source && Some(n) != target_arg)
+                    })
                     .cloned()
                     .collect();
                 let src = { state.write_ok().changes.get(&source).cloned() };
@@ -24013,6 +24015,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if src.user != user && !is_super_user(&st, &user) {
                     drop(st);
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let selected = patterns.is_empty()
+                    || patterns.iter().any(|p| {
+                        src.shelved.iter().any(|sf| operand_names(&cwd, p, &sf.depot_file))
+                            || src.shelf_specs.iter().any(|spec| shelf_spec_matches(p, &spec.name))
+                    });
+                if !selected {
+                    drop(st);
+                    send_message_line(
+                        &mut stream,
+                        "285220268",
+                        "No shelved file in change %change% matches the selected paths.",
+                        &[("change", &source.to_string())],
+                    )?;
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -24047,7 +24065,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .iter()
                     .filter(|sf| {
                         patterns.is_empty()
-                            || patterns.iter().any(|p| depot_matches(p, &sf.depot_file) || basename_eq(p, &sf.depot_file))
+                            || patterns.iter().any(|p| operand_names(&cwd, p, &sf.depot_file))
                     })
                     .cloned()
                     .collect();
@@ -28810,8 +28828,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .filter(|o| {
                             file_args.is_empty()
                                 || file_args.iter().any(|p| {
-                                    depot_matches(p, &o.depot_file)
-                                        || basename_eq(p, &o.depot_file)
+                                    operand_names(&cwd, p, &o.depot_file)
                                         || o.local_file == *p
                                 })
                         })
@@ -31458,10 +31475,7 @@ fn resolve_record_matches(rec: &ResolveRecord, patterns: &[String], cwd: &str) -
             let file = pattern.split('#').next().unwrap_or(pattern.as_str());
             pattern == &rec.depot
                 || pattern == &rec.local
-                || file == rec.depot.as_str()
-                || basename_eq(file, &rec.depot)
-                || depot_matches(file, &rec.depot)
-                || depot_for(cwd, file) == rec.depot
+                || operand_names(cwd, file, &rec.depot)
         })
 }
 
@@ -32676,6 +32690,43 @@ fn basename_eq(left: &str, right: &str) -> bool {
     names_equal(basename(left), basename(right))
 }
 
+/// Whether an unqualified name such as `file.txt` equals the last component of
+/// `depot`. An operand with a folder in it names one place and never matches a
+/// file of the same name elsewhere.
+fn bare_name_eq(operand: &str, depot: &str) -> bool {
+    !operand.contains('/') && basename_eq(operand, depot)
+}
+
+/// Whether a filespec operand names `depot`, read as a path from `cwd` through
+/// the workspace view. Commands that change something use this: a bare name is
+/// the file in the current folder, not every file with that name.
+fn operand_names(cwd: &str, operand: &str, depot: &str) -> bool {
+    depot_matches(&depot_for(cwd, operand), depot)
+}
+
+/// Rewrite workspace paths to depot paths for the listing commands, whose
+/// matchers only know depot syntax. Bare names keep their own meaning there.
+fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
+    if !matches!(
+        func,
+        "user-files" | "user-print" | "user-filelog" | "user-sizes" | "user-changes" | "user-changelists"
+    ) {
+        return;
+    }
+    let mut output_path = false;
+    for (_, value) in msg.fields.iter_mut().filter(|(key, _)| key.is_empty()) {
+        // `print -o` takes a local path of its own.
+        if std::mem::replace(&mut output_path, value == b"-o") {
+            continue;
+        }
+        if let Ok(arg) = std::str::from_utf8(value) {
+            if arg.contains('/') && !arg.starts_with(['-', '@']) {
+                *value = depot_for(cwd, arg).into_bytes();
+            }
+        }
+    }
+}
+
 /// The value following a `-x` flag, as text.
 fn flag_value(args: &[&[u8]], flag: &str) -> Option<String> {
     let mut i = 0;
@@ -33398,7 +33449,7 @@ fn listing_matches(patterns: &[String], depot: &str) -> bool {
     patterns.is_empty()
         || patterns
             .iter()
-            .any(|pattern| depot_matches(pattern, depot) || basename_eq(pattern, depot))
+            .any(|pattern| depot_matches(pattern, depot) || bare_name_eq(pattern, depot))
 }
 
 /// Literal text before the first `*` in a wildcard filespec. `depot_matches`
@@ -34833,7 +34884,7 @@ fn send_changes(
             || file_patterns.iter().any(|p| {
                 c.files
                     .iter()
-                    .any(|f| depot_matches(p, f) || basename_eq(p, f))
+                    .any(|f| depot_matches(p, f) || bare_name_eq(p, f))
             });
         ok_status && ok_client && ok_user && ok_files
     }).collect();
@@ -36770,7 +36821,7 @@ fn send_print_store(
             .filter_map(|p| {
                 let (path, rev) = split_rev(p);
                 (depot_matches(path, depot)
-                    || basename_eq(path, depot)
+                    || bare_name_eq(path, depot)
                     || path == depot)
                     .then_some(rev)
             })
@@ -36994,7 +37045,7 @@ fn send_print(
                             .keys()
                             .filter(|depot| {
                                 depot_matches(path, depot)
-                                    || basename_eq(path, depot)
+                                    || bare_name_eq(path, depot)
                                     || path == depot.as_str()
                             })
                             .cloned(),
@@ -37019,7 +37070,7 @@ fn send_print(
                         || patterns.iter().any(|p| {
                             let (path, _) = split_rev(p);
                             depot_matches(path, depot)
-                                || basename_eq(path, depot)
+                                || bare_name_eq(path, depot)
                                 || path == depot.as_str()
                         })
                 })
@@ -37062,7 +37113,7 @@ fn send_print(
         for p in &patterns {
             let (path, rev) = split_rev(p);
             for (depot, rec) in &files {
-                if depot_matches(path, depot) || basename_eq(path, depot) || path == depot {
+                if depot_matches(path, depot) || bare_name_eq(path, depot) || path == depot {
                     selected.push((depot.clone(), rec.clone(), rev));
                 }
             }
@@ -37190,7 +37241,7 @@ fn send_filelog(
                 st.files
                     .keys()
                     .filter(|depot| {
-                        depot_matches(pattern, depot) || basename_eq(pattern, depot)
+                        depot_matches(pattern, depot) || bare_name_eq(pattern, depot)
                     })
                     .filter(|depot| has_list_access(&st, user, depot))
                     .cloned()
@@ -37202,7 +37253,7 @@ fn send_filelog(
                 .files
                 .iter()
                 .filter(|(depot, _)| {
-                    depot_matches(pattern, depot) || basename_eq(pattern, depot)
+                    depot_matches(pattern, depot) || bare_name_eq(pattern, depot)
                 })
                 .filter(|(depot, _)| has_list_access(&st, user, depot))
                 .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -38139,7 +38190,7 @@ fn send_where(
     };
     let mut selected: Vec<String> = files
         .keys()
-        .filter(|d| depot_matches(&depot_pat, d) || basename_eq(&depot_pat, d))
+        .filter(|d| depot_matches(&depot_pat, d))
         .cloned()
         .collect();
     selected.sort();
@@ -39288,7 +39339,7 @@ fn send_sizes(
         patterns.is_empty()
             || patterns
                 .iter()
-                .any(|p| depot_matches(p, depot) || basename_eq(p, depot))
+                .any(|p| depot_matches(p, depot) || bare_name_eq(p, depot))
     };
     if use_store {
         let streamed = if summary {
@@ -41905,6 +41956,57 @@ mod stream_creation_tests {
         assert_eq!(opened.file_type, "binary+x");
         drop(st);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `a/same.txt` and `b/same.txt` share a name; every spelling of the first
+    /// one must leave the second alone.
+    #[test]
+    fn an_operand_with_a_folder_never_selects_a_namesake() {
+        let (root, state, ws) = case_workspace("namesake");
+        state.write_ok().case_insensitive = false;
+        let (a, b) = ("//depot/a/same.txt", "//depot/b/same.txt");
+        let (local_a, sub) = (format!("{ws}/a/same.txt"), format!("{ws}/a"));
+        for depot in [a, b] {
+            seed_source_file(&root, &state, depot, b"body\n", "add");
+        }
+        refresh_view_ctx(&state, "wsa", &ws);
+        for (cwd, operand) in [
+            (&ws, a),
+            (&ws, "//wsa/a/same.txt"),
+            (&ws, "a/same.txt"),
+            (&ws, "a/..."),
+            (&ws, local_a.as_str()),
+            (&sub, "same.txt"),
+            (&sub, "../a/same.txt"),
+            (&sub, "..."),
+        ] {
+            assert!(operand_names(cwd, operand, a), "{operand} from {cwd}");
+            assert!(!operand_names(cwd, operand, b), "{operand} from {cwd}");
+        }
+        assert!(operand_names(&sub, "//...", b));
+
+        let listed = |func: &str, cwd: &str, operand: &str| {
+            let frames = run(&root, &state, &[cwd_args(func, cwd, &[operand])]);
+            let named = |depot: &str| {
+                frames.iter().flat_map(|frame| &frame.fields).any(|(_, value)| {
+                    String::from_utf8_lossy(value).contains(depot)
+                })
+            };
+            (named(a), named(b))
+        };
+        for func in ["user-files", "user-filelog", "user-sizes", "user-print", "user-where"] {
+            for operand in [a, "//wsa/a/same.txt", "a/same.txt", local_a.as_str()] {
+                assert_eq!(listed(func, &ws, operand), (true, false), "{func} {operand}");
+            }
+        }
+        // A bare name in a listing still finds every file with that name.
+        assert_eq!(listed("user-files", &ws, "same.txt"), (true, true));
+
+        let mut print = cwd_args("user-print", &ws, &["-o", &local_a, "a/same.txt#1", "@rel/1"]);
+        resolve_listing_operands("user-print", &ws, &mut print);
+        let args: Vec<_> = print.args().iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect();
+        assert_eq!(args, ["-o", &local_a, "//depot/a/same.txt#1", "@rel/1"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -55064,6 +55166,15 @@ mod lazy_write_tests {
             assert!(!target.shelved.is_empty());
             assert_eq!(st.next_change, 21);
         }
+
+        // A file operand counts without -c too, and a miss makes no change.
+        let mut miss = message("user-reshelve", "alice", "ws1", "/ws");
+        miss.put("", "-s").put("", "7").put("", "//depot/none.txt");
+        let frames = decode_all(&run(&root_s, &state, &[miss]));
+        assert!(frames.iter().any(|frame| frame
+            .get_str("fmt0")
+            .is_some_and(|text| text.contains("No shelved file"))));
+        assert_eq!(state.read_ok().next_change, 21);
 
         let _ = std::fs::remove_dir_all(&root);
     }
