@@ -1845,9 +1845,10 @@ impl<'a> Session<'a> {
     }
 
     /// Wait for the server's `dm-LbrOpen`/`dm-ShelveOpen` resume reply while
-    /// handling protocol chatter that may arrive first.
+    /// handling protocol chatter that may arrive first. There is no limit on
+    /// that chatter: a large submit queues every later file before this reply.
     fn read_open_reply(&mut self) -> Result<Message, String> {
-        for _ in 0..10_000 {
+        loop {
             self.check_cancelled()?;
             let msg = match decode(&mut self.conn) {
                 Ok(Some(msg)) => msg,
@@ -1887,7 +1888,6 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        Err("no upload-open reply from server".to_string())
     }
 
     fn answer_ack(&mut self, msg: &Message) -> Result<(), String> {
@@ -2002,7 +2002,9 @@ impl<'a> Session<'a> {
         // "missing", which the server would turn into a delete.
         let status = match self.safe_workspace_path(&path) {
             Some(safe) => reconcile_status(&safe, &digest),
-            None => "missing",
+            // Outside the scanned directory, as when reconcile runs in a
+            // subfolder. "missing" would open the file for delete.
+            None => "same",
         };
         let mut reply = Message::new();
         reply
@@ -2037,7 +2039,7 @@ impl<'a> Session<'a> {
         };
         let dir = dir_path.to_string_lossy().into_owned();
         let mut files = Vec::new();
-        collect_files(&dir_path, &mut files, 10_000);
+        collect_files(&dir_path, &mut files);
         // A scan for add, reconcile or status must not propose files excluded by
         // the workspace ignore files.
         self.cfg.ignore_rules.retain_included(&mut files);
@@ -2046,6 +2048,18 @@ impl<'a> Session<'a> {
         let skip_trust = self.cfg.trust.to_string_lossy().into_owned();
         files.retain(|f| !tracked.contains(f) && *f != skip_tickets && *f != skip_trust);
         files.sort();
+        // After the filters: files that are never sent must not use up the limit.
+        let found = files.len();
+        if found > MAX_RECONCILE_ADDS {
+            files.truncate(MAX_RECONCILE_ADDS);
+            self.report(
+                &format!(
+                    "fcc: {found} untracked files found, only the first {MAX_RECONCILE_ADDS} \
+                     were handled; submit or remove those, then run this again"
+                ),
+                true,
+            );
+        }
 
         let mut reply = Message::new();
         for (i, file) in files.iter().enumerate() {
@@ -2411,19 +2425,17 @@ fn substitute(template: &str, msg: &Message) -> String {
 
 /// Recursively collect regular files under `dir`, skipping hidden entries and
 /// symbolic links. Used by `status`, `reconcile`, and `clean`.
-fn collect_files(dir: &Path, out: &mut Vec<String>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
+/// One reply carries every new file of a scan, and the server reads no more
+/// than this many from it.
+const MAX_RECONCILE_ADDS: usize = 10_000;
+
+fn collect_files(dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        if out.len() >= limit {
-            return;
-        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -2436,7 +2448,7 @@ fn collect_files(dir: &Path, out: &mut Vec<String>, limit: usize) {
             continue;
         }
         if meta.is_dir() {
-            collect_files(&path, out, limit);
+            collect_files(&path, out);
         } else if meta.is_file() {
             out.push(path.to_string_lossy().into_owned());
         }
@@ -3905,6 +3917,139 @@ mod tests {
             .put("decline", "dm-AbortCommand")
             .put("func", "client-Ack");
         m
+    }
+
+    #[test]
+    fn an_upload_waits_behind_any_number_of_queued_messages() {
+        let dir = temp_dir("submit-queue").canonicalize().unwrap();
+        let local = dir.join("note.txt");
+        fs::write(&local, b"body\n").unwrap();
+        let path = local.to_string_lossy().into_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-submit");
+            let mut file = submit_file_message(&path);
+            file.put("resumeSupported", "1");
+            send_message(&mut stream, &file);
+            let open = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(open.func(), Some("dm-LbrOpen"));
+            let mut other = Message::new();
+            other.put("func", "client-Stats");
+            for _ in 0..10_500 {
+                send_message(&mut stream, &other);
+            }
+            let mut reply = Message::new();
+            reply.put("offset", "0").put("func", "dm-LbrOpen");
+            send_message(&mut stream, &reply);
+            let write = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(write.func(), Some("lbr-WriteFile"));
+            assert_eq!(write.get(b"data"), Some(&b"body\n"[..]));
+            decode(&mut stream).unwrap().unwrap();
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+        let cfg = sync_config(port, &dir);
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).unwrap();
+        let outcome = session
+            .run("user-submit", &["-d".to_string(), "x".to_string()])
+            .unwrap();
+        assert!(!outcome.error);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reconcile_in_a_subfolder_never_reports_other_folders_missing() {
+        let dir = temp_dir("reconcile-subfolder").canonicalize().unwrap();
+        let sub = dir.join("a");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("b/kept.txt"), b"x").unwrap();
+        let asked = [
+            (dir.join("b/kept.txt"), "same"),
+            (dir.join("b/gone.txt"), "same"),
+            (sub.join("gone.txt"), "missing"),
+            (sub.join("gone/deep.txt"), "missing"),
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-reconcile");
+            for (path, status) in asked {
+                let mut edit = Message::new();
+                edit.put("path", path.to_string_lossy().into_owned())
+                    .put("func", "client-ReconcileEdit");
+                send_message(&mut stream, &edit);
+                let reply = decode(&mut stream).unwrap().unwrap();
+                assert_eq!(reply.get_str("status"), Some(status), "{path:?}");
+            }
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+        let cfg = sync_config(port, &sub);
+        let mut ui = SilentUi;
+        Session::open(&cfg, &mut ui)
+            .unwrap()
+            .run("user-reconcile", &[])
+            .unwrap();
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_counts_only_new_files_and_says_when_it_is_cut() {
+        let dir = temp_dir("reconcile-limit").canonicalize().unwrap();
+        for ix in 0..MAX_RECONCILE_ADDS + 2 {
+            fs::write(dir.join(format!("f{ix:05}")), b"").unwrap();
+        }
+        // The first file in order is tracked, so it must not use up a place.
+        let tracked = dir.join("f00000").to_string_lossy().into_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-reconcile");
+            let mut edit = Message::new();
+            edit.put("path", tracked.as_str())
+                .put("func", "client-ReconcileEdit");
+            send_message(&mut stream, &edit);
+            decode(&mut stream).unwrap().unwrap();
+            let mut add = Message::new();
+            add.put("func", "client-ReconcileAdd");
+            send_message(&mut stream, &add);
+            let adds = decode(&mut stream).unwrap().unwrap();
+            assert!(adds.get_str("file0").unwrap().ends_with("f00001"));
+            let last = format!("file{}", MAX_RECONCILE_ADDS - 1);
+            assert!(adds.get_str(&last).unwrap().ends_with("f10000"));
+            assert!(adds.get_str(&format!("file{MAX_RECONCILE_ADDS}")).is_none());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+        struct Lines(Vec<String>);
+        impl Ui for Lines {
+            fn line(&mut self, text: &str, _: bool) {
+                self.0.push(text.to_string());
+            }
+            fn text(&mut self, _: &[u8]) {}
+            fn debug(&mut self, _: &str) {}
+            fn password(&mut self, _: &str) -> Result<String, String> {
+                Err("no".to_string())
+            }
+        }
+        let cfg = sync_config(port, &dir);
+        let mut ui = Lines(Vec::new());
+        Session::open(&cfg, &mut ui)
+            .unwrap()
+            .run("user-reconcile", &[])
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(ui.0.len(), 1, "{:?}", ui.0);
+        assert!(ui.0[0].contains("10001 untracked files"), "{:?}", ui.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -15711,6 +15711,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut reconcile_mode = false;
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
     let mut reconcile_expected = 0usize;
+    let mut reconcile_queue: VecDeque<Message> = VecDeque::new();
     // Add opens whose type was left for the client's local detector to fill.
     let mut auto_adds: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut clean_mode = false;
@@ -20376,6 +20377,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
                 reconcile_mode = msg.func() == Some("user-reconcile") && !preview;
                 reconcile_seen.clear();
+                reconcile_queue.clear();
                 let have: Vec<(String, String)> = {
                     let st = state.write_ok();
                     let prefix = format!("{}\u{1}", client);
@@ -20419,12 +20421,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("confirm", "server-ReconcileFile")
                             .put("count", count.to_string())
                             .put("func", "client-ReconcileEdit");
-                        send(&mut stream, &m)?;
+                        reconcile_queue.push_back(m);
                     }
-                    fseq += 1;
-                    let mut fl = Message::new();
-                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
-                    send(&mut stream, &fl)?;
+                    send_reconcile_batch(&mut stream, &mut fseq, &mut reconcile_queue)?;
                 }
             }
 
@@ -20436,6 +20435,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 reconcile_seen.push((path, status));
                 if !reconcile_seen.is_empty() && reconcile_seen.len() >= reconcile_expected {
                     send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+                } else if reconcile_seen.len() % RECONCILE_BATCH == 0 {
+                    send_reconcile_batch(&mut stream, &mut fseq, &mut reconcile_queue)?;
                 }
             }
 
@@ -20459,7 +20460,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     for path in &adds {
                         let depot = depot_for(&cwd, path);
                         let hk = have_key(&client, &depot);
-                        let tracked = { state.write_ok().have.contains_key(&hk) };
+                        let tracked = {
+                            let st = state.read_ok();
+                            // A file opened for add is not synced yet, and it
+                            // may be the only copy.
+                            st.have.contains_key(&hk) || st.opened.contains_key(path)
+                        };
                         if tracked {
                             continue;
                         }
@@ -20483,6 +20489,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send(&mut stream, &flush)?;
                 let st = state.write_ok();
                 for (local, status) in &reconcile_seen {
+                    // Most files are unchanged; skip them before the lookup,
+                    // which walks every synced file.
+                    if status == "same" {
+                        continue;
+                    }
                     let Some((depot, rec)) = st
                         .have
                         .iter()
@@ -20494,9 +20505,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     };
                     let rev = rec.as_ref().map(|r| r.head_rev).unwrap_or(1);
                     let work_rev = format!("#{}", rev);
-                    let action = if status == "same" {
-                        continue;
-                    } else if status == "missing" || status == "deleted" {
+                    let action = if status == "missing" || status == "deleted" {
                         "delete"
                     } else {
                         "edit"
@@ -20523,7 +20532,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 }
                 for path in &adds {
-                    let depot = format!("//depot/{}", basename(path));
+                    let depot = depot_for(&cwd, path);
                     if reconcile_mode {
                         send_message_line(
                             &mut stream,
@@ -20579,7 +20588,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                     for path in &adds {
-                        let depot = format!("//depot/{}", basename(path));
+                        let depot = depot_for(&cwd, path);
                         // A reconcile add must not turn a tracked path into a
                         // second add. `stored_get` applies the active case rule,
                         // so `//depot/A.txt` cannot be added beside `a.txt`.
@@ -30452,6 +30461,25 @@ fn send_release(stream: &mut impl Write) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("func", "release");
     send(stream, &m)
+}
+
+/// Tracked files asked about before their answers are read. The client answers
+/// each one at once, so asking without reading fills both directions of the
+/// connection and neither side can go on.
+const RECONCILE_BATCH: usize = 500;
+
+fn send_reconcile_batch(
+    stream: &mut impl Write,
+    fseq: &mut u32,
+    queue: &mut VecDeque<Message>,
+) -> std::io::Result<()> {
+    for m in queue.drain(..queue.len().min(RECONCILE_BATCH)) {
+        send(stream, &m)?;
+    }
+    *fseq += 1;
+    let mut fl = Message::new();
+    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+    send(stream, &fl)
 }
 
 /// Ask the client to enumerate untracked files under the workspace.
@@ -41879,6 +41907,84 @@ mod stream_creation_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn clean_spares_a_file_opened_for_add() {
+        let (root, state, workspace_s) =
+            ft_workspace("clean-opened", &[("new.txt", b"new\n"), ("junk.txt", b"junk\n")]);
+        let new = format!("{workspace_s}/new.txt");
+        let junk = format!("{workspace_s}/junk.txt");
+        let add = cwd_args("user-add", &workspace_s, &[new.as_str()]);
+        let clean = cwd_args("user-clean", &workspace_s, &[]);
+        let mut reply = Message::new();
+        reply
+            .put("func", "server-ReconcileAdds")
+            .put("dir", workspace_s.as_str())
+            .put("file0", junk.as_str())
+            .put("file1", new.as_str());
+        let sent = run(&root, &state, &[add, clean, reply]);
+        let deleted: Vec<_> = sent
+            .iter()
+            .filter(|message| message.func() == Some("client-DeleteFile"))
+            .filter_map(|message| message.get_str("path"))
+            .collect();
+        assert_eq!(deleted, [junk]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Unanswered questions stay within one batch, or both ends can block.
+    #[test]
+    fn reconcile_asks_about_tracked_files_in_batches() {
+        let mut queue: VecDeque<Message> = (0..RECONCILE_BATCH + 3)
+            .map(|_| {
+                let mut m = Message::new();
+                m.put("func", "client-ReconcileEdit");
+                m
+            })
+            .collect();
+        let mut fseq = 0;
+        for expected in [RECONCILE_BATCH, 3] {
+            let mut out = Vec::new();
+            send_reconcile_batch(&mut out, &mut fseq, &mut queue).unwrap();
+            let mut input = out.as_slice();
+            let mut funcs = Vec::new();
+            while let Some(message) = decode(&mut input).unwrap() {
+                funcs.push(message.func().unwrap().to_string());
+            }
+            assert_eq!(funcs.pop().as_deref(), Some("flush1"));
+            assert_eq!(funcs.len(), expected);
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn reconcile_add_keeps_equal_names_in_different_folders_apart() {
+        let (root, state, workspace_s) = ft_workspace("reconcile-folders", &[]);
+        let mut reply = Message::new();
+        reply
+            .put("func", "server-ReconcileAdds")
+            .put("dir", workspace_s.as_str());
+        for (index, folder) in ["a", "b/deep"].iter().enumerate() {
+            let dir = root.join("workspace").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let local = dir.join("same.txt");
+            std::fs::write(&local, folder.as_bytes()).unwrap();
+            reply.put(format!("file{index}"), local.to_string_lossy().into_owned());
+        }
+        let reconcile = cwd_args("user-reconcile", &workspace_s, &[]);
+        run(&root, &state, &[reconcile, reply]);
+
+        let mut opened: Vec<String> = state
+            .read_ok()
+            .opened
+            .values()
+            .map(|opened| opened.depot_file.clone())
+            .collect();
+        opened.sort();
+        assert_eq!(opened, ["//depot/a/same.txt", "//depot/b/deep/same.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn retention_modifier_purges_older_revisions_on_submit() {
         let (root, state, workspace_s) =
