@@ -1,14 +1,12 @@
 //! One bounded, read-only `files` query over the shared client session.
 
 use forcecraft_client::connection::ResolvedConnection;
-use forcecraft_client::net::{self, CancelToken, ProxyConfig};
-use forcecraft_client::output::{Format, OutputOptions};
-use forcecraft_client::session::{Config, RunFailure, Session};
-use forcecraft_client::ui::Ui;
+use forcecraft_client::net::{CancelToken, ProxyConfig};
+use forcecraft_client::query::{self, display};
+use forcecraft_client::session::Config;
 use std::collections::BTreeMap;
 
 pub const MAX_ROWS: usize = 5_000;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -34,21 +32,10 @@ pub struct Listing {
 /// Certificates are checked against the existing pin store or CA file only;
 /// nothing here can accept an unknown one. The saved password is never loaded:
 /// sign in with `fcc login` and this window uses that ticket.
-pub fn connection_with_proxy(
+pub fn connection(
     settings: &BTreeMap<String, String>,
 ) -> Result<(Config, Option<ProxyConfig>), String> {
     ResolvedConnection::resolve_ticket_only(settings)?.into_read_only_config_with_proxy()
-}
-
-/// Direct-only wrapper kept until `main.rs` threads the resolved proxy into
-/// [`list_with_proxy`]. Refuses a configured proxy rather than falling back to
-/// a direct connection.
-pub fn connection(settings: &BTreeMap<String, String>) -> Result<Config, String> {
-    let (cfg, proxy) = connection_with_proxy(settings)?;
-    if proxy.is_some() {
-        return Err("FORCECRAFT_PROXY is set, but this preview cannot use a proxy yet".into());
-    }
-    Ok(cfg)
 }
 
 /// Only depot syntax is accepted: it cannot be read as an option, and it does
@@ -61,127 +48,46 @@ pub fn depot_path(path: &str) -> Result<String, String> {
     }
 }
 
-struct Sink {
-    listing: Listing,
-    bytes: usize,
-    cancel: CancelToken,
-}
-
-impl Sink {
-    fn notice(&mut self, text: &str) {
-        self.listing.notice.get_or_insert_with(|| display(text));
-    }
-}
-
-impl Ui for Sink {
-    fn line(&mut self, text: &str, error: bool) {
-        if error {
-            self.notice(text);
-        }
-    }
-
-    fn text(&mut self, data: &[u8]) {
-        let Ok(record) = serde_json::from_slice::<serde_json::Value>(data) else {
-            return;
-        };
-        let field = |name: &str| display(record[name].as_str().unwrap_or_default());
-        if record["depotFile"].is_null() || self.listing.truncated {
-            return;
-        }
-        self.bytes += data.len();
-        if self.listing.rows.len() == MAX_ROWS || self.bytes > MAX_BYTES {
-            self.listing.truncated = true;
-            // A server that ignores `-m` must not keep the worker busy.
-            self.cancel.cancel();
-            return;
-        }
-        self.listing.rows.push(Row {
-            path: field("depotFile"),
-            rev: field("depotRev"),
-            action: field("action"),
-            change: field("change"),
-            filetype: field("type"),
-        });
-    }
-
-    fn error_text(&mut self, data: &[u8]) {
-        let record: serde_json::Value = serde_json::from_slice(data).unwrap_or_default();
-        if let Some(text) = record["error"].as_str().or(record["warning"].as_str()) {
-            self.notice(text);
-        }
-    }
-
-    fn debug(&mut self, _text: &str) {}
-
-    fn password(&mut self, _prompt: &str) -> Result<String, String> {
-        Err("the server asked for a password; run `fcc login`, then load again".into())
-    }
-}
-
-/// Server text is shown on single-line rows; make control characters visible.
-fn display(text: &str) -> String {
-    text.trim_end().replace(char::is_control, "\u{fffd}")
-}
-
 /// Blocks on the network. Call it from a background thread. Routes through
 /// `proxy` when configured with no direct fallback. A cancelled query returns
-/// [`net::CANCELLED`].
-pub fn list_with_proxy(
+/// [`forcecraft_client::net::CANCELLED`].
+pub fn list(
     cfg: &Config,
     path: &str,
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Listing, String> {
-    let mut sink = Sink {
-        listing: Listing::default(),
-        bytes: 0,
-        cancel: cancel.clone(),
-    };
-    // One extra row tells a full window apart from a cut one.
-    let args = ["-m".into(), (MAX_ROWS + 1).to_string(), path.into()];
-    let result = Session::open_with_proxy_and_cancel_report(
+    let mut rows = Vec::new();
+    let summary = query::records(
         cfg,
-        &mut sink,
-        Some(cancel.clone()),
+        "user-files",
+        &[path],
+        "depotFile",
+        MAX_ROWS,
+        cancel,
         proxy,
-    )
-    .and_then(|s| {
-        s.with_output(OutputOptions {
-            format: Format::Json,
-            ..Default::default()
-        })
-        .run_cancellable("user-files", &args)
-    });
-    let listing = sink.listing;
-    if listing.truncated {
-        return Ok(listing);
-    }
-    match result {
-        Ok(outcome) => {
-            if cancel.is_cancelled() {
-                return Err(net::cancelled_message());
-            }
-            if outcome.error {
-                return Err(listing
-                    .notice
-                    .unwrap_or_else(|| "the server refused the request".into()));
-            }
-            Ok(listing)
-        }
-        Err(RunFailure::Cancelled(_)) => Err(net::cancelled_message()),
-        Err(RunFailure::Transport(error)) => Err(error),
-    }
-}
-
-/// Direct-only wrapper kept until `main.rs` passes the resolved proxy.
-pub fn list(cfg: &Config, path: &str, cancel: &CancelToken) -> Result<Listing, String> {
-    list_with_proxy(cfg, path, cancel, None)
+        &mut |record| {
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            rows.push(Row {
+                path: field("depotFile"),
+                rev: field("depotRev"),
+                action: field("action"),
+                change: field("change"),
+                filetype: field("type"),
+            });
+        },
+    )?;
+    Ok(Listing {
+        rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use forcecraft_client::net::{ProxyKind, ServerAddr, TicketStoreMode};
+    use forcecraft_client::net::{self, ProxyKind, ServerAddr, TicketStoreMode};
     use forcecraft_client::protocol::{decode, encode, Message};
     use std::io::{self, ErrorKind, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -197,7 +103,7 @@ pub mod tests {
             trust: missing,
             ticket_store: TicketStoreMode::File,
             ca_file: None,
-            ..connection(&BTreeMap::new()).unwrap()
+            ..connection(&BTreeMap::new()).unwrap().0
         }
     }
 
@@ -252,7 +158,7 @@ pub mod tests {
             assert_eq!(command.args(), [&b"-m"[..], b"5001", b"//depot/..."]);
             send(stream, &file(7));
         });
-        let listing = list(&test_config(port), "//depot/...", &CancelToken::new()).unwrap();
+        let listing = list(&test_config(port), "//depot/...", &CancelToken::new(), None).unwrap();
         server.join().unwrap();
         assert!(!listing.truncated);
         assert_eq!(
@@ -274,7 +180,7 @@ pub mod tests {
                 send(stream, &file(ix));
             }
         });
-        let listing = list(&test_config(port), "//...", &CancelToken::new()).unwrap();
+        let listing = list(&test_config(port), "//...", &CancelToken::new(), None).unwrap();
         server.join().unwrap();
         assert!(listing.truncated);
         assert_eq!(listing.rows.len(), MAX_ROWS);
@@ -289,7 +195,7 @@ pub mod tests {
             from_server.cancel();
             assert!(!matches!(decode(stream), Ok(Some(_))));
         });
-        let error = list(&test_config(port), "//...", &cancel).unwrap_err();
+        let error = list(&test_config(port), "//...", &cancel, None).unwrap_err();
         assert_eq!(error, net::CANCELLED);
         server.join().unwrap();
     }
@@ -306,14 +212,14 @@ pub mod tests {
                 ]),
             );
         });
-        let error = list(&test_config(port), "//...", &CancelToken::new()).unwrap_err();
+        let error = list(&test_config(port), "//...", &CancelToken::new(), None).unwrap_err();
         assert_eq!(error, "No access.\u{fffd}[31m");
         server.join().unwrap();
 
         let (port, server) = serve(|_, stream| {
             send(stream, &message(&[("func", "client-Prompt")]));
         });
-        let error = list(&test_config(port), "//...", &CancelToken::new()).unwrap_err();
+        let error = list(&test_config(port), "//...", &CancelToken::new(), None).unwrap_err();
         assert!(error.contains("fcc login"), "{error}");
         server.join().unwrap();
     }
@@ -349,7 +255,7 @@ pub mod tests {
                 &message(&[("handle", "h"), ("func", "client-CloseFile")]),
             );
         });
-        let result = list(&test_config(port), "//...", &CancelToken::new());
+        let result = list(&test_config(port), "//...", &CancelToken::new(), None);
         server.join().unwrap();
         let kept = std::fs::read_to_string(&victim);
         std::fs::remove_file(&victim).unwrap();
@@ -360,21 +266,11 @@ pub mod tests {
     #[test]
     fn connection_stays_safe_and_paths_are_depot_only() {
         let settings = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
-        let cfg = connection(&settings("P4PASSWD", "secret")).unwrap();
+        let (cfg, _) = connection(&settings("P4PASSWD", "secret")).unwrap();
         assert!(!cfg.insecure && cfg.password.is_none() && cfg.cwd.is_empty());
-        let cfg = connection(&settings("FCCPASSWD", "secret")).unwrap();
+        let (cfg, _) = connection(&settings("FCCPASSWD", "secret")).unwrap();
         assert!(!cfg.insecure && cfg.password.is_none() && cfg.cwd.is_empty());
 
-        let http_err = connection(&settings("FORCECRAFT_PROXY", "http://127.0.0.1:1"))
-            .err()
-            .expect("HTTP proxy must be refused");
-        assert!(http_err.contains("FORCECRAFT_PROXY"), "{http_err}");
-        let socks_err = connection(&settings("FORCECRAFT_PROXY", "socks5://127.0.0.1:1080"))
-            .err()
-            .expect("SOCKS5 proxy must be refused");
-        assert!(socks_err.contains("FORCECRAFT_PROXY"), "{socks_err}");
-        assert!(connection(&settings("FORCECRAFT_PROXY", "none")).is_ok());
-        assert!(connection(&settings("FORCECRAFT_PROXY", "off")).is_ok());
         assert!(connection(&settings("P4HOST", "bad host")).is_err());
         assert!(connection(&settings("P4CHARSET", "cp1252")).is_err());
 
@@ -426,7 +322,7 @@ pub mod tests {
                 .collect()
         };
 
-        let (cfg, proxy) = connection_with_proxy(&map(&[
+        let (cfg, proxy) = connection(&map(&[
             ("P4PORT", "ssl:depot.example:1666"),
             ("P4PASSWD", "secret"),
             ("FCCPASSWD", "fcc-secret"),
@@ -445,8 +341,7 @@ pub mod tests {
         );
 
         let (_, proxy) =
-            connection_with_proxy(&map(&[("FORCECRAFT_PROXY", "socks5://127.0.0.1:1080")]))
-                .unwrap();
+            connection(&map(&[("FORCECRAFT_PROXY", "socks5://127.0.0.1:1080")])).unwrap();
         assert_eq!(
             proxy,
             Some(ProxyConfig {
@@ -456,11 +351,11 @@ pub mod tests {
             })
         );
 
-        let (_, proxy) = connection_with_proxy(&map(&[("FORCECRAFT_PROXY", "none")])).unwrap();
+        let (_, proxy) = connection(&map(&[("FORCECRAFT_PROXY", "none")])).unwrap();
         assert_eq!(proxy, None);
-        let (_, proxy) = connection_with_proxy(&map(&[("FORCECRAFT_PROXY", "off")])).unwrap();
+        let (_, proxy) = connection(&map(&[("FORCECRAFT_PROXY", "off")])).unwrap();
         assert_eq!(proxy, None);
-        assert!(connection_with_proxy(&map(&[("FORCECRAFT_PROXY", "https://127.0.0.1:8443")])).is_err());
+        assert!(connection(&map(&[("FORCECRAFT_PROXY", "https://127.0.0.1:8443")])).is_err());
     }
 
     #[test]
@@ -494,7 +389,7 @@ pub mod tests {
             host: "127.0.0.1".into(),
             port: proxy_port,
         };
-        let listing = list_with_proxy(
+        let listing = list(
             &test_config(target_port),
             "//depot/...",
             &CancelToken::new(),
@@ -539,7 +434,7 @@ pub mod tests {
             host: "127.0.0.1".into(),
             port: proxy_port,
         };
-        let listing = list_with_proxy(
+        let listing = list(
             &test_config(target_port),
             "//depot/...",
             &CancelToken::new(),
@@ -574,7 +469,7 @@ pub mod tests {
             host: "127.0.0.1".into(),
             port: proxy_port,
         };
-        let error = list_with_proxy(
+        let error = list(
             &test_config(target_port),
             "//...",
             &CancelToken::new(),
@@ -582,7 +477,10 @@ pub mod tests {
         )
         .unwrap_err();
         assert_ne!(error, net::CANCELLED);
-        assert!(error.contains("HTTP CONNECT") && error.contains("407"), "{error}");
+        assert!(
+            error.contains("HTTP CONNECT") && error.contains("407"),
+            "{error}"
+        );
         assert_eq!(
             target.accept().unwrap_err().kind(),
             ErrorKind::WouldBlock,
@@ -610,7 +508,7 @@ pub mod tests {
             host: "127.0.0.1".into(),
             port: proxy_port,
         };
-        let error = list_with_proxy(
+        let error = list(
             &test_config(target_port),
             "//...",
             &CancelToken::new(),
@@ -618,7 +516,10 @@ pub mod tests {
         )
         .unwrap_err();
         assert_ne!(error, net::CANCELLED);
-        assert!(error.contains("SOCKS5") && error.contains("rejected"), "{error}");
+        assert!(
+            error.contains("SOCKS5") && error.contains("rejected"),
+            "{error}"
+        );
         assert_eq!(
             target.accept().unwrap_err().kind(),
             ErrorKind::WouldBlock,
@@ -654,7 +555,7 @@ pub mod tests {
                 host: "127.0.0.1".into(),
                 port: proxy_port,
             };
-            list_with_proxy(
+            list(
                 &test_config(target_port),
                 "//...",
                 &worker_cancel,
@@ -700,7 +601,7 @@ pub mod tests {
                 host: "127.0.0.1".into(),
                 port: proxy_port,
             };
-            list_with_proxy(&cfg, "//...", &worker_cancel, Some(&proxy))
+            list(&cfg, "//...", &worker_cancel, Some(&proxy))
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         cancel.cancel();
@@ -730,7 +631,7 @@ pub mod tests {
             host: "127.0.0.1".into(),
             port: proxy_port,
         };
-        let error = list_with_proxy(&cfg, "//...", &CancelToken::new(), Some(&proxy)).unwrap_err();
+        let error = list(&cfg, "//...", &CancelToken::new(), Some(&proxy)).unwrap_err();
         assert_ne!(error, net::CANCELLED);
         assert!(error.contains("TLS handshake"), "{error}");
         assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
