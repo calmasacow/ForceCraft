@@ -1,0 +1,38 @@
+EV-010 1794 — Fork #68 at 799032e
+
+The native window checks out and reverts the chosen file. Driven by keyboard
+in an off-screen desktop against a live local server, release binaries; the
+command line was asked for the server state after each step:
+
+Check out, first time     asks before using the folder the server names;
+                          nothing is open yet
+Allow this folder         the file is open for edit
+Revert                    asks first; still open, local change still there
+Confirm revert            not open, submitted text back, read-only again
+Exclusive file open in    the server's refusal is shown; nothing opened
+another workspace
+Old copy of a file        refused, "run fcc sync first"; nothing opened
+Server stopped            "Connection refused"; the keyboard still works
+
+The folder question returns when the connection or the folder changes. A
+folder that is missing, is the disk root, or holds the home folder is refused,
+and so is a workspace that belongs to another computer. Writes outside the
+folder are refused by the shared session. Nothing is sent twice.
+
+Fixed on the way: keys stopped working when the part of the window that had
+the keyboard went away, for example the text of a file when its list was
+loaded again.
+
+cargo test --locked at 85564d8, suites in separate processes, the large server
+suite in six shards: 1738 passed, 2 ignored. Server 869, client 303, egui 566.
+cargo build --release --locked --workspace  Passed.
+GPUI at 799032e, 1.100.0 with ui-tests: 37 passed.
+799032e changes only when the button looks inactive.
+
+Limits: one file at a time. No sync, add or delete. A moved file must be
+reverted with fcc, for both of its names. The check for an old copy is made
+just before the edit, so a submit in between is missed.
+Found, not fixed: a submit from an old revision undoes the newer one (#69);
+sync overwrites a local file it did not put there (#70).
+Not tried: a real mouse, a screen reader, macOS or Windows. Reference parity
+suites not run; the binaries are not on this host.
