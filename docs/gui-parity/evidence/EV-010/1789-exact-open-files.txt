@@ -1,0 +1,31 @@
+EV-010 1789 — Fork #52 and #54 at 6f6b731
+
+Live local server, release binaries, before (85a5734) and after. Edits are
+open in a/x and b/y.
+
+revert //depot/a/...         before: reverted both, edit in b/ lost
+revert a/...                 after: reverts a/x only
+revert ... from inside a/
+revert //depot/none/...      before: reverted both
+                             after: refused, no match, both kept
+revert -c 5 //...            before: ignored the changelist, reverted both
+                             after: refused, no match, both kept
+revert '//depot/a/*'         before: matched nothing
+                             after: reverts a/x only
+revert, and revert //...     unchanged: reverts both
+reopen -c N or -t T, 2 files before: only the last file
+                             after: both
+diff with two files, or      before: only the first shown
+with none named              after: both shown
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1731 passed, 2 ignored. Server 865, client 300, egui 566.
+GPUI, 1.100.0 with ui-tests: 32 passed.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+Limits: filelog and fstat still use only the last file named, where and
+annotate only the first. From a subfolder, the client still refuses to write
+files elsewhere in the workspace, so revert there can close a file without
+restoring it. Both are separate issues. The fix is in the server. Reference
+parity suites were not run; their binaries are not on this host.

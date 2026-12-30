@@ -5008,3 +5008,4 @@ ships in both 17-entry release archives.
 | [`1786-native-depot-tree.txt`](1786-native-depot-tree.txt) | fork #45 | Bounded depot folder tree in the native window. |
 | [`1787-large-submit-reconcile.txt`](1787-large-submit-reconcile.txt) | fork #48, #49 | Large submits, and reconcile and clean without lost files. |
 | [`1788-same-name-operands.txt`](1788-same-name-operands.txt) | fork #50 | Naming one file no longer selects others with the same name. |
+| [`1789-exact-open-files.txt`](1789-exact-open-files.txt) | fork #52, #54 | revert, reopen and diff act on exactly the named files. |
