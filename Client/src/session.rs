@@ -449,6 +449,8 @@ pub struct Session<'a> {
     uploaded_bytes: u64,
     /// Change whose commit reply was sent; the commit may already be applied.
     commit_requested: Option<u32>,
+    /// The last download did not reach its place.
+    skipped: bool,
     /// The server advertised the ForceCraft download-resume extension.
     download_resume: bool,
     /// Append-only sink for a non-resumable `print -o` body. A resumable open
@@ -572,6 +574,7 @@ impl<'a> Session<'a> {
             uploaded: Vec::new(),
             uploaded_bytes: 0,
             commit_requested: None,
+            skipped: false,
             download_resume,
             print_sink: None,
             print_skip: 0,
@@ -1269,6 +1272,7 @@ impl<'a> Session<'a> {
         } else {
             None
         };
+        self.skipped = false;
         let print_open = msg.get_str("print") == Some("1");
         // A print body may target a file the user named on the command line,
         // which is not necessarily inside the workspace. Only accept the exact
@@ -1311,8 +1315,24 @@ impl<'a> Session<'a> {
         let mut bytes = 0u64;
         let mut md5 = None;
         let mut resumable = false;
-        let mut rejected = target.is_none();
-        if let Some(target_path) = target.as_ref() {
+        let changed = target.as_deref().filter(|target| {
+            // The server says what the last sync put here; anything else is
+            // local work. ponytail: a change made during the download is missed.
+            msg.get_str("haveDigest")
+                .is_some_and(|had| has_local_work(target, &[had, expected_digest.as_str()]))
+        });
+        if let Some(target) = changed {
+            let message = format!(
+                "fcc: {} has local changes and was not replaced; move it away, or use sync -f to drop them",
+                target.display()
+            );
+            self.report(&message, true);
+        }
+        let changed = changed.is_some();
+        let mut rejected = target.is_none() || changed;
+        if rejected {
+            // Nothing to prepare; the body is read and dropped.
+        } else if let Some(target_path) = target.as_ref() {
             if target_path.is_dir() {
                 rejected = true;
             } else if let Some(parent) = target_path.parent() {
@@ -1352,7 +1372,8 @@ impl<'a> Session<'a> {
         if md5.is_none() && file.is_some() {
             md5 = Some(md5::Context::new());
         }
-        if rejected {
+        self.error |= changed;
+        if rejected && !changed {
             self.error = true;
             let mut message = format!("fcc: refusing unsafe download path '{path}'");
             if self.safe_workspace_path(&path).is_none() {
@@ -1521,6 +1542,8 @@ impl<'a> Session<'a> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         if let Some(mut dl) = self.downloads.remove(&handle) {
             let ack_resolve = dl.ack_resolve;
+            // Until the file is in place.
+            self.skipped = true;
             if dl.rejected {
                 if let Some(temp) = dl.temp.take() {
                     let _ = fs::remove_file(temp);
@@ -1584,6 +1607,7 @@ impl<'a> Session<'a> {
                 };
                 match written {
                     Ok(()) => {
+                        self.skipped = false;
                         set_perms(&target, &dl.perms);
                         if let Some(mtime) = dl.mtime {
                             set_mtime(&target, mtime);
@@ -1906,6 +1930,10 @@ impl<'a> Session<'a> {
             other if other.starts_with("dm-") => other,
             _ => return Ok(()),
         };
+        let func = match msg.get_str("decline") {
+            Some("dm-SkippedFile") if std::mem::take(&mut self.skipped) => "dm-SkippedFile",
+            _ => func,
+        };
 
         let mut reply = Message::new();
         for (key, value) in &msg.fields {
@@ -2139,6 +2167,20 @@ fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
     }
     let relative = path.strip_prefix(&ancestor).ok()?;
     Some(ancestor.join(relative))
+}
+
+/// Whether a writable file is there that is none of the `known` versions.
+fn has_local_work(path: &Path, known: &[&str]) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.permissions().readonly() {
+        return false;
+    }
+    // A file that cannot be read may hold anything.
+    md5_file(path).map_or(true, |(_, digest)| {
+        !known.iter().any(|known| known.eq_ignore_ascii_case(&digest))
+    })
 }
 
 fn set_perms(path: &Path, perms: &str) {
@@ -4963,6 +5005,62 @@ mod tests {
         }
         server.join().unwrap();
         assert_eq!(fs::read(&target).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_keeps_a_file_with_local_work() {
+        let dir = temp_dir("download-local-work").canonicalize().unwrap();
+        let target = dir.join("asset.txt");
+        // What is on disk, what the server says it was, and whether it stays.
+        for (local, had, stays) in [
+            (Some("mine"), Some(md5_hex(b"old")), true),
+            (Some("mine"), Some(String::new()), true),
+            (Some("old"), Some(md5_hex(b"old")), false),
+            (Some("new"), Some(String::new()), false),
+            (None, Some(md5_hex(b"old")), false),
+            // An older server, or a forced sync.
+            (Some("mine"), None, false),
+        ] {
+            let _ = fs::remove_file(&target);
+            if let Some(text) = local {
+                fs::write(&target, text).unwrap();
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let path = target.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                greeting(&mut stream, false);
+                let mut open = open_file_message(&path, 3, &md5_hex(b"new"), false);
+                if let Some(had) = &had {
+                    open.put("haveDigest", had.as_str());
+                }
+                send_message(&mut stream, &open);
+                send_message(&mut stream, &write_file_message(b"new"));
+                send_message(&mut stream, &close_file_message());
+                let mut ack = Message::new();
+                ack.put("confirm", "dm-TookFile")
+                    .put("decline", "dm-SkippedFile")
+                    .put("func", "client-Ack");
+                send_message(&mut stream, &ack);
+                let answer = decode(&mut stream).unwrap().unwrap();
+                send_message(&mut stream, &release_message());
+                let _ = decode(&mut stream);
+                answer.func().unwrap().to_string()
+            });
+            let cfg = sync_config(port, &dir);
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session.run("user-sync", &[]).unwrap();
+            let (text, answer) = match stays {
+                true => ("mine", "dm-SkippedFile"),
+                false => ("new", "dm-TookFile"),
+            };
+            assert_eq!(fs::read_to_string(&target).unwrap(), text, "{local:?}");
+            assert_eq!(server.join().unwrap(), answer, "{local:?}");
+            assert_eq!(outcome.error, stays, "{local:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

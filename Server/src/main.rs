@@ -631,6 +631,7 @@ fn mutation_primes_targeted_files(func: &str) -> bool {
             | "dm-ForsakeFile"
             | "dm-ReleaseFile"
             | "dm-TookFile"
+            | "dm-SkippedFile"
             | "dm-IntegFile"
             | "dm-IntegFileFailed"
             | "dm-UnshelveFile"
@@ -7244,6 +7245,38 @@ fn stored_size_digest(content: &[u8], size: u64, digest: &str) -> (u64, String) 
     } else {
         (0, md5_hex(b""))
     }
+}
+
+/// The digest of what a sync of `rev` put into the workspace, so the client can
+/// tell an untouched copy from local work. Empty when nothing is known.
+fn synced_digest(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    record: &FileRecord,
+    depot: &str,
+    rev: u32,
+    charset: Charset,
+) -> String {
+    if rev == 0 {
+        return String::new();
+    }
+    let find = |record: &FileRecord| record.revisions.iter().find(|r| r.rev == rev).cloned();
+    let revision = find(record).or_else(|| {
+        hydrate_histories(state, root, &[depot.to_string()]);
+        state.read_ok().files.get(depot).and_then(find)
+    });
+    let Some(revision) = revision else {
+        return String::new();
+    };
+    if wire_binary_type(&record.head_type) || charset.is_utf8() {
+        let Revision { content, content_size, content_digest, .. } = &revision;
+        return stored_size_digest(content, *content_size, content_digest).1;
+    }
+    let body = match revision.content.is_empty() {
+        true => read_blob(root, &revision.content_id).unwrap_or_default(),
+        false => revision.content,
+    };
+    charset.encode_utf8(&body).map(|text| md5_hex(&text)).unwrap_or_default()
 }
 
 /// Fill missing size/digest metadata from the blob itself. The digest is
@@ -18848,6 +18881,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-sync" | "user-update" => {
                 let args = msg.args();
                 let force = args.iter().any(|a| *a == b"-f".as_slice());
+                let clobber = state
+                    .read_ok()
+                    .clients
+                    .get(&client)
+                    .and_then(|spec| spec_field(spec, "Options"))
+                    .is_some_and(|options| options.split_whitespace().any(|o| o == "clobber"));
                 let keep = args.iter().any(|a| *a == b"-k".as_slice());
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let quiet = args.iter().any(|a| *a == b"-q".as_slice());
@@ -19079,6 +19118,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("digest", digest.as_str())
                             .put("handle", "sync")
                             .put("func", "client-OpenFile");
+                        let had_rev = have_rev.get(&hk).copied().unwrap_or(0);
+                        if !force && !clobber {
+                            let had =
+                                synced_digest(state, root, &rec, &depot, had_rev, wire_charset);
+                            of.put("haveDigest", had);
+                        }
                         send_open_file_download(
                             &mut stream,
                             &mut deferred,
@@ -19106,6 +19151,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("func2ext", "haveRec,action")
                             .put("func2", token.as_str())
                             .put("confirm", "dm-TookFile")
+                            .put("decline", "dm-SkippedFile")
+                            .put("depotFile", depot.as_str())
+                            .put("hadRev", had_rev.to_string())
                             .put("handle", "sync")
                             .put("func", "client-Ack");
                         send(&mut stream, &ack)?;
@@ -19417,6 +19465,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("digest", digest.as_str())
                             .put("handle", "sync")
                             .put("func", "client-OpenFile");
+                        let had_rev = base_rev;
+                        if !force && !clobber {
+                            let had =
+                                synced_digest(state, root, &rec, &depot, had_rev, wire_charset);
+                            of.put("haveDigest", had);
+                        }
                         send_open_file_download(
                             &mut stream,
                             &mut deferred,
@@ -19444,6 +19498,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("func2ext", "haveRec,action")
                             .put("func2", token.as_str())
                             .put("confirm", "dm-TookFile")
+                            .put("decline", "dm-SkippedFile")
+                            .put("depotFile", depot.as_str())
+                            .put("hadRev", had_rev.to_string())
                             .put("handle", "sync")
                             .put("func", "client-Ack");
                         send(&mut stream, &ack)?;
@@ -28860,7 +28917,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let unresolved = {
-                    let st = state.write_ok();
+                    let mut st = state.write_ok();
+                    // As a sync would do: the newer revision must be resolved.
+                    for (file, head, had) in outdated_for_submit(&st, &client, &opened) {
+                        let (local, depot) = (&file.local_file, &file.depot_file);
+                        sync_keeps_opened_file(&mut st, &client, local, depot, head, had);
+                        let hk = have_key(&client, depot);
+                        st.have.insert(hk.clone(), local.clone());
+                        st.have_rev.insert(hk, head);
+                    }
                     unresolved_for_submit(&st, &client, &opened)
                 };
                 if !unresolved.is_empty() {
@@ -29535,6 +29600,28 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue 'session;
                         }
+                        // Someone may have submitted since this submit began.
+                        let opened: Vec<OpenedFile> = files
+                            .iter()
+                            .filter_map(|(_, local)| st.opened.get(&open_key(&client, local)))
+                            .cloned()
+                            .collect();
+                        if let Some((file, ..)) = outdated_for_submit(&st, &client, &opened).first()
+                        {
+                            let message = format!(
+                                "Submit failed: {} changed meanwhile; no change was committed. Submit again to resolve it.",
+                                file.depot_file
+                            );
+                            drop(st);
+                            send_message_line(
+                                &mut stream,
+                                "819997120",
+                                "%message%",
+                                &[("message", &message)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         let mut missing_history = None;
                         for (depot, _) in &files {
                             if !ensure_history_for_write(&mut st, root, depot) {
@@ -29847,7 +29934,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
             }
 
-            "dm-TookFile" => {
+            "dm-TookFile" | "dm-SkippedFile" => {
+                if msg.func() == Some("dm-SkippedFile") {
+                    // The file did not arrive, so the workspace still has what
+                    // it had before.
+                    let had = msg.get_str("hadRev").and_then(|rev| rev.parse::<u32>().ok());
+                    if let (Some(depot), Some(had)) = (msg.get_str("depotFile"), had) {
+                        let hk = have_key(&client, depot);
+                        let mut st = state.write_ok();
+                        if had == 0 {
+                            st.have.remove(&hk);
+                            st.have_rev.remove(&hk);
+                        } else if let Some(rev) = st.have_rev.get_mut(&hk) {
+                            *rev = had;
+                        }
+                    }
+                }
                 if sync_pending > 0 {
                     sync_pending -= 1;
                 }
@@ -31644,6 +31746,41 @@ fn format_resolve_merge_lines(
         stats.reference_line()
     };
     vec![format_resolve_preview(rec, binary), stats_line, action]
+}
+
+/// Open files whose depot file has a newer revision than the workspace, with
+/// that revision and the one the workspace has.
+///
+/// ponytail: an edit of a file that was never synced has no known base and is
+/// let through. Refusing it needs the base revision in the open record.
+fn outdated_for_submit(
+    st: &State,
+    client: &str,
+    opened: &[OpenedFile],
+) -> Vec<(OpenedFile, u32, u32)> {
+    opened
+        .iter()
+        .filter_map(|file| {
+            let depot = &file.depot_file;
+            // An undo brings its own content and is meant for the head.
+            if st.undo_delete.contains(depot)
+                || st.undo_content.contains_key(depot)
+                || st.undo_blobs.contains_key(depot)
+            {
+                return None;
+            }
+            let head = stored_get(&st.files, depot)?;
+            let had = st.have_rev.get(&have_key(client, depot)).copied();
+            let adds = matches!(file.action.as_str(), "add" | "move/add");
+            let changes = matches!(file.action.as_str(), "edit" | "delete" | "move/delete");
+            let old = match had {
+                Some(had) => (adds || changes) && had < head.head_rev,
+                None => adds,
+            };
+            let deleted = matches!(head.head_action.as_str(), "delete" | "move/delete");
+            (old && !(adds && deleted)).then(|| (file.clone(), head.head_rev, had.unwrap_or(0)))
+        })
+        .collect()
 }
 
 /// Unresolved records that block submitting any of the selected open files.
@@ -42107,6 +42244,92 @@ mod stream_creation_tests {
 
     /// `a/same.txt` and `b/same.txt` share a name; every spelling of the first
     /// one must leave the second alone.
+    #[test]
+    fn a_submit_never_undoes_a_newer_revision() {
+        let (root, state, ws) = case_workspace("outdated");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let hk = have_key("wsa", &depot);
+        let local = format!("{ws}/x.txt");
+        for (action, had, head, head_action, goes) in [
+            ("edit", Some(1), 1, "add", true),
+            ("edit", Some(1), 2, "edit", false),
+            ("delete", Some(1), 2, "edit", false),
+            ("add", None, 1, "add", false),
+            ("add", None, 2, "delete", true),
+            ("add", Some(1), 2, "delete", true),
+        ] {
+            let case = format!("{action} {had:?} {head} {head_action}");
+            {
+                let mut st = state.write_ok();
+                st.resolves.clear();
+                st.opened.clear();
+                st.have.remove(&hk);
+                st.have_rev.remove(&hk);
+                if let Some(had) = had {
+                    st.have.insert(hk.clone(), local.clone());
+                    st.have_rev.insert(hk.clone(), had);
+                }
+                let file = st.files.get_mut(&depot).unwrap();
+                (file.head_rev, file.head_action) = (head, head_action.to_string());
+                st.opened.open(OpenedFile {
+                    epoch: 0,
+                    depot_file: depot.clone(),
+                    action: action.to_string(),
+                    local_file: local.clone(),
+                    change: 0,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+                let opened: Vec<_> = st.opened.values().cloned().collect();
+                assert_eq!(outdated_for_submit(&st, "wsa", &opened).is_empty(), goes, "{case}");
+            }
+            if goes {
+                continue;
+            }
+            let frames = run(&root, &state, &[cwd_args("user-submit", &ws, &["-d", "x"])]);
+            assert!(format!("{frames:?}").contains("must resolve"), "{case}: {frames:?}");
+            let st = state.read_ok();
+            assert_eq!(st.opened.len(), 1, "{case}: the work stays open");
+            assert!(!st.resolves.values().next().unwrap().resolved, "{case}");
+            assert_eq!(st.have_rev.get(&hk), Some(&head), "{case}");
+            assert_eq!(st.files[&depot].head_rev, head, "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file the client did not take is not recorded as synced.
+    #[test]
+    fn a_skipped_download_restores_what_the_workspace_had() {
+        let (root, state, ws) = case_workspace("skipped");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let hk = have_key("wsa", &depot);
+        for had in [0, 1] {
+            let mut skipped = cwd_args("dm-SkippedFile", &ws, &[]);
+            skipped.put("depotFile", depot.as_str()).put("hadRev", had.to_string());
+            let sync = cwd_args("user-sync", &ws, &["-f", "//depot/x.txt"]);
+            let frames = run(&root, &state, &[sync, skipped]);
+            assert!(frames.iter().any(|f| f.get_str("decline") == Some("dm-SkippedFile")));
+            assert_eq!(state.read_ok().have_rev.get(&hk).copied(), (had > 0).then_some(had));
+            assert_eq!(state.read_ok().have.get(&hk).is_some(), had > 0);
+            state.write_ok().have_rev.insert(hk.clone(), 1);
+        }
+        // Asked for the digest only where the client has to compare.
+        state.write_ok().have_rev.remove(&hk);
+        let digest = |args: &[&str]| {
+            run(&root, &state, &[cwd_args("user-sync", &ws, args)])
+                .iter()
+                .find(|f| f.func() == Some("client-OpenFile"))
+                .and_then(|f| f.get_str("haveDigest").map(str::to_string))
+        };
+        assert_eq!(digest(&["-f", "//depot/x.txt"]), None);
+        state.write_ok().have_rev.remove(&hk);
+        assert_eq!(digest(&["//depot/x.txt"]).as_deref(), Some(""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The same folder path on two machines is two workspaces.
     #[test]
     fn two_workspaces_at_one_path_keep_their_own_opens() {
