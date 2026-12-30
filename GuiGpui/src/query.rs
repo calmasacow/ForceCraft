@@ -128,20 +128,29 @@ pub mod tests {
         ])
     }
 
+    pub type Reply = Box<dyn FnOnce(&Message, &mut TcpStream) + Send>;
+
     /// Accept one session, hand its command to `reply`, then release it.
     pub fn serve(
         reply: impl FnOnce(&Message, &mut TcpStream) + Send + 'static,
     ) -> (u16, JoinHandle<()>) {
+        serve_all(vec![Box::new(reply)])
+    }
+
+    /// The same for one session per reply.
+    pub fn serve_all(replies: Vec<Reply>) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            decode(&mut stream).unwrap().unwrap();
-            send(&mut stream, &message(&[("func", "protocol")]));
-            let command = decode(&mut stream).unwrap().unwrap();
-            reply(&command, &mut stream);
-            send(&mut stream, &message(&[("func", "release")]));
-            let _ = decode(&mut stream);
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                decode(&mut stream).unwrap().unwrap();
+                send(&mut stream, &message(&[("func", "protocol")]));
+                let command = decode(&mut stream).unwrap().unwrap();
+                reply(&command, &mut stream);
+                send(&mut stream, &message(&[("func", "release")]));
+                let _ = decode(&mut stream);
+            }
         });
         (port, server)
     }

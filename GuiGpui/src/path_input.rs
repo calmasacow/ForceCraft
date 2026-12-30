@@ -5,7 +5,7 @@ use gpui::{
     actions, canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem,
     Context, CursorStyle, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ShapedLine,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use std::ops::Range;
 
@@ -34,6 +34,10 @@ pub const CONTEXT: &str = "PathInput";
 pub const MAX_BYTES: usize = 4096;
 const CARET: Pixels = px(2.);
 
+pub fn paste_refused() -> String {
+    format!("Nothing pasted: a field holds one line of at most {MAX_BYTES} bytes")
+}
+
 #[derive(Clone)]
 pub enum PathEvent {
     Edited,
@@ -41,8 +45,8 @@ pub enum PathEvent {
 }
 
 pub struct PathInput {
-    id: &'static str,
-    label: &'static str,
+    id: SharedString,
+    label: SharedString,
     text: String,
     /// Byte offsets. The selection runs from `anchor` to the caret at `head`.
     anchor: usize,
@@ -60,14 +64,14 @@ impl EventEmitter<PathEvent> for PathInput {}
 
 impl PathInput {
     pub fn new(
-        id: &'static str,
-        label: &'static str,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
         text: String,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            id,
-            label,
+            id: id.into(),
+            label: label.into(),
             anchor: text.len(),
             head: text.len(),
             text,
@@ -77,6 +81,10 @@ impl PathInput {
             scroll: px(0.),
             focus: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    pub fn focus(&self) -> &FocusHandle {
+        &self.focus
     }
 
     pub fn text(&self) -> &str {
@@ -356,12 +364,12 @@ impl Render for PathInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (layout, input) = (cx.entity(), cx.entity());
         div()
-            .id(self.id)
-            .debug_selector(|| self.id.into())
+            .id(self.id.clone())
+            .debug_selector(|| self.id.to_string())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .role(Role::TextInput)
-            .aria_label(self.label)
+            .aria_label(self.label.clone())
             .aria_value(self.text.clone())
             .aria_keyshortcuts("Enter")
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {

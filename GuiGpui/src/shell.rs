@@ -134,24 +134,14 @@ pub fn fields(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         .child(labelled("User", user))
         .child(labelled("Workspace", workspace))
         .child(
-            div()
-                .id("find-workspaces")
-                .debug_selector(|| "find-workspaces".into())
-                .focusable()
-                .tab_stop(true)
-                .role(Role::Button)
+            button("find-workspaces", "Find", !busy)
                 .aria_label("Find workspaces of this user")
-                .flex_none()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_2()
-                .border_color(rgb(BORDER))
-                .focus_visible(|s| s.border_color(rgb(ACCENT)))
-                .when(busy, |s| s.opacity(0.5))
-                .when(!busy, |s| s.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
-                .on_click(cx.listener(|this, _, _, cx| this.discover(cx)))
-                .child("Find"),
+                .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+        )
+        .child(
+            button("edit-workspace", "Edit", !busy && browser.editor.is_none())
+                .aria_label("Create or edit this workspace")
+                .on_click(cx.listener(|this, _, window, cx| this.open_editor(window, cx))),
         )
 }
 
@@ -185,6 +175,26 @@ fn found(browser: &Browser, cx: &mut Context<Browser>) -> Vec<Stateful<Div>> {
                 .child(div().truncate().child(name.clone()))
         })
         .collect()
+}
+
+pub fn button(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_2()
+        .border_color(rgb(BORDER))
+        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+        .when(!enabled, |s| s.opacity(0.5))
+        .when(enabled, |s| s.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+        .child(label)
 }
 
 pub fn labelled(label: &'static str, field: &Entity<PathInput>) -> Div {

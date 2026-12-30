@@ -5,6 +5,7 @@
 //! Connection settings come from the same environment and settings files as
 //! `fcc`. Nothing is sent until the user asks for a listing.
 
+mod editor;
 mod history;
 mod path_input;
 mod query;
@@ -65,6 +66,8 @@ struct Browser {
     fields: Fields,
     /// Workspaces the server reported for one server and user.
     found: Option<Found>,
+    /// Takes the place of the file list while it is open.
+    editor: Option<editor::Editor>,
     /// Connections to switch between: the first one, each remembered one and
     /// each that answered.
     known: Vec<Connection>,
@@ -119,6 +122,7 @@ impl Browser {
             proxy,
             fields,
             found: None,
+            editor: None,
             known: vec![first],
             remembered: Vec::new(),
             history: PathBuf::new(),
@@ -160,13 +164,12 @@ impl Browser {
     }
 
     fn field_event(&mut self, event: &PathEvent, changed: &'static str, cx: &mut Context<Self>) {
+        if self.writing() {
+            return;
+        }
         self.failed = matches!(event, PathEvent::PasteRefused);
         self.status = match event {
-            PathEvent::PasteRefused => format!(
-                "Nothing pasted: a field holds one line of at most {} bytes",
-                path_input::MAX_BYTES
-            )
-            .into(),
+            PathEvent::PasteRefused => path_input::paste_refused().into(),
             PathEvent::Edited => {
                 if let Some(token) = &self.running {
                     token.cancel();
@@ -220,9 +223,23 @@ impl Browser {
         cx.notify();
     }
 
+    /// Takes the worker slot, which the caller has found free.
+    fn occupy(&mut self, status: &'static str, cx: &mut Context<Self>) -> CancelToken {
+        let cancel = CancelToken::new();
+        self.running = Some(cancel.clone());
+        self.stale = None;
+        self.failed = false;
+        self.status = status.into();
+        cx.notify();
+        cancel
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
+        }
+        if self.editor.is_some() {
+            return self.refuse("Save or close the workspace first".into(), cx);
         }
         let cfg = match self.fields.read(cx).config(&self.cfg) {
             Ok(cfg) => cfg,
@@ -232,14 +249,10 @@ impl Browser {
             let reason = "Enter a depot path that starts with //, such as //depot/...";
             return self.refuse(reason.into(), cx);
         };
-        let cancel = CancelToken::new();
-        self.running = Some(cancel.clone());
-        self.stale = None;
+        let cancel = self.occupy("Loading…", cx);
         self.source = Connection::of(&cfg);
         self.listed = path.clone();
         self.listing = Listing::default();
-        self.failed = false;
-        self.status = "Loading…".into();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let proxy = self.proxy.clone();
         let work =
@@ -250,7 +263,6 @@ impl Browser {
             let _ = this.update(cx, |this, cx| this.finish(result, cx));
         })
         .detach();
-        cx.notify();
     }
 
     /// Asks the server for the workspaces of the user in the fields.
@@ -269,12 +281,8 @@ impl Browser {
             Ok(cfg) => cfg,
             Err(reason) => return self.refuse(reason, cx),
         };
-        let cancel = CancelToken::new();
-        self.running = Some(cancel.clone());
-        self.stale = None;
+        let cancel = self.occupy("Looking for workspaces…", cx);
         self.found = None;
-        self.failed = false;
-        self.status = "Looking for workspaces…".into();
         let proxy = self.proxy.clone();
         let work = cx.background_spawn(async move {
             forcecraft_client::query::workspaces(&cfg, &cancel, proxy.as_ref())
@@ -539,8 +547,12 @@ impl Render for Browser {
                             .flex_1()
                             .min_w_0()
                             .child(shell::fields(self, cx).px_4().py_3().bg(rgb(PANEL)))
-                            .child(self.header(cx))
-                            .child(self.table(cx)),
+                            .map(|s| match &self.editor {
+                                Some(editor) => {
+                                    s.child(editor::render(editor, self.running.is_some(), cx))
+                                }
+                                None => s.child(self.header(cx)).child(self.table(cx)),
+                            }),
                     ),
             )
             .child(
@@ -612,12 +624,19 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| {
+            let browser = cx.new(|cx| {
                 let mut browser = Browser::new(cfg, proxy, path, window, cx);
                 browser.history = history;
                 browser.sync_history(None, cx);
                 browser
-            })
+            });
+            let asked = browser.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                asked
+                    .update(cx, |browser, cx| browser.may_close(cx))
+                    .unwrap_or(true)
+            });
+            browser
         })
         .detach_and_log_err(cx);
         cx.activate(true);
@@ -631,8 +650,8 @@ mod tests {
     use query::tests::{file, send, serve, test_config};
 
     /// From a new window: past the one connection, its history button, its
-    /// three fields and the workspace search.
-    const TO_PATH: &str = "tab tab tab tab tab tab tab";
+    /// three fields, the workspace search and its editor.
+    const TO_PATH: &str = "tab tab tab tab tab tab tab tab";
 
     #[gpui::test]
     fn a_click_loads_and_only_visible_rows_are_built(cx: &mut TestAppContext) {
@@ -899,6 +918,133 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |this, _| assert!(this.found.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_workspace_is_edited_and_only_deleted_when_confirmed(cx: &mut TestAppContext) {
+        use forcecraft_client::protocol::decode;
+        use query::tests::message;
+        const STORED: &str = "Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t/old\n\n\
+            View:\n\t//depot/... //ws/...\n";
+        let form = |stream: &mut std::net::TcpStream| {
+            send(
+                stream,
+                &message(&[("data", STORED), ("func", "client-OutputData")]),
+            );
+        };
+        let said = |stream: &mut std::net::TcpStream, code: &str, text: &str| {
+            let fields = [("code0", code), ("fmt0", text), ("func", "client-Message")];
+            send(stream, &message(&fields));
+        };
+        let (port, server) = query::tests::serve_all(vec![
+            Box::new(move |_, stream| form(stream)),
+            // Saving reads again first, then sends the form.
+            Box::new(move |_, stream| form(stream)),
+            Box::new(move |command, stream| {
+                assert_eq!(command.args(), [&b"-i"[..]]);
+                let ask = [
+                    ("confirm", "dm-UpdateClientSpec"),
+                    ("func", "client-InputData"),
+                ];
+                send(stream, &message(&ask));
+                let sent = decode(stream).unwrap().unwrap();
+                let text = sent.get_str("data").unwrap();
+                assert!(text.contains("Root:\t/new\n"), "{text}");
+                assert!(text.contains("\t//depot/x/... //ws/x/...\n"), "{text}");
+                said(stream, "805705769", "Not yours.");
+            }),
+            Box::new(move |command, stream| {
+                assert_eq!(command.args(), [&b"-d"[..], b"ws"]);
+                said(stream, "301996260", "Client ws deleted.");
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            (cfg.user, cfg.client) = ("ann".into(), "ws".into());
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).expect(id).center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        view.update(cx, |this, cx| {
+            this.found = Some(Found {
+                server: Connection::of(&this.cfg).server,
+                user: "ann".into(),
+                names: vec!["other".into(), "ws".into()],
+            });
+            cx.notify();
+        });
+        click("edit-workspace", cx);
+        // The root has the focus.
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("/new");
+        click("add-mapping", cx);
+        cx.simulate_input("//depot/x/... //ws/x/...");
+
+        // Neither leaving nor listing files drops the changes unasked.
+        cx.simulate_keystrokes("ctrl-r");
+        click("close-workspace", cx);
+        view.read_with(cx, |this, _| assert!(this.editor.is_some()));
+
+        view.update(cx, |this, cx| {
+            this.editor.as_mut().unwrap().armed = None;
+            assert!(!this.may_close(cx) && this.may_close(cx));
+        });
+
+        click("save-workspace", cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Not yours.");
+            assert!(this.failed && this.running.is_none());
+            assert!(this.editor.as_ref().unwrap().changed);
+        });
+
+        // An edit between the two presses takes the question back.
+        click("delete-workspace", cx);
+        click("root", cx);
+        cx.simulate_input("x");
+        click("delete-workspace", cx);
+        view.read_with(cx, |this, _| assert!(this.running.is_none()));
+        click("delete-workspace", cx);
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Client ws deleted.");
+            assert!(this.editor.is_none() && !this.failed);
+            assert_eq!(this.found.as_ref().unwrap().names, ["other"]);
+        });
+    }
+
+    #[gpui::test]
+    fn an_edit_elsewhere_does_not_cut_off_a_write(cx: &mut TestAppContext) {
+        let (port, server) = serve(|_, stream| {
+            let new = "Client:\tws\n\nRoot:\t/tmp\n";
+            let fields = [("data", new), ("func", "client-OutputData")];
+            send(stream, &query::tests::message(&fields));
+        });
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        view.update_in(cx, |this, window, cx| this.open_editor(window, cx));
+        cx.run_until_parked();
+        server.join().unwrap();
+        // A new workspace cannot be deleted, and needs a root before saving.
+        assert!(cx.debug_bounds("delete-workspace").is_none());
+        view.update_in(cx, |this, window, cx| {
+            this.save_workspace(window, cx);
+            assert!(this.writing());
+            let user = this.fields.user.clone();
+            user.update(cx, |user, cx| user.set_text("bob", window, cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.status.starts_with("Root:"), "{}", this.status);
+            assert!(!this.writing() && this.editor.is_some());
+        });
     }
 
     #[gpui::test]
