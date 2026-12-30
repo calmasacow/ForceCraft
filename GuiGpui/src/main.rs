@@ -7,6 +7,7 @@
 
 mod path_input;
 mod query;
+mod shell;
 
 use forcecraft_client::net::{CancelToken, CANCELLED};
 use forcecraft_client::session::Config;
@@ -17,6 +18,7 @@ use gpui::{
 };
 use path_input::{PathEvent, PathInput};
 use query::{Listing, Row};
+use shell::{Connection, Fields};
 use std::ops::Range;
 
 actions!(
@@ -45,9 +47,16 @@ const ERROR: u32 = 0xff9b8f;
 const SELECTION: u32 = 0x2f5578;
 
 const PATH_CHANGED: &str = "Path changed. Press Enter to load it.";
+const CONNECTION_CHANGED: &str = "Connection changed. Press Ctrl+R to load its files.";
 
 struct Browser {
+    /// Startup settings. `fields` decides the server, user and workspace.
     cfg: Config,
+    fields: Fields,
+    /// Connections to switch between: the first one and each that answered.
+    known: Vec<Connection>,
+    /// The connection `listing` was requested from.
+    source: Connection,
     path: Entity<PathInput>,
     /// The path `listing` was requested for; the editor may have moved on.
     listed: String,
@@ -57,8 +66,8 @@ struct Browser {
     /// Set while the single worker is alive. A cancelled worker keeps the slot
     /// until it returns, so repeated clicks can never pile up threads.
     running: Option<CancelToken>,
-    /// The path was edited under the worker, so its result is not wanted.
-    stale: bool,
+    /// Set when an edit under the worker made its result unwanted; says why.
+    stale: Option<&'static str>,
     visible: Range<usize>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -76,17 +85,22 @@ impl Browser {
     fn new(cfg: Config, path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let path = cx.new(|cx| PathInput::new(path, cx));
+        let first = Connection::of(&cfg);
+        let fields = Fields::new(first.clone(), cx);
+        let path = cx.new(|cx| PathInput::new("path", "Depot path", path, cx));
         cx.subscribe(&path, Self::path_event).detach();
         Self {
             cfg,
+            fields,
+            known: vec![first],
+            source: Connection::default(),
             path,
             listed: String::new(),
             listing: Listing::default(),
             status: "Not loaded".into(),
             failed: false,
             running: None,
-            stale: false,
+            stale: None,
             visible: 0..0,
             scroll: UniformListScrollHandle::new(),
             focus,
@@ -94,21 +108,48 @@ impl Browser {
     }
 
     fn path_event(&mut self, _: Entity<PathInput>, event: &PathEvent, cx: &mut Context<Self>) {
+        self.field_event(event, PATH_CHANGED, cx);
+    }
+
+    fn connection_event(
+        &mut self,
+        _: Entity<PathInput>,
+        event: &PathEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, PathEvent::Edited) {
+            // Rows of one identity must never show under another.
+            self.listing = Listing::default();
+        }
+        self.field_event(event, CONNECTION_CHANGED, cx);
+    }
+
+    fn field_event(&mut self, event: &PathEvent, changed: &'static str, cx: &mut Context<Self>) {
         self.failed = matches!(event, PathEvent::PasteRefused);
         self.status = match event {
             PathEvent::PasteRefused => format!(
-                "Nothing pasted: a path is one line of at most {} bytes",
+                "Nothing pasted: a field holds one line of at most {} bytes",
                 path_input::MAX_BYTES
             )
             .into(),
             PathEvent::Edited => {
                 if let Some(token) = &self.running {
                     token.cancel();
-                    self.stale = true;
+                    self.stale = Some(changed);
                 }
-                PATH_CHANGED.into()
+                changed.into()
             }
         };
+        cx.notify();
+    }
+
+    fn switch(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.write(&self.known[ix], window, cx);
+    }
+
+    fn refuse(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.failed = true;
+        self.status = reason.into();
         cx.notify();
     }
 
@@ -116,21 +157,23 @@ impl Browser {
         if self.running.is_some() {
             return;
         }
+        let cfg = match self.fields.read(cx).config(&self.cfg) {
+            Ok(cfg) => cfg,
+            Err(reason) => return self.refuse(reason, cx),
+        };
         let Ok(path) = query::depot_path(self.path.read(cx).text()) else {
-            self.failed = true;
-            self.status = "Enter a depot path that starts with //, such as //depot/...".into();
-            cx.notify();
-            return;
+            let reason = "Enter a depot path that starts with //, such as //depot/...";
+            return self.refuse(reason.into(), cx);
         };
         let cancel = CancelToken::new();
         self.running = Some(cancel.clone());
-        self.stale = false;
+        self.stale = None;
+        self.source = Connection::of(&cfg);
         self.listed = path.clone();
         self.listing = Listing::default();
         self.failed = false;
         self.status = "Loading…".into();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        let cfg = self.cfg.clone();
         let work = cx.background_spawn(async move { query::list(&cfg, &path, &cancel) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -152,9 +195,9 @@ impl Browser {
     fn finish(&mut self, result: Result<Listing, String>, cx: &mut Context<Self>) {
         self.running = None;
         // The worker may have succeeded just before the edit cancelled it.
-        if std::mem::take(&mut self.stale) {
+        if let Some(changed) = self.stale.take() {
             self.failed = false;
-            self.status = PATH_CHANGED.into();
+            self.status = changed.into();
             cx.notify();
             return;
         }
@@ -169,6 +212,9 @@ impl Browser {
                 }
                 .into();
                 self.listing = listing;
+                if !self.known.contains(&self.source) {
+                    self.known.push(self.source.clone());
+                }
             }
             Err(error) => {
                 self.failed = error != CANCELLED;
@@ -193,28 +239,14 @@ impl Browser {
         };
         div()
             .flex()
-            .items_center()
+            .items_end()
             .gap_4()
             .px_4()
-            .py_3()
+            .pb_3()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(
-                div().flex_1().min_w_0().child(self.path.clone()).child(
-                    div()
-                        .truncate()
-                        .pt_1()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child(format!(
-                            "{} on {} · {}",
-                            self.cfg.user,
-                            self.cfg.addr.key(),
-                            self.cfg.client
-                        )),
-                ),
-            )
+            .child(shell::labelled("Depot path", &self.path))
             .child(
                 div()
                     .id("load")
@@ -346,7 +378,7 @@ impl Render for Browser {
         div()
             .id("browser")
             .role(Role::Application)
-            .aria_label("ForceCraft depot files")
+            .aria_label("ForceCraft depot browser")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Load, _, cx| this.load(cx)))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
@@ -369,8 +401,23 @@ impl Render for Browser {
             .size_full()
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
-            .child(self.header(cx))
-            .child(self.table(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(shell::sidebar(&self.known, &self.fields.read(cx), cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.fields.render().px_4().py_3().bg(rgb(PANEL)))
+                            .child(self.header(cx))
+                            .child(self.table(cx)),
+                    ),
+            )
             .child(
                 div()
                     .id("status")
@@ -412,7 +459,8 @@ fn startup() -> Result<(Config, String), String> {
     }
     let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
     let settings = forcecraft_client::config::load_settings(&cwd);
-    Ok((query::connection(&settings)?, path))
+    let cfg = query::connection(&settings)?;
+    Ok((Connection::of(&cfg).config(&cfg)?, path))
 }
 
 fn main() {
@@ -429,7 +477,7 @@ fn main() {
                 size(px(1000.), px(680.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(640.), px(320.))),
+            window_min_size: Some(size(px(860.), px(400.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("ForceCraft (GPUI preview)".into()),
                 ..Default::default()
@@ -450,6 +498,9 @@ mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext};
     use query::tests::{file, send, serve, test_config};
+
+    /// From a new window: past the one connection and its three fields.
+    const TO_PATH: &str = "tab tab tab tab tab";
 
     #[gpui::test]
     fn a_click_loads_and_only_visible_rows_are_built(cx: &mut TestAppContext) {
@@ -518,7 +569,8 @@ mod tests {
             Browser::new(test_config(port), "//...".into(), window, cx)
         });
         cx.simulate_accessibility_activation();
-        cx.simulate_keystrokes("tab ctrl-a");
+        cx.simulate_keystrokes(TO_PATH);
+        cx.simulate_keystrokes("ctrl-a");
         cx.simulate_input("main/...");
         let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
         for part in ["Depot path", "main/..."] {
@@ -564,7 +616,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             Browser::new(test_config(port), "//...".into(), window, cx)
         });
-        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes(TO_PATH);
         // A worker that finished, but whose result has not been delivered yet.
         view.update(cx, |this, _| this.running = Some(CancelToken::new()));
         // Moving the caret is not an edit.
@@ -591,5 +643,107 @@ mod tests {
         cx.run_until_parked();
         server.join().unwrap();
         view.read_with(cx, |this, _| assert_eq!(this.status, "1 file"));
+    }
+
+    #[gpui::test]
+    fn connections_are_edited_and_switched_without_mixing_rows(cx: &mut TestAppContext) {
+        let reply = |user: &'static str, workspace: &'static str, ix| {
+            serve(move |command, stream| {
+                assert_eq!(command.get_str("user"), Some(user));
+                assert_eq!(command.get_str("client"), Some(workspace));
+                send(stream, &file(ix));
+            })
+        };
+        let (first, first_server) = reply("ann", "ann-dev", 1);
+        let (second, second_server) = reply("bob", "bob-dev", 2);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(first);
+            (cfg.user, cfg.client) = ("ann".into(), "ann-dev".into());
+            Browser::new(cfg, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        first_server.join().unwrap();
+        assert!(cx.debug_bounds("row-0").is_some());
+
+        // The first edited character already drops the rows of the old identity.
+        cx.simulate_keystrokes("tab tab end x");
+        assert!(cx.debug_bounds("row-0").is_none());
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, CONNECTION_CHANGED);
+            assert!(this.running.is_none() && this.listing.rows.is_empty());
+        });
+        // Refused without a connection, and the message names the field.
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.running.is_none(), "{}", this.status);
+        });
+
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(&format!("127.0.0.1:{second}"));
+        cx.simulate_keystrokes("tab ctrl-a");
+        cx.simulate_input("bob");
+        cx.simulate_keystrokes("tab ctrl-a");
+        cx.simulate_input("bad name");
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.running.is_none());
+            assert!(this.status.starts_with("Workspace:"), "{}", this.status);
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("bob-dev");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        second_server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.listing.rows[0].path, "//depot/2.txt");
+            assert_eq!(this.known.len(), 2);
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        for part in ["Switch to workspace ann-dev, ann on", "Server", "bob-dev"] {
+            assert!(tree.contains(part), "{part} missing from {tree}");
+        }
+
+        // Choosing the current connection keeps its rows; another clears them.
+        let click = |ix: &'static str, cx: &mut gpui::VisualTestContext| {
+            let item = cx.debug_bounds(ix).unwrap().center();
+            cx.simulate_click(item, Modifiers::default());
+        };
+        click("connection-1", cx);
+        assert!(cx.debug_bounds("row-0").is_some());
+        click("connection-0", cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.fields.read(cx), this.known[0]);
+            assert_eq!(this.status, CONNECTION_CHANGED);
+            // Nothing is requested until the user asks.
+            assert!(this.running.is_none() && this.listing.rows.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn switching_drops_a_late_result(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (view, cx) = cx
+            .add_window_view(|window, cx| Browser::new(test_config(1), "//...".into(), window, cx));
+        view.update_in(cx, |this, window, cx| {
+            let mut other = this.known[0].clone();
+            other.workspace = "other".into();
+            this.known.push(other);
+            this.source = this.known[0].clone();
+            this.running = Some(CancelToken::new());
+            this.switch(1, window, cx);
+        });
+        view.update(cx, |this, cx| {
+            assert!(this.running.as_ref().unwrap().is_cancelled());
+            let late = Listing {
+                truncated: true,
+                ..Listing::default()
+            };
+            this.finish(Ok(late), cx);
+            assert_eq!(this.status, CONNECTION_CHANGED);
+            assert!(this.running.is_none() && !this.listing.truncated);
+        });
     }
 }
