@@ -1,21 +1,22 @@
 # Native desktop migration
 
-## Fork baseline at 4640ac2
+## Fork baseline at 88cbc44
 
 The shipping client remains egui. The opt-in GPUI browser supports explicit
-read-only listings, editing depot paths and switching session identities.
-Workspace names are typed. Proxy negotiation cancellation works in the shared
-client. The preview still rejects proxy settings. See
+read-only listings, editing depot paths and switching session identities. It
+sends every query through the configured proxy, finds the user's workspaces by
+bounded query and remembers connections only on request. Creating, editing and
+deleting workspaces is not available there yet. See the
 [window checks](../gui-parity/evidence/EV-010/1782-connection-shell.txt)
-and [combined checks](../gui-parity/evidence/EV-010/1783-shared-connection.txt).
+and [combined checks](../gui-parity/evidence/EV-010/1784-native-proxy-discovery.txt).
 Neither window mapping nor interaction tests establish visual parity.
 
 ## Ownership and dependencies
 
 At this baseline Gui/src/main.rs:22606 owns the application state and
 presentation. Client/src/main.rs:228 resolves CLI policy. Client/src/session.rs:426
-owns command and transfer state. GuiGpui/src/main.rs:52 owns the browser and
-GuiGpui/src/query.rs:120 drives the bounded listing. Keep the protocol and
+owns command and transfer state. GuiGpui/src/main.rs:60 owns the browser and
+Client/src/query.rs:91 drives the bounded listing. Keep the protocol and
 storage implementations intact. Extract one tested operation at a time.
 
 ~~~mermaid
