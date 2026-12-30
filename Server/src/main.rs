@@ -19718,19 +19718,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let explicit_type = flag_value(&args, "-t");
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
-                let mut files = Vec::new();
-                let mut i = 0;
-                while i < args.len() {
-                    let a = String::from_utf8_lossy(args[i]).into_owned();
-                    if a == "-t" {
-                        i += 2;
-                        continue;
+                let files = file_operands(&args, &["-t", "-c"]);
+                let change = match open_change(&state.read_ok(), &args, &user, &client) {
+                    Ok(change) => change,
+                    Err(number) => {
+                        refuse_change(&mut stream, &number, &user)?;
+                        continue 'session;
                     }
-                    if !a.starts_with('-') {
-                        files.push(a);
-                    }
-                    i += 1;
-                }
+                };
                 opening = 0;
                 for arg in files {
                     let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
@@ -19876,7 +19871,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 depot_file: depot.clone(),
                                 action: "add".to_string(),
                                 local_file: local.clone(),
-                                change: 0,
+                                change: change.unwrap_or(0),
                                 locked: exclusive,
                                 client: client.clone(),
                                 file_type: filetype.clone(),
@@ -19934,19 +19929,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     None => String::new(),
                 };
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
-                let mut files = Vec::new();
-                let mut ai = 0;
-                while ai < args.len() {
-                    let a = String::from_utf8_lossy(args[ai]).into_owned();
-                    if a == "-t" {
-                        ai += 2;
-                        continue;
+                let files = file_operands(&args, &["-t", "-c"]);
+                let change = match open_change(&state.read_ok(), &args, &user, &client) {
+                    Ok(change) => change,
+                    Err(number) => {
+                        refuse_change(&mut stream, &number, &user)?;
+                        continue 'session;
                     }
-                    if !a.starts_with('-') {
-                        files.push(a);
-                    }
-                    ai += 1;
-                }
+                };
                 opening = 0;
                 for arg in files {
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
@@ -19983,6 +19973,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 let had = state.read_ok().opened.get(&open_key(&client, &local)).cloned();
+                // An open file keeps its changelist; say so when asked for another.
+                let elsewhere = had.as_ref().filter(|open| change.is_some_and(|n| n != open.change));
+                if let Some(open) = elsewhere {
+                    let place = match open.change {
+                        0 => "the default changelist".to_string(),
+                        n => format!("change {n}"),
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "318773544",
+                        "%depotFile% - stays in %place%; use reopen -c to move it",
+                        &[("depotFile", &depot), ("place", &place)],
+                    )?;
+                }
                 // Another action would forget that the file is new or moved.
                 let kept = had.as_ref().map(|open| open.action.as_str()).filter(|had| {
                     !matches!(*had, "edit" | "delete")
@@ -20076,7 +20080,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 depot_file: depot.clone(),
                                 action: action.to_string(),
                                 local_file: local.clone(),
-                                change: had.as_ref().map_or(0, |open| open.change),
+                                change: had.as_ref().map_or(change.unwrap_or(0), |open| open.change),
                                 locked: exclusive || had.as_ref().is_some_and(|open| open.locked),
                                 client: client.clone(),
                                 file_type: effective_type.clone(),
@@ -20135,23 +20139,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 let (from, to) = (&request.from, &request.to);
                 let change_number = request.change.unwrap_or(0);
-                if let Some(n) = request.change {
-                    let valid = {
-                        let st = state.write_ok();
-                        st.changes.get(&n).map_or(false, |c| {
-                            c.user == user && (c.client.is_empty() || c.client == client)
-                        })
-                    };
-                    if !valid {
-                        send_message_line(
-                            &mut stream,
-                            "805379467",
-                            "Change %change% does not exist or is not owned by %user%.",
-                            &[("change", &n.to_string()), ("user", &user)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    }
+                if !takes_open_files(&state.read_ok(), change_number, &user, &client) {
+                    refuse_change(&mut stream, &change_number.to_string(), &user)?;
+                    continue 'session;
                 }
                 let mut from_depot = depot_for(&cwd, from);
                 let to_depot = depot_for(&cwd, to);
@@ -21166,8 +21156,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-merge" => {
                 let args = msg.args();
-                let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let change = match open_change(&state.read_ok(), &args, &user, &client) {
+                    Ok(change) => change,
+                    Err(number) => {
+                        refuse_change(&mut stream, &number, &user)?;
+                        continue 'session;
+                    }
+                };
+                let mut files = file_operands(&args, &["-c"]).into_iter();
+                let from = files.next().unwrap_or_default();
+                let to = files.next().unwrap_or_default();
                 let from_depot = depot_for(&cwd, &from);
                 let to_depot = depot_for(&cwd, &to);
                 let local = local_for(&cwd, &to);
@@ -21254,7 +21252,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             depot_file: to_depot.clone(),
                             action: "branch".to_string(),
                             local_file: local,
-                            change: 0,
+                            change: change.unwrap_or(0),
                             locked: merge_exclusive,
                             client: client.clone(),
                             file_type: merge_type,
@@ -22738,27 +22736,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-integrate" | "user-copy" => {
                 let args = msg.args();
-                let raw: Vec<String> = args
-                    .iter()
-                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .collect();
+                let change = match open_change(&state.read_ok(), &args, &user, &client) {
+                    Ok(change) => change,
+                    Err(number) => {
+                        refuse_change(&mut stream, &number, &user)?;
+                        continue 'session;
+                    }
+                };
                 let branch_name = flag_value(&msg.args(), "-b").unwrap_or_default();
-                let mut positional: Vec<String> = Vec::new();
-                let mut skip_next = false;
-                for arg in &raw {
-                    if skip_next {
-                        skip_next = false;
-                        continue;
-                    }
-                    if arg == "-b" {
-                        skip_next = true;
-                        continue;
-                    }
-                    if arg.starts_with('-') {
-                        continue;
-                    }
-                    positional.push(arg.clone());
-                }
+                let positional = file_operands(&args, &["-b", "-c"]);
                 let (from_depot, to_depot, to) = if branch_name.is_empty() {
                     let from = positional.first().cloned().unwrap_or_default();
                     let to = positional.get(1).cloned().unwrap_or_default();
@@ -23030,7 +23016,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     depot_file: to_depot.clone(),
                                     action: "branch".to_string(),
                                     local_file: local.clone(),
-                                    change: 0,
+                                    change: change.unwrap_or(0),
                                     locked: exclusive,
                                     client: client.clone(),
                                     file_type: effective_type.clone(),
@@ -38906,6 +38892,56 @@ fn reopen_change_token(token: &str) -> Option<u32> {
     }
 }
 
+/// Whether `user` may open files of `client` in this changelist.
+fn takes_open_files(st: &State, change: u32, user: &str, client: &str) -> bool {
+    change == 0
+        || st.changes.get(&change).is_some_and(|rec| {
+            rec.user == user
+                && (rec.client.is_empty() || rec.client == client)
+                && matches!(rec.status.as_str(), "pending" | "shelved")
+        })
+}
+
+/// The changelist `-c` names, if there is one. The error is what it named when
+/// no file can be opened there.
+fn open_change(
+    st: &State,
+    args: &[&[u8]],
+    user: &str,
+    client: &str,
+) -> Result<Option<u32>, String> {
+    let mut args = args.iter().map(|arg| String::from_utf8_lossy(arg));
+    let number = loop {
+        match args.next().as_deref() {
+            None => return Ok(None),
+            Some("-t" | "-b") => drop(args.next()),
+            Some("-c") => break args.next().unwrap_or_default().into_owned(),
+            Some(arg) => {
+                if let Some(number) = arg.strip_prefix("-c") {
+                    break number.to_string();
+                }
+            }
+        }
+    };
+    match reopen_change_token(&number) {
+        Some(change) if takes_open_files(st, change, user, client) => Ok(Some(change)),
+        _ => Err(number),
+    }
+}
+
+/// Answers a command whose changelist cannot take files.
+fn refuse_change(stream: &mut impl Write, number: &str, user: &str) -> std::io::Result<()> {
+    let (text, args) = match number {
+        "" => ("Option -c needs a changelist number.", vec![]),
+        _ => (
+            "Change %change% does not exist or is not owned by %user%.",
+            vec![("change", number), ("user", user)],
+        ),
+    };
+    send_message_line(stream, "805379467", text, &args)?;
+    send_release(stream)
+}
+
 /// The operands and options of `move`/`rename`. Options that consume a
 /// separate value (`-c`, `-t`) and the `--parallel=N` form are skipped so a
 /// changelist number or filetype is never mistaken for a path.
@@ -42621,6 +42657,10 @@ mod stream_creation_tests {
 
     #[test]
     fn listings_answer_for_every_named_file_with_one_release() {
+        // Other tests switch the metadata store on for the whole process.
+        let _env = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let (root, state, ws) = case_workspace("many-operands");
         state.write_ok().case_insensitive = false;
         for depot in ["//depot/x", "//depot/y"] {
@@ -43098,6 +43138,69 @@ mod stream_creation_tests {
         // Nobody answers for a refused file.
         let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["x"])]);
         assert_eq!(frames.iter().filter(|f| f.func() == Some("release")).count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_open_in_the_changelist_that_was_named() {
+        let (root, state, ws) = case_workspace("open-change");
+        for name in ["a", "b", "d", "m"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+        }
+        for (number, user, client, status) in [
+            (7, "alice", "wsa", "pending"),
+            (8, "alice", "wsa", "submitted"),
+            (9, "bob", "wsa", "pending"),
+            (10, "alice", "other", "pending"),
+        ] {
+            let mut st = state.write_ok();
+            let rec = serde_json::json!({
+                "number": number, "user": user, "client": client, "status": status,
+                "time": 0, "description": "", "files": [],
+            });
+            let rec = serde_json::from_value(rec).unwrap();
+            st.changes.insert(number, rec);
+        }
+        let open = |func: &str, args: &[&str]| {
+            let frames = run(&root, &state, &[cwd_args(func, &ws, args)]);
+            let mut now: Vec<(String, u32)> = Vec::new();
+            for open in state.read_ok().opened.values() {
+                now.push((open.depot_file.clone(), open.change));
+            }
+            now.sort();
+            let said: Vec<_> = frames.iter().filter_map(|f| f.get_str("fmt0")).map(String::from).collect();
+            (now, said)
+        };
+        // Nothing opens in a changelist that cannot take it.
+        for bad in ["8", "9", "10", "11", "x"] {
+            for (func, names) in [
+                ("user-add", &["n"][..]),
+                ("user-edit", &["a"]),
+                ("user-delete", &["a"]),
+                ("user-integrate", &["//depot/a", "//depot/n"]),
+                ("user-copy", &["//depot/a", "//depot/n"]),
+                ("user-merge", &["//depot/a", "//depot/n"]),
+            ] {
+                let (now, said) = open(func, &[&["-c", bad], names].concat());
+                assert!(now.is_empty() && said.len() == 1, "{func} {bad}: {now:?} {said:?}");
+                assert!(said[0].contains("does not exist or is not owned"), "{said:?}");
+            }
+        }
+        assert!(open("user-edit", &["-c"]).1[0].contains("needs a changelist number"));
+        assert!(open("user-move", &["-c", "8", "a", "z"]).0.is_empty());
+
+        let at = |name: &str, change| (format!("//depot/{name}"), change);
+        assert_eq!(open("user-edit", &["-c", "7", "a"]).0, [at("a", 7)]);
+        assert_eq!(open("user-delete", &["-c7", "b"]).0, [at("a", 7), at("b", 7)]);
+        // An open file stays where it is, and the answer says so.
+        let (now, said) = open("user-edit", &["-c", "default", "a", "d"]);
+        assert_eq!(now, [at("a", 7), at("b", 7), at("d", 0)]);
+        assert_eq!(said.iter().filter(|text| text.contains("stays in")).count(), 1);
+        state.write_ok().opened.clear();
+        assert_eq!(open("user-add", &["-t", "text", "-c", "7", "n"]).0, [at("n", 7)]);
+        assert_eq!(open("user-integrate", &["-c", "7", "//depot/a", "//depot/o"]).0, [at("n", 7), at("o", 7)]);
+        state.write_ok().opened.clear();
+        assert_eq!(open("user-merge", &["-c", "7", "//depot/a", "//depot/o"]).0, [at("o", 7)]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

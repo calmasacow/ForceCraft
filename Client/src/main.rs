@@ -2713,7 +2713,7 @@ fn filter_add_arguments(
             }
             break;
         }
-        if arg == "-t" {
+        if arg == "-t" || arg == "-c" {
             out.push(arg.clone());
             if let Some(value) = args.get(index + 1) {
                 out.push(value.clone());
@@ -3946,20 +3946,20 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "add",
         summary: "open new files for add",
-        usage: "add [-n] [-t TYPE] [--] FILE ...",
-        detail: "Stages workspace files as pending adds. `-n` previews the opens without recording them. `-t` sets the base type and modifiers after validation. Paths matched by an ignore rule are skipped with a notice.",
+        usage: "add [-c CHANGE] [-n] [-t TYPE] [--] FILE ...",
+        detail: "Stages workspace files as pending adds. `-c` puts them into one of your pending changelists. `-n` previews the opens without recording them. `-t` sets the base type and modifiers after validation. Paths matched by an ignore rule are skipped with a notice.",
     },
     CommandDoc {
         topic: "edit",
         summary: "open existing files for edit",
-        usage: "edit [-n] [-t TYPE] FILE ...",
-        detail: "Stages existing files for edit. `-n` previews the opens. `-t` requests a new filetype; the server refuses a type that conflicts with an exclusive open.",
+        usage: "edit [-c CHANGE] [-n] [-t TYPE] FILE ...",
+        detail: "Stages existing files for edit. `-c` puts them into one of your pending changelists; a file that is already open stays where it is. `-n` previews the opens. `-t` requests a new filetype; the server refuses a type that conflicts with an exclusive open.",
     },
     CommandDoc {
         topic: "delete",
         summary: "open files for delete",
-        usage: "delete [-n] [-t TYPE] FILE ...",
-        detail: "Stages the named files for deletion. `-n` previews the opens. `-t` is accepted for a type-aware open and is validated the same way as `add`.",
+        usage: "delete [-c CHANGE] [-n] [-t TYPE] FILE ...",
+        detail: "Stages the named files for deletion. `-c` works as in `edit`. `-n` previews the opens. `-t` is accepted for a type-aware open and is validated the same way as `add`.",
     },
     CommandDoc {
         topic: "move",
@@ -4096,8 +4096,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "integrate",
         summary: "schedule an integration from one path to another",
-        usage: "integrate [-b BRANCH] FROM TO",
-        detail: "Records an integration open on the target. `-b` selects a branch specification instead of explicit paths.",
+        usage: "integrate [-b BRANCH] [-c CHANGE] FROM TO",
+        detail: "Records an integration open on the target. `-b` selects a branch specification instead of explicit paths, and `-c` one of your pending changelists.",
     },
     CommandDoc {
         topic: "integrated",
@@ -4120,14 +4120,14 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "copy",
         summary: "copy a revision to a new path",
-        usage: "copy [-b BRANCH] FROM TO",
-        detail: "Schedules a copy from a source path or branch to the target. `-b` names a branch specification.",
+        usage: "copy [-b BRANCH] [-c CHANGE] FROM TO",
+        detail: "Schedules a copy from a source path or branch to the target. `-b` names a branch specification, `-c` one of your pending changelists.",
     },
     CommandDoc {
         topic: "merge",
         summary: "merge two files into an open target",
-        usage: "merge FROM TO",
-        detail: "Records a merge open on the target. A conflict is stored for `resolve` when the target contains local work.",
+        usage: "merge [-c CHANGE] FROM TO",
+        detail: "Records a merge open on the target, with `-c` in one of your pending changelists. A conflict is stored for `resolve` when the target contains local work.",
     },
     CommandDoc {
         topic: "resolve",
@@ -6375,7 +6375,7 @@ mod tests {
     #[test]
     fn help_per_command_names_the_implemented_options() {
         let cases: &[(&str, &[&str])] = &[
-            ("add", &["-n", "-t TYPE"]),
+            ("add", &["-c CHANGE", "-n", "-t TYPE"]),
             ("print", &["-q", "-a", "-o FILE"]),
             ("fstat", &["-T FIELDS", "-Oa"]),
             ("files", &["-e", "-m MAX"]),
@@ -8370,6 +8370,10 @@ mod tests {
         assert_eq!(filtered.args, strings(&["-t", "text", "keep.txt"]));
         assert_eq!(filtered.skipped, strings(&["drop.tmp"]));
         assert!(filtered.kept_path);
+        // The number of a changelist is not a file.
+        let only = strings(&["-c", "7", "drop.tmp"]);
+        let only = filter_add_arguments(&only, &rules, OutputOptions::default(), &mut Vec::new());
+        assert!(!only.kept_path);
         let text = String::from_utf8_lossy(&err);
         assert!(text.contains("drop.tmp"), "{text}");
         assert!(text.starts_with("fcc: "), "{text}");
