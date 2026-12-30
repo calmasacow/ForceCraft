@@ -146,7 +146,7 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         (_, Some(Kind::Open)) => "Revert",
         _ => "Check out",
     };
-    let ready = browser.running.is_none() && kind != Some(Kind::Change);
+    let ready = browser.running.is_none() && kind.is_some_and(|k| k != Kind::Change);
     div()
         .flex()
         .flex_none()
