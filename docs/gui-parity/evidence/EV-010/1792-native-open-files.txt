@@ -1,0 +1,36 @@
+EV-010 1792 — Fork #63 at 2bb6726
+
+The native window, driven by keyboard in an off-screen desktop against a live
+local server, release binaries:
+
+Open files (Ctrl+O)          the default changelist first, then the newest
+changelist without files     shown with 0 files
+changelist with a shelf      shown, with its open file
+Enter on an edited file      the submitted text, titled "without your edits"
+
+Command line, before (5019fc8) and after:
+
+opened -c default            before: files of every changelist
+                             after: the default changelist only
+opened -m 1                  before: all files.  after: one
+opened -u bob                before: ann's files.  after: none
+opened src/...               after: only files under src/
+opened -c nine, -m few       after: refused
+
+Covered by tests: grouping, order, first description line, a new file or a
+changelist row has no server text to show, and every filter above.
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1735 passed, 2 ignored. Server 867, client 302, egui 566.
+GPUI, 1.100.0 with ui-tests: 36 passed.
+cargo build --release --locked --workspace
+Passed. The opt-in desktop binary was built separately and passed.
+
+Found, not fixed: two workspaces with the same folder path take each other's
+open files (#64). The window shows what the server reports, so such files are
+missing there too.
+
+Limits: read-only. At most 5000 open files, 200 pending and 200 shelved
+changelists. An older server ignores -m, and the window then cuts the list
+itself. Not tried with a real mouse, a screen reader, macOS or Windows.
+Reference parity suites were not run; their binaries are not on this host.

@@ -5011,3 +5011,4 @@ ships in both 17-entry release archives.
 | [`1789-exact-open-files.txt`](1789-exact-open-files.txt) | fork #52, #54 | revert, reopen and diff act on exactly the named files. |
 | [`1790-listings-every-file.txt`](1790-listings-every-file.txt) | fork #56, #55 | fstat, filelog, where and annotate answer for every named file. |
 | [`1791-native-file-preview.txt`](1791-native-file-preview.txt) | fork #61 | The native window shows the text of a listed revision. |
+| [`1792-native-open-files.txt`](1792-native-open-files.txt) | fork #63 | The native window shows open files by changelist; opened honours its filters. |
