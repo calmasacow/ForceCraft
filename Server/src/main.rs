@@ -19937,6 +19937,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     ai += 1;
                 }
+                let mut asked = false;
                 for arg in files {
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
                 if !in_view {
@@ -20101,15 +20102,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("type", "text")
                         .put("func", "client-Ack");
                     send(&mut stream, &ack)?;
+                    asked = true;
                 }
                 let mut fl = Message::new();
                 fl.put("himark", "0")
                     .put("fseq", fseq.to_string())
                     .put("func", "flush1");
                 send(&mut stream, &fl)?;
-                if preview {
-                    send_release(&mut stream)?;
                 }
+                // The answer to `dm-OpenFile` sends it otherwise.
+                if !asked {
+                    send_release(&mut stream)?;
                 }
             }
 
@@ -42992,6 +42995,9 @@ mod stream_creation_tests {
             });
             let frames = run(&root, &state, &[cwd_args(func, &ws, &["//depot/x.txt"])]);
             assert_eq!(has_fmt(&frames, "already open for"), refused, "{case}: {frames:?}");
+            // Without a question to answer, the client waits for this.
+            let got = |func: &str| frames.iter().filter(|f| f.func() == Some(func)).count();
+            assert_eq!(got("client-Ack") + got("release"), 1, "{case}: {frames:?}");
             let st = state.read_ok();
             let open = st.opened.values().next().unwrap();
             assert_eq!(st.opened.len(), 1, "{case}");
