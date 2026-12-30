@@ -1,4 +1,4 @@
-//! Single-line editor for the depot path.
+//! Single-line editor for the depot path and the connection fields.
 
 use crate::{ACCENT, BACKGROUND, BORDER, MUTED, SELECTION, TEXT};
 use gpui::{
@@ -41,6 +41,8 @@ pub enum PathEvent {
 }
 
 pub struct PathInput {
+    id: &'static str,
+    label: &'static str,
     text: String,
     /// Byte offsets. The selection runs from `anchor` to the caret at `head`.
     anchor: usize,
@@ -57,8 +59,15 @@ pub struct PathInput {
 impl EventEmitter<PathEvent> for PathInput {}
 
 impl PathInput {
-    pub fn new(text: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        id: &'static str,
+        label: &'static str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
+            id,
+            label,
             anchor: text.len(),
             head: text.len(),
             text,
@@ -72,6 +81,13 @@ impl PathInput {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Replaces everything, as if the user had typed it.
+    pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        (self.anchor, self.head) = (0, self.text.len());
+        self.edit(None, text, window, cx);
     }
 
     fn selection(&self) -> Range<usize> {
@@ -225,7 +241,10 @@ impl PathInput {
         }
         let height = bounds.size.height;
         if let Err(error) = line.paint(self.origin, height, TextAlign::Left, None, window, cx) {
-            eprintln!("forcecraft-gpui: cannot draw the path: {error}");
+            eprintln!(
+                "forcecraft-gpui: cannot draw the {} field: {error}",
+                self.id
+            );
         }
         if self.focus.is_focused(window) {
             window.paint_quad(fill(bar(x(self.head), CARET), rgb(TEXT)));
@@ -337,12 +356,12 @@ impl Render for PathInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (layout, input) = (cx.entity(), cx.entity());
         div()
-            .id("path")
-            .debug_selector(|| "path".into())
+            .id(self.id)
+            .debug_selector(|| self.id.into())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .role(Role::TextInput)
-            .aria_label("Depot path")
+            .aria_label(self.label)
             .aria_value(self.text.clone())
             .aria_keyshortcuts("Enter")
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {
@@ -474,7 +493,7 @@ mod tests {
         cx.update(bind_keys);
         let text = text.to_string();
         cx.add_window_view(|window, cx| {
-            let input = PathInput::new(text, cx);
+            let input = PathInput::new("path", "Depot path", text, cx);
             window.focus(&input.focus, cx);
             input
         })
