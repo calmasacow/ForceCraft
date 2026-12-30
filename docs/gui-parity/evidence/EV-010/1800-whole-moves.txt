@@ -1,0 +1,37 @@
+EV-010 1800 — Fork #85 and #87 at 48356cf
+
+The two names of a move stay together, and a file that is open stays open for
+what it was. Checked with fcc against a live local server, release binaries.
+
+A moved file, before and after:
+  submit one name             went through alone    refused, names both files
+  reopen -c N one name        only that name        both names
+  revert one name             only that name        both names; the moved copy
+                                                    stays on disk
+  move twice, submit          a deletion of a name  first and last name only
+                              never submitted
+  move a new file, submit     the same              the new name, as an add
+The link survives a server restart.
+
+A file that is already open, before and after:
+  edit, in a changelist       went to the default   stays in its changelist
+  edit, added or moved file   became an edit        says what it is open for
+  edit, old name of a move    became an edit        refused
+  delete, added or moved      became a delete       refused
+A delete of an edited file still opens it for delete, and an edit of a deleted
+one for edit, now with changelist, type and lock kept.
+
+edit -n with several files previewed only the first. It now previews all.
+
+The first version of this change left fcc waiting when every named file was
+already open. The live check found it; the server test now covers it.
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1748 passed, 2 ignored. Server 876, client 306, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 38 passed.
+
+Limits: moves opened before this version, and unshelved ones, have no link and
+go by halves as before. A move back to the first name is still refused; revert
+does it. Shelving one half was not changed or tried. Not tried: the reference
+client, replicas, reference parity suites, macOS.
