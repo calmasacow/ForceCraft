@@ -1,6 +1,6 @@
 # Native desktop migration
 
-## Fork baseline at 62fc57b
+## Fork baseline at acce39a
 
 The shipping client remains egui. The opt-in GPUI window can:
 
@@ -8,17 +8,24 @@ The shipping client remains egui. The opt-in GPUI window can:
 - find the user's workspaces, and create, edit and delete them
 - browse depot folders in a tree, up to 5000 direct subfolders each
 - show open files by pending changelist
-- check out and revert one file at a time, after asking
+- check out one file at a time, and revert one after asking
+- get the newest revision of a file or a whole folder, keeping local work
+- add new files chosen in the system dialog, and mark a file for delete
+- submit a pending changelist, after asking
 - remember connections, only on request
 
-It cannot yet sync, add, delete, submit or shelve. See the checks for the
+It cannot yet shelve, unshelve, move files or change changelists, and adds no
+whole folders. See the checks for the
 [window](../gui-parity/evidence/EV-010/1782-connection-shell.txt),
 [proxy and discovery](../gui-parity/evidence/EV-010/1784-native-proxy-discovery.txt),
 [workspace editor](../gui-parity/evidence/EV-010/1785-native-workspace-editor.txt),
 [folder tree](../gui-parity/evidence/EV-010/1786-native-depot-tree.txt),
 [file preview](../gui-parity/evidence/EV-010/1791-native-file-preview.txt),
-[open files](../gui-parity/evidence/EV-010/1792-native-open-files.txt)
-and [check out and revert](../gui-parity/evidence/EV-010/1794-native-edit-revert.txt).
+[open files](../gui-parity/evidence/EV-010/1792-native-open-files.txt),
+[check out and revert](../gui-parity/evidence/EV-010/1794-native-edit-revert.txt),
+[sync](../gui-parity/evidence/EV-010/1798-native-sync.txt),
+[submit](../gui-parity/evidence/EV-010/1799-native-submit.txt)
+and [add and delete](../gui-parity/evidence/EV-010/1801-native-add-delete.txt).
 Neither window mapping nor interaction tests establish visual parity.
 
 Several rounds fixed shared client and server faults that the window's file
@@ -29,8 +36,10 @@ operations would have inherited:
 [listings of several files](../gui-parity/evidence/EV-010/1790-listings-every-file.txt),
 [open files per workspace](../gui-parity/evidence/EV-010/1793-opens-per-workspace.txt),
 [lost work in submit and sync](../gui-parity/evidence/EV-010/1795-no-lost-work.txt),
-[sync after a deletion](../gui-parity/evidence/EV-010/1796-sync-removes-deleted.txt)
-and [moves and reused paths](../gui-parity/evidence/EV-010/1797-moves-and-readds.txt).
+[sync after a deletion](../gui-parity/evidence/EV-010/1796-sync-removes-deleted.txt),
+[moves and reused paths](../gui-parity/evidence/EV-010/1797-moves-and-readds.txt),
+[moves as one change](../gui-parity/evidence/EV-010/1800-whole-moves.txt)
+and [unshelve over local work](../gui-parity/evidence/EV-010/1802-safe-unshelve.txt).
 
 Open: [#46](https://github.com/calmasacow/ForceCraft/issues/46) `*` crossing
 folders in listings, needs a decision;
@@ -41,11 +50,11 @@ follower's check for local opens never matches.
 
 ## Ownership and dependencies
 
-At this baseline Gui/src/main.rs:22606 owns the application state and
-presentation. Client/src/main.rs:228 resolves CLI policy. Client/src/session.rs:426
+At this baseline Gui/src/main.rs:22608 owns the application state and
+presentation. Client/src/main.rs:228 resolves CLI policy. Client/src/session.rs:428
 owns command and transfer state. GuiGpui/src/main.rs:65 owns the browser,
 Client/src/query.rs:100 drives the bounded listing and Client/src/workspace.rs
-reads and saves workspaces, checks out and reverts. Keep the protocol and
+reads and saves workspaces and runs the file actions and submit. Keep the protocol and
 storage implementations intact. Extract one tested operation at a time.
 
 ~~~mermaid
@@ -76,13 +85,13 @@ and administration independent of desktop releases.
 Each row starts after its prerequisites pass. Retain the previous working
 path if a gate fails. Individual issues specify files, tests and evidence
 before edits. Serialize manifest, lockfile and evidence index changes. Numbers
-give the order; fault fixes in rounds 7 to 10, 13 and 15 to 17 move the unfinished rows back.
+give the order; fault fixes in rounds 7 to 10, 13, 15 to 17, 20 and 22 move the unfinished rows back.
 
 | Rounds | Scope | Exit check | Status |
 |---|---|---|---|
 | 4–5 | Proxy routing, session history, workspace discovery and management | No direct retry, no secrets in history, correct per-user results | Done |
 | 6–7 | Virtual trees, background operations, cancellation and reconnect | Bounded nodes and queues, no stale rows or replay of writes | Folder tree done. Background operations and reconnect pending |
-| 8–11 | Changelists, file operations, submit and shelves | Compare CLI and desktop state on server, test partial failure | Open files, check out and revert done. Sync, add, delete, submit and shelves pending |
+| 8–11 | Changelists, file operations, submit and shelves | Compare CLI and desktop state on server, test partial failure | Open files, check out, revert, sync, add, delete and submit done. Shelves, moves and changelist edits pending |
 | 12–15 | History, diff, merge, streams and integration | Reject stale revisions, preserve local content on interruption | Pending |
 | 16–18 | Specifications, labels, jobs, search and asset previews | Enforce permissions, paging and decoded size limits | Pending |
 | 19–21 | Docking, themes, commands, shortcuts, tools and administration | Restore layouts safely, verify keyboard paths and privilege checks | Pending |
