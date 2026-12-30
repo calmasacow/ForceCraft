@@ -1,5 +1,5 @@
-//! Checks out, reverts and gets the chosen file, gets a whole folder, or
-//! submits a changelist.
+//! Checks out, reverts, deletes and gets the chosen file, gets a whole folder,
+//! adds new files, or submits a changelist.
 
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::query::{self, Kind, Listing, Row};
@@ -7,7 +7,10 @@ use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
 use forcecraft_client::workspace::{self, Action, Submission};
-use gpui::{actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding};
+use gpui::{
+    actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions,
+};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +22,7 @@ const SUBMIT: &str = "Submit";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Task {
     File(Action, String),
+    Add(Vec<PathBuf>),
     Submit(Submission),
 }
 
@@ -66,6 +70,7 @@ impl Browser {
             Kind::Open => {
                 let question = match row.action.as_str() {
                     "add" => format!("Stop adding {path}? The file stays on disk"),
+                    "delete" => format!("Keep {path}? Any changes to it are lost"),
                     _ => format!("Revert {path}? Your changes to it are lost"),
                 };
                 self.ask = Some(Ask::Revert);
@@ -132,6 +137,48 @@ impl Browser {
         self.start(Task::File(action, path), cx);
     }
 
+    /// Lets the user choose new files in the dialog of the system.
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.choosing {
+            return;
+        }
+        self.choosing = true;
+        self.ask = None;
+        let shown = self.fields.read(cx);
+        // ponytail: files only, since Linux dialogs offer files or folders.
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = chosen.await;
+            let _ = this.update(cx, |this, cx| {
+                this.choosing = false;
+                cx.notify();
+                let paths = match chosen {
+                    Ok(Ok(Some(paths))) => paths,
+                    Ok(Ok(None)) => return,
+                    _ => {
+                        let reason = "The system shows no file dialog; use fcc add";
+                        return this.refuse(reason.into(), cx);
+                    }
+                };
+                // The window can be used while the dialog is open.
+                if this.running.is_some() {
+                    return;
+                }
+                if this.fields.read(cx) != shown {
+                    return this.refuse(crate::CONNECTION_CHANGED.into(), cx);
+                }
+                this.start(Task::Add(paths), cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn start(&mut self, task: Task, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
@@ -147,6 +194,8 @@ impl Browser {
         };
         let (status, counted) = match &task {
             Task::File(Action::Edit, _) => ("Checking out…", false),
+            Task::File(Action::Delete, _) => ("Opening for delete…", false),
+            Task::Add(_) => ("Adding…", true),
             Task::File(Action::Revert, _) => ("Reverting…", false),
             Task::File(Action::Sync, _) => ("Getting the newest…", true),
             Task::Submit(_) => ("Submitting…", true),
@@ -169,10 +218,12 @@ impl Browser {
                 Task::File(action, path) => {
                     workspace::act(&cfg, &root, *action, path, &seen, &cancel, proxy)
                 }
+                Task::Add(paths) => workspace::add(&cfg, &root, paths, &seen, &cancel, proxy),
                 Task::Submit(what) => workspace::submit(&cfg, &root, what, &seen, &cancel, proxy),
             };
             let same = match doing {
                 Task::File(action, _) => action == Action::Sync,
+                Task::Add(_) => false,
                 Task::Submit(_) => said.as_ref().is_err_and(|error| error == CANCELLED),
             };
             if same {
@@ -345,7 +396,21 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     }),
                 ),
             )
+            .child(
+                button("delete", "Mark for delete", file).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let row = this.listing.rows.get(this.cursor);
+                        if let Some(row) = row.filter(|row| row.kind == Kind::Depot) {
+                            this.act(Action::Delete, row.path.clone(), cx);
+                        }
+                    },
+                )),
+            )
         })
+        .child(
+            button("add", "Add files…", idle && !browser.choosing)
+                .on_click(cx.listener(|this, _, _, cx| this.choose(cx))),
+        )
         .when(open, |s| {
             let label = match changelist(browser) {
                 Some((_, number, _)) if number > 0 => "Description (empty: keep the present one)",

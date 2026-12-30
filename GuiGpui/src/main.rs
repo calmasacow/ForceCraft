@@ -109,6 +109,8 @@ struct Browser {
     allowed: Option<(Connection, String)>,
     /// A file action is under way.
     acting: bool,
+    /// The file dialog of the system is open.
+    choosing: bool,
     /// Text of a listed file. It goes when the rows go.
     preview: Option<preview::Preview>,
     focus: FocusHandle,
@@ -164,6 +166,7 @@ impl Browser {
             ask: None,
             allowed: None,
             acting: false,
+            choosing: false,
             preview: None,
             focus,
         }
@@ -1141,7 +1144,7 @@ mod tests {
         );
 
         // The file actions and the close button come first, then the text.
-        cx.simulate_keystrokes("tab tab tab tab tab end");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab end");
         assert!(cx.debug_bounds("line-499").is_some() && cx.debug_bounds("line-0").is_none());
         assert!(cx.debug_bounds("row-2").is_some());
         cx.simulate_keystrokes("home down");
@@ -1167,7 +1170,7 @@ mod tests {
             });
         }
         // The text has the keyboard when the list is loaded again and it goes.
-        cx.simulate_keystrokes("tab tab tab ctrl-r");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab ctrl-r");
         cx.run_until_parked();
         view.read_with(cx, |this, _| assert!(this.preview.is_none()));
         cx.simulate_keystrokes("ctrl-r");
@@ -1440,12 +1443,20 @@ mod tests {
             list(),
             list(),
             workspace(),
-            act("user-sync", "318773589", "//depot/7.txt#4 - deleted as /ws/7.txt"),
+            act(
+                "user-sync",
+                "318773589",
+                "//depot/7.txt#4 - deleted as /ws/7.txt",
+            ),
             workspace(),
             Box::new(|command, stream| {
                 assert_eq!(command.args(), [&b"//..."[..]]);
                 let text = "/ws/a has local changes and was not removed";
-                let said = [("code0", "822220069"), ("fmt0", text), ("func", "client-Message")];
+                let said = [
+                    ("code0", "822220069"),
+                    ("fmt0", text),
+                    ("func", "client-Message"),
+                ];
                 send(stream, &message(&said));
             }),
         ]);
@@ -1516,7 +1527,11 @@ mod tests {
 
         // Another workspace has not been allowed, and its rows are not shown.
         view.update_in(cx, |this, window, cx| {
-            this.act(forcecraft_client::workspace::Action::Edit, "//depot/7.txt".into(), cx);
+            this.act(
+                forcecraft_client::workspace::Action::Edit,
+                "//depot/7.txt".into(),
+                cx,
+            );
             assert!(this.writing());
             assert!(!this.may_close(cx) && this.may_close(cx));
             let user = this.fields.user.clone();
@@ -1527,6 +1542,108 @@ mod tests {
             assert!(this.failed && !this.writing() && this.listing.rows.is_empty());
         });
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn files_are_added_from_the_dialog_and_marked_for_delete(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-add-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let new = base.join("new");
+        std::fs::write(&new, "new").unwrap();
+        let form = format!(
+            "Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{}\n",
+            base.display()
+        );
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let act = |func: &'static str, arg: &'static str, text: &'static str| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some(func));
+                assert_eq!(command.args(), [arg.as_bytes()]);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", text),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let list = || -> Reply { Box::new(|_, stream| send(stream, &file(7))) };
+        let (port, server) = serve_all(vec![
+            list(),
+            workspace(),
+            // The folder is allowed; the chosen files are still known.
+            workspace(),
+            act("user-add", "./new", "//depot/new#1 - opened for add"),
+            list(),
+            workspace(),
+            Box::new(|_, stream| {
+                let fields = [
+                    ("depotFile", "//depot/7.txt"),
+                    ("headRev", "3"),
+                    ("haveRev", "3"),
+                    ("func", "client-FstatInfo"),
+                ];
+                send(stream, &message(&fields));
+            }),
+            act("user-delete", "//depot/7.txt", "opened for delete"),
+            list(),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |button: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.starts_with(text), "{}", this.status);
+                assert_eq!((this.failed, this.choosing), (failed, false));
+            });
+        };
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+
+        // One dialog at a time, and closing it changes nothing.
+        click("add", cx);
+        click("add", cx);
+        cx.simulate_path_prompt_response(|_| None);
+        assert!(!cx.did_prompt_for_paths());
+        cx.run_until_parked();
+        says("1 file", false, cx);
+
+        click("add", cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![new.clone()]));
+        cx.run_until_parked();
+        says("The server says this workspace is in", false, cx);
+        click("act", cx);
+        says("1 file opened for add", false, cx);
+        click("delete", cx);
+        says("opened for delete", false, cx);
+        server.join().unwrap();
+
+        // Files chosen for one workspace are never added to another.
+        click("add", cx);
+        view.update_in(cx, |this, window, cx| {
+            let user = this.fields.user.clone();
+            user.update(cx, |user, cx| user.set_text("bob", window, cx));
+        });
+        cx.simulate_path_prompt_response(|_| Some(vec![new.clone()]));
+        cx.run_until_parked();
+        says(CONNECTION_CHANGED, true, cx);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[gpui::test]

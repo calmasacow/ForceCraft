@@ -4,12 +4,14 @@
 //! connection's workspace, whatever the form says. It neither checks the view
 //! nor notices that the workspace changed meanwhile, so both happen here.
 //!
-//! Also gets files of that workspace, checks them out, reverts and submits them.
+//! Also gets files of that workspace, checks them out, adds,
+//! deletes, reverts and submits them.
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::session::{Config, Outcome, RunFailure, Session};
 use crate::ui::Ui;
-use std::path::Path;
+use crate::utils::IgnoreRules;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The editable fields. Everything else keeps its bytes from `source`.
@@ -337,6 +339,8 @@ pub fn delete(
 pub enum Action {
     /// Opens a file for edit and makes the local copy writable.
     Edit,
+    /// Opens a file for delete. The submit deletes it, here too.
+    Delete,
     /// Gives up the open file and puts the submitted text back.
     Revert,
     /// Gets the newest revision of a file, or of all below a folder. Never
@@ -375,8 +379,8 @@ pub fn local_root(spec: &Spec, host: &str) -> Result<String, String> {
     Ok(root.to_string())
 }
 
-/// What a sync did. The server announces a file before it is written, so
-/// `seen` only tells how far it is.
+/// What a sync or an add did. The server announces a file before it is
+/// written, so `seen` only tells how far a sync is.
 struct Synced<'a> {
     seen: &'a AtomicUsize,
     removed: usize,
@@ -392,7 +396,7 @@ impl Ui for Synced<'_> {
             self.failed += 1;
             self.first
                 .get_or_insert_with(|| crate::query::display(text));
-        } else if text.contains(" - refreshing ") {
+        } else if text.contains(" - refreshing ") || text.ends_with(" - opened for add") {
             self.seen.fetch_add(1, Ordering::Relaxed);
         } else if text.contains(" - deleted as ") {
             self.removed += 1;
@@ -414,6 +418,40 @@ impl Ui for Synced<'_> {
     }
 }
 
+impl<'a> Synced<'a> {
+    fn new(seen: &'a AtomicUsize) -> Self {
+        Synced {
+            seen,
+            removed: 0,
+            open: 0,
+            failed: 0,
+            first: None,
+            note: None,
+        }
+    }
+
+    /// The first refusal, how many more there were, and what was done.
+    fn failure(self, did: &str) -> String {
+        let first = self.first.or(self.note);
+        let mut text = first.unwrap_or_else(|| "the server refused the request".into());
+        if self.failed > 1 {
+            text.push_str(&format!(" (and {} more)", self.failed - 1));
+        }
+        if !did.is_empty() {
+            text.push_str(&format!(" · {did}"));
+        }
+        text
+    }
+}
+
+fn files(n: usize, what: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!("1 file {what}")),
+        n => Some(format!("{n} files {what}")),
+    }
+}
+
 fn sync(
     cfg: &Config,
     path: &str,
@@ -422,22 +460,10 @@ fn sync(
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
     const AGAIN: &str = "Get the newest again for the rest";
-    let mut ui = Synced {
-        seen,
-        removed: 0,
-        open: 0,
-        failed: 0,
-        first: None,
-        note: None,
-    };
+    let mut ui = Synced::new(seen);
     let result =
         Session::open_with_proxy_and_cancel_report(cfg, &mut ui, Some(cancel.clone()), proxy)
             .and_then(|session| session.run_cancellable("user-sync", &[path.to_string()]));
-    let files = |n: usize, what: &str| match n {
-        0 => None,
-        1 => Some(format!("1 file {what}")),
-        n => Some(format!("{n} files {what}")),
-    };
     let did = |updated: usize| {
         let parts = [
             files(updated, "updated"),
@@ -462,20 +488,83 @@ fn sync(
     };
     let did = did(outcome.transferred);
     if outcome.error || ui.failed > 0 {
-        let first = ui.first.or(ui.note);
-        let mut text = first.unwrap_or_else(|| "the server refused the request".into());
-        if ui.failed > 1 {
-            text.push_str(&format!(" (and {} more)", ui.failed - 1));
-        }
-        if !did.is_empty() {
-            text.push_str(&format!(" · {did}"));
-        }
-        return Err(text);
+        return Err(ui.failure(&did));
     }
     Ok(match did.is_empty() {
         true => ui.note.unwrap_or_else(|| "Already up to date".into()),
         false => did,
     })
+}
+
+/// Whether the server takes `name` for this one file and no other.
+fn plain(name: &str) -> bool {
+    !name.contains("...")
+        && !name.contains(|c: char| {
+            matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER) || c.is_control()
+        })
+}
+
+/// Opens new files for add. All must lie below `root`, which came from
+/// [`local_root`]; else none is opened. Files the ignore rules exclude are left
+/// out. Never tries twice. `seen` counts the opened files while it runs.
+pub fn add(
+    cfg: &Config,
+    root: &str,
+    paths: &[PathBuf],
+    seen: &AtomicUsize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let folder = Path::new(root);
+    let real = folder.canonicalize().map_err(|e| format!("{root}: {e}"))?;
+    let rules = IgnoreRules::load(&crate::config::load_settings(folder), folder);
+    let mut names = Vec::new();
+    let mut ignored = 0;
+    for path in paths {
+        let shown = crate::query::display(&path.to_string_lossy());
+        // Resolves the folders only: a link would add what it points at.
+        let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+        let inside = parent.as_ref().and_then(|p| p.strip_prefix(&real).ok());
+        let (Some(inside), Some(name)) = (inside, path.file_name()) else {
+            return Err(format!("{shown} is not in the workspace folder {root}"));
+        };
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("{shown} is not a plain file; use fcc add"));
+        }
+        let inside = inside.join(name);
+        if rules.is_ignored(&folder.join(&inside)) {
+            ignored += 1;
+            continue;
+        }
+        let parts: Option<Vec<&str>> = inside.iter().map(|part| part.to_str()).collect();
+        // Relative to the folder; `./` keeps a leading `-` from being an option.
+        match parts.map(|parts| format!("./{}", parts.join("/"))) {
+            Some(name) if plain(&name) => names.push(name),
+            _ => return Err(format!("{shown} cannot be requested safely; use fcc")),
+        }
+    }
+    let ignored = files(ignored, "left out by the ignore rules");
+    if names.is_empty() {
+        return Err(ignored.unwrap_or_else(|| "No file chosen".into()));
+    }
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let mut ui = Synced::new(seen);
+    let result =
+        Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
+            .and_then(|session| session.run_cancellable("user-add", &names));
+    let opened = files(seen.load(Ordering::Relaxed), "opened for add");
+    let did: Vec<String> = [opened, ignored].into_iter().flatten().collect();
+    let did = did.join(", ");
+    match result {
+        Ok(outcome) if outcome.error || ui.failed > 0 => Err(ui.failure(&did)),
+        Ok(_) if did.is_empty() => Err("the server gave no answer".into()),
+        Ok(_) => Ok(did),
+        Err(failure) => Err(format!(
+            "{}. Some files may be open for add; look at the open files",
+            failure.message()
+        )),
+    }
 }
 
 /// Runs `action` on one file, named by its full depot path, or for a sync also
@@ -497,18 +586,13 @@ pub fn act(
         _ => path,
     };
     // These would name other files than the one the user looked at.
-    if !path.starts_with("//")
-        || name.contains("...")
-        || name.contains(|c: char| {
-            matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER) || c.is_control()
-        })
-    {
+    if !path.starts_with("//") || !plain(name) {
         return Err("This name cannot be requested safely; use fcc".into());
     }
     let mut cfg = cfg.clone();
     cfg.cwd = root.to_string();
     let func = match action {
-        Action::Edit => {
+        Action::Edit | Action::Delete => {
             // The server also opens a file that was never fetched, or an old
             // copy, whose submit would then undo the newer revisions.
             let mut current = false;
@@ -530,7 +614,10 @@ pub fn act(
                     "Your workspace does not have the newest {path}; get the newest first"
                 ));
             }
-            "user-edit"
+            match action {
+                Action::Delete => "user-delete",
+                _ => "user-edit",
+            }
         }
         Action::Revert => "user-revert",
         Action::Sync => return sync(&cfg, path, seen, cancel, proxy),
@@ -901,6 +988,77 @@ mod tests {
         );
         server.join().unwrap();
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn an_add_takes_only_new_files_of_the_workspace() {
+        let cancel = CancelToken::new();
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-add-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("ws/sub")).unwrap();
+        for name in ["out", "ws/-n", "ws/sub/b c", "ws/x.log", "ws/a#1"] {
+            std::fs::write(base.join(name), "new").unwrap();
+        }
+        std::fs::write(base.join("ws/.p4ignore"), "*.log\n").unwrap();
+        let root = base.join("ws");
+        let add = |port, names: &[&str]| {
+            let seen = AtomicUsize::new(0);
+            let paths: Vec<PathBuf> = names.iter().map(|name| base.join(name)).collect();
+            let root = root.to_str().unwrap();
+            super::add(&config(port), root, &paths, &seen, &cancel, None)
+        };
+        // Nobody listens there: these are refused before a request.
+        for (bad, why) in [
+            ("out", "is not in the workspace"),
+            ("ws/../out", "is not in the workspace"),
+            ("ws/sub", "not a plain file"),
+            ("ws/gone", "not a plain file"),
+            ("ws/a#1", "safely"),
+            ("ws/x.log", "1 file left out"),
+        ] {
+            let error = add(1, &["ws/-n", bad][usize::from(bad == "ws/x.log")..]);
+            assert!(
+                error.as_ref().unwrap_err().contains(why),
+                "{bad}: {error:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("out"), base.join("ws/link")).unwrap();
+            std::os::unix::fs::symlink(&base, base.join("ws/dir")).unwrap();
+            assert!(add(1, &["ws/link"])
+                .unwrap_err()
+                .contains("not a plain file"));
+            assert!(add(1, &["ws/dir/out"]).unwrap_err().contains("is not in"));
+        }
+
+        let (port, server) = serve(vec![
+            |command, stream| {
+                assert_eq!(command.func(), Some("user-add"));
+                assert_eq!(command.args(), [&b"./-n"[..], b"./sub/b c"]);
+                say(stream, "318773544", "//depot/-n#1 - opened for add");
+                say(stream, "318773544", "//depot/sub/b c#1 - opened for add");
+            },
+            |_, stream| {
+                say(stream, "318773544", "//depot/-n#1 - opened for add");
+                say(
+                    stream,
+                    "805379477",
+                    "//depot/sub/b c - can't add existing file",
+                );
+            },
+        ]);
+        let all = ["ws/-n", "ws/sub/b c", "ws/x.log"];
+        assert_eq!(
+            add(port, &all).unwrap(),
+            "2 files opened for add, 1 file left out by the ignore rules"
+        );
+        assert_eq!(
+            add(port, &all[..2]).unwrap_err(),
+            "//depot/sub/b c - can't add existing file · 1 file opened for add"
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
