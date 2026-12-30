@@ -67,10 +67,7 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). Later records extend the same set to 1226 through the merged batches, the final reviews and the two outstanding lanes. The last full workspace run recorded
-1661 tests (server 860, client 231, GUI 570); the GUI suite is 570 tests at
-this head across nine unit targets, one replication integration target and two
-doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
+#466 added 889–898). Later records extend the same set to 1226 through the merged batches, the final reviews and the two outstanding lanes. The [fork baseline](evidence/EV-010/1783-shared-connection.txt) passed 1709 workspace tests with two ignored and 18 separate GPUI checks. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
 
 | Area | Implemented | Deferred/blocked | Notes |
@@ -95,9 +92,7 @@ association boundaries, and preference labels are published in
 [`preference-label-checks.md`](preference-label-checks.md).
 Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. The last full workspace run recorded 1661 tests (server
-860, client 231, GUI 570); the GUI suite is 570 tests at this head, across nine
-unit targets, one replication integration target and two empty doc-test targets.
+and store+lazy modes. The [fork baseline](evidence/EV-010/1783-shared-connection.txt) passed 1709 workspace tests with two ignored and 18 separate GPUI checks.
 
 Storage-modifier semantics are documented in
 [`../server-usability-roadmap.md`](../server-usability-roadmap.md#66-storage-modifier-decision-ev-010-12771286):

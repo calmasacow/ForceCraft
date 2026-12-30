@@ -185,6 +185,8 @@ relative-link check on the changed Markdown and `git diff --check`. Preserve
 partial and unsupported items, link evidence or issues, and never fabricate
 completion.
 
+See the [native desktop migration](native-desktop.md) for fork scope and gates.
+
 ### Refresh ledger
 
 | Batch | Date | Completed jobs | PR | Commit |
@@ -211,6 +213,7 @@ completion.
 | 21 | 2026-12-29 | 4 (#673 M3–M6, #675, #688, #689) | #707–#716 | #717 |
 | 22 | 2026-12-29 | 1 (#672) | #718, #720 | #719, #721 |
 | 23 | 2026-12-29 | 1 (#677, final private-repo epic) | #725–#730, #732–#735 | #731 |
+| Fork 1 | 2026-12-30 | 12 (#1–5, #13–16, #24–26) | #12, #23, #31 | 00bbce2, c047dd0, 4640ac2 |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
