@@ -243,29 +243,42 @@ impl ResolvedConnection {
     /// `cwd` is empty so every server-requested local file operation is
     /// refused, `insecure` is forced off, and `password` is always `None`.
     pub fn into_read_only_config(self) -> Result<Config, String> {
+        self.into_read_only_config_with_proxy().map(|(cfg, _)| cfg)
+    }
+
+    /// Build a strict ticket-only, read-only session [`Config`] alongside the
+    /// resolved optional [`ProxyConfig`] for desktop views.
+    ///
+    /// `cwd` is empty so every server-requested local file operation is
+    /// refused, `insecure` is forced off, and `password` is always `None`.
+    pub fn into_read_only_config_with_proxy(self) -> Result<(Config, Option<ProxyConfig>), String> {
         let addr = self.server_addr()?;
-        Ok(Config {
-            addr,
-            user: self.user,
-            client: self.client,
-            // The session confines every server-requested local file operation
-            // to `cwd`. An empty root resolves to nothing, so all of them are
-            // refused.
-            cwd: String::new(),
-            host: self.host,
-            insecure: false,
-            ca_file: self.ca_file,
-            password: None,
-            input_spec: None,
-            verbose: false,
-            tickets: self.tickets,
-            ticket_store: self.ticket_store,
-            trust: self.trust,
-            print_output: None,
-            print_range: None,
-            ignore_rules: IgnoreRules::empty(""),
-            charset: self.charset,
-        })
+        let proxy = self.proxy;
+        Ok((
+            Config {
+                addr,
+                user: self.user,
+                client: self.client,
+                // The session confines every server-requested local file operation
+                // to `cwd`. An empty root resolves to nothing, so all of them are
+                // refused.
+                cwd: String::new(),
+                host: self.host,
+                insecure: false,
+                ca_file: self.ca_file,
+                password: None,
+                input_spec: None,
+                verbose: false,
+                tickets: self.tickets,
+                ticket_store: self.ticket_store,
+                trust: self.trust,
+                print_output: None,
+                print_range: None,
+                ignore_rules: IgnoreRules::empty(""),
+                charset: self.charset,
+            },
+            proxy,
+        ))
     }
 }
 
@@ -536,6 +549,104 @@ mod tests {
         assert_eq!(cfg.password, None);
         assert!(!cfg.insecure);
         assert!(cfg.cwd.is_empty());
+    }
+
+    #[test]
+    fn into_read_only_config_with_proxy_preserves_proxy_and_strips_secrets() {
+        let env = map(&[("P4PASSWD", "env-secret"), ("FCCPASSWD", "fcc-env-secret")]);
+        let resolved = resolve_with(
+            &map(&[
+                ("P4PORT", "ssl:depot.example:1666"),
+                ("P4PASSWD", "file-secret"),
+                ("FORCECRAFT_PROXY", "http://127.0.0.1:8080"),
+            ]),
+            &env,
+            &ConnectionOverrides {
+                password: Some("override-secret".into()),
+                insecure: true,
+                ..Default::default()
+            },
+            CredentialPolicy::TicketOnly,
+        )
+        .unwrap();
+        let (cfg, proxy) = resolved.into_read_only_config_with_proxy().unwrap();
+        assert_eq!(
+            proxy,
+            Some(ProxyConfig {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".into(),
+                port: 8080,
+            })
+        );
+        assert_eq!(cfg.password, None);
+        assert!(!cfg.insecure);
+        assert!(cfg.cwd.is_empty());
+        assert!(cfg.addr.tls);
+
+        let socks = resolve_with(
+            &map(&[("FORCECRAFT_PROXY", "socks5://127.0.0.1:1080")]),
+            &BTreeMap::new(),
+            &ConnectionOverrides::default(),
+            CredentialPolicy::TicketOnly,
+        )
+        .unwrap();
+        let (_, proxy) = socks.into_read_only_config_with_proxy().unwrap();
+        assert_eq!(
+            proxy,
+            Some(ProxyConfig {
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+            })
+        );
+
+        let disabled = resolve_with(
+            &map(&[("FORCECRAFT_PROXY", "none")]),
+            &BTreeMap::new(),
+            &ConnectionOverrides::default(),
+            CredentialPolicy::TicketOnly,
+        )
+        .unwrap();
+        let (_, proxy) = disabled.into_read_only_config_with_proxy().unwrap();
+        assert_eq!(proxy, None);
+
+        let bad_proxy = resolve_with(
+            &map(&[("FORCECRAFT_PROXY", "https://127.0.0.1:8443")]),
+            &BTreeMap::new(),
+            &ConnectionOverrides::default(),
+            CredentialPolicy::TicketOnly,
+        )
+        .err()
+        .expect("unsupported proxy scheme must fail closed");
+        assert!(bad_proxy.contains("unsupported proxy scheme"), "{bad_proxy}");
+
+        // Even a mutated AllowPassword resolution drops password and insecure.
+        let mut mutated = resolve_with(
+            &map(&[
+                ("P4PASSWD", "secret"),
+                ("FORCECRAFT_PROXY", "127.0.0.1:3128"),
+            ]),
+            &BTreeMap::new(),
+            &ConnectionOverrides {
+                insecure: true,
+                ..Default::default()
+            },
+            CredentialPolicy::AllowPassword,
+        )
+        .unwrap();
+        mutated.port = "127.0.0.1:1666".into();
+        let (cfg, proxy) = mutated.into_read_only_config_with_proxy().unwrap();
+        assert_eq!(cfg.password, None);
+        assert!(!cfg.insecure);
+        assert!(cfg.cwd.is_empty());
+        assert_eq!(
+            proxy,
+            Some(ProxyConfig {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".into(),
+                port: 3128,
+            })
+        );
     }
 
     #[test]
