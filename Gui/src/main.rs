@@ -5208,7 +5208,7 @@ fn update_policy_rows() -> [(bool, Option<&'static str>); 2] {
 const PREF_IP_TICKETS_REASON: &str =
     "Unavailable: the client core stores one ticket per server and user; it has no IP-specific ticket mode.";
 const UNSHELVE_OVERWRITE_REASON: &str =
-    "Required: the core restores the shelf over the workspace file; choose a target and review the file list.";
+    "When off, open files and files with local changes are left alone and reported.";
 
 fn pref_refusal_rows() -> [(&'static str, &'static str); 1] {
     [("Use IP-specific tickets when logging in", PREF_IP_TICKETS_REASON)]
@@ -7635,6 +7635,8 @@ struct UnshelveDialog {
     source: u32,
     target: u32,
     included: BTreeSet<String>,
+    /// Replaces open files and local changes. Never remembered.
+    overwrite: bool,
     delete_after: bool,
     completed: bool,
     error: Option<String>,
@@ -36177,6 +36179,7 @@ impl App {
             source,
             target: 0,
             included,
+            overwrite: false,
             delete_after: self.unshelve_delete_after,
             completed: false,
             error: None,
@@ -36220,8 +36223,15 @@ impl App {
             "-c".to_string(),
             target.to_string(),
         ];
+        if dialog.overwrite {
+            args.push("-f".to_string());
+        }
         if !all.is_empty() && dialog.included != all {
             args.extend(dialog.included.iter().cloned());
+            // The server only deletes whole shelves, with the files left there.
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.delete_after = false;
+            }
         }
         self.start(Job::Unshelve, "user-unshelve", args);
         if self.busy.is_none() {
@@ -36239,6 +36249,9 @@ impl App {
             if let Some(dialog) = self.unshelve.as_mut() {
                 dialog.error = Some(message);
             }
+            // Files that were not refused are open now.
+            let target = self.unshelve.as_ref().map(|dialog| dialog.target);
+            self.refresh_after_shelf(target);
             return;
         }
         let (source, target, delete_after) = match self.unshelve.as_ref() {
@@ -77911,13 +77924,9 @@ impl App {
                 ui.label(RichText::new(SHELF_PREVIEW_NOTE).color(theme_text_dim()));
                 ui.separator();
                 ui.label(RichText::new("Options").strong());
-                let mut forced_overwrite = true;
-                ui.add_enabled(
-                    false,
-                    egui::Checkbox::new(
-                        &mut forced_overwrite,
-                        "Overwrite workspace files (required by the client core)",
-                    ),
+                ui.checkbox(
+                    &mut dialog.overwrite,
+                    "Replace open files and local changes",
                 );
                 ui.label(
                     RichText::new(UNSHELVE_OVERWRITE_REASON)
@@ -77925,10 +77934,14 @@ impl App {
                         .size(10.5),
                 );
                 if ui
-                    .checkbox(
-                        &mut dialog.delete_after,
-                        "Delete the shelved files after a successful unshelve",
+                    .add_enabled(
+                        dialog.included == all,
+                        egui::Checkbox::new(
+                            &mut dialog.delete_after,
+                            "Delete the shelved files after a successful unshelve",
+                        ),
                     )
+                    .on_disabled_hover_text("Files left on the shelf would be deleted too")
                     .changed()
                 {
                     self.unshelve_delete_after = dialog.delete_after;
@@ -90729,6 +90742,7 @@ mod shelf_workflow_tests {
             source,
             target: 0,
             included: path_set(paths),
+            overwrite: false,
             delete_after,
             completed: false,
             error: None,
@@ -90999,7 +91013,10 @@ mod shelf_workflow_tests {
         // A per-file subset is sent as a real operand and leaves the shelf as
         // it was; no error is raised for a partial restore.
         app.unshelve.as_mut().unwrap().included = subset.clone();
+        app.unshelve.as_mut().unwrap().delete_after = true;
         app.apply_unshelve();
+        // The files left on the shelf must not go with it.
+        assert!(!app.unshelve.as_ref().unwrap().delete_after);
         let command = app
             .activity
             .back()
@@ -91012,6 +91029,14 @@ mod shelf_workflow_tests {
             app.shelves.get(&7).unwrap().files,
             strings(&["//depot/a.txt", "//depot/b.txt"])
         );
+
+        // Replacing local work is asked for each time.
+        app.busy = None;
+        app.shelf_stage = ShelfStage::Idle;
+        app.unshelve.as_mut().unwrap().overwrite = true;
+        app.apply_unshelve();
+        let command = &app.activity.back().unwrap().command;
+        assert_eq!(command, "fcc user-unshelve -s 7 -c 0 -f //depot/a.txt");
 
         // A failed unshelve keeps the source shelf, the target and the error.
         app.unshelve.as_mut().unwrap().included = all.clone();
@@ -106883,7 +106908,6 @@ mod client_correctness_tests {
             assert!(!label.is_empty());
             assert!(reason.starts_with("Unavailable:"), "{reason}");
         }
-        assert!(UNSHELVE_OVERWRITE_REASON.starts_with("Required:"));
         let note = find_text_text_cap_note();
         assert!(note.contains(&FIND_TEXT_LINE_MAX_CHARS.to_string()));
         assert!(note.contains(&(FIND_TEXT_TOTAL_MAX_BYTES / (1024 * 1024)).to_string()));

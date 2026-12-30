@@ -1166,6 +1166,16 @@ struct ShelvedFile {
     content_size: u64,
     #[serde(default)]
     content_digest: String,
+    /// Revision the change started from. 0 for new files, and in shelves saved
+    /// before this was kept.
+    #[serde(default)]
+    base_rev: u32,
+    /// Empty in older shelves; the type of the depot file applies then.
+    #[serde(default)]
+    file_type: String,
+    /// Depot path of the other half of a move.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    moved: String,
 }
 
 /// A job (issue) tracked by the server.
@@ -1207,7 +1217,7 @@ struct OpenedFile {
     #[serde(default)]
     epoch: u64,
     /// Depot path of the other half of a move. Empty for opens saved before
-    /// this was kept, and for unshelved ones.
+    /// this was kept, and for those of older shelves.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     moved: String,
 }
@@ -15829,7 +15839,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut fseq: u32 = 0;
     let mut submit: Option<Submit> = None;
     let mut shelve: Option<ShelveState> = None;
-    let mut unshelve_pending: usize = 0;
+    // Sent shelved files, their base revision and what to say once they arrived.
+    let mut unshelving: VecDeque<(OpenedFile, u32, String)> = VecDeque::new();
     let mut revert_pending: usize = 0;
     let mut diff_pending: usize = 0;
     let mut sync_pending: usize = 0;
@@ -21810,47 +21821,69 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue;
                         }
-                        unshelve_pending = files.len();
+                        let force = args.iter().any(|a| *a == b"-f".as_slice());
+                        unshelving.clear();
                         for f in &files {
                             // Unshelve writes back through the workspace view, not a
                             // basename at the client root; a nested depot path must
                             // land on its mapped local file.
                             let local = local_for(&cwd, &f.depot_file);
-                            let head_type = state
-                                .write_ok()
-                                .files
-                                .get(&f.depot_file)
-                                .map(|record| record.head_type.clone())
-                                .unwrap_or_else(|| "text".to_string());
-                            state.write_ok().opened.insert(
-                                open_key(&client, &local),
-                                OpenedFile {
-                                    moved: String::new(),
-                                    epoch: server_epoch(root),
-                                    depot_file: f.depot_file.clone(),
-                                    action: f.action.clone(),
-                                    local_file: local.clone(),
-                                    change: target_change,
-                                    locked: false,
-                                    client: client.clone(),
-                                    file_type: head_type.clone(),
-                                },
-                            );
-                            let rev = {
-                                let st = state.write_ok();
-                                st.files.get(&f.depot_file).map(|r| r.head_rev).unwrap_or(1)
+                            let (record, open, had, conflict) = {
+                                let st = state.read_ok();
+                                (
+                                    st.files.get(&f.depot_file).cloned(),
+                                    st.opened.get(&open_key(&client, &local)).map(|o| o.action.clone()),
+                                    st.have_rev.get(&have_key(&client, &f.depot_file)).copied(),
+                                    exclusive_open_conflict(&st, &client, &f.depot_file),
+                                )
                             };
-                            send_message_line(
-                                &mut stream,
-                                "318773759",
-                                "%depotFile%%depotRev% - unshelved, opened for %action%",
-                                &[
-                                    ("depotFile", &f.depot_file),
-                                    ("depotRev", &format!("#{}", rev)),
-                                    ("action", &f.action),
-                                ],
-                            )?;
-                            let binary = wire_binary_type(&head_type);
+                            let refused = match (open.filter(|_| !force), conflict) {
+                                (Some(action), _) => Some(format!(
+                                    "{} - not unshelved, already open for {action}. \
+                                     Revert it, or use unshelve -f to replace your version.",
+                                    f.depot_file
+                                )),
+                                (None, Some((owner, other))) => Some(format!(
+                                    "{} - not unshelved, locked by {owner}@{other}.",
+                                    f.depot_file
+                                )),
+                                (None, None) => None,
+                            };
+                            if let Some(message) = refused {
+                                send_message_line(&mut stream, "805379477", "%message%", &[("message", &message)])?;
+                                continue;
+                            }
+                            let kind = record.as_ref().map(|record| record.head_type.clone());
+                            let kind = Some(f.file_type.clone())
+                                .filter(|kind| !kind.is_empty())
+                                .or(kind)
+                                .unwrap_or_else(|| "text".to_string());
+                            let file = OpenedFile {
+                                moved: f.moved.clone(),
+                                epoch: server_epoch(root),
+                                depot_file: f.depot_file.clone(),
+                                action: f.action.clone(),
+                                local_file: local.clone(),
+                                change: target_change,
+                                locked: filetype_is_exclusive(&kind),
+                                client: client.clone(),
+                                file_type: kind.clone(),
+                            };
+                            let rev = match f.base_rev {
+                                0 => record.as_ref().map_or(1, |record| record.head_rev),
+                                base => base,
+                            };
+                            let said = format!(
+                                "{}#{rev} - unshelved, opened for {}",
+                                f.depot_file, f.action
+                            );
+                            // Its submit deletes the local copy; there is no text to send.
+                            if deletes_file(&f.action) {
+                                open_unshelved(&mut state.write_ok(), file, f.base_rev);
+                                send_message_line(&mut stream, "318773759", "%message%", &[("message", &said)])?;
+                                continue;
+                            }
+                            let binary = wire_binary_type(&kind);
                             if !binary && !wire_charset.is_utf8() {
                                 if let Err(error) = check_text_body_encodable(
                                     wire_charset,
@@ -21864,8 +21897,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         "%message%",
                                         &[("message", &error)],
                                     )?;
-                                    send_release(&mut stream)?;
-                                    continue 'session;
+                                    continue;
                                 }
                             }
                             let (size, digest) = stored_size_digest(
@@ -21874,17 +21906,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 &f.content_digest,
                             );
                             let size = size.to_string();
+                            let executable = filetype_parts(&kind).1.contains('x');
                             let mut of = Message::new();
                             of.put("path", local.as_str())
-                                .put("perms", filetype_download_perms(&head_type))
-                                .put("fileType", head_type.as_str())
+                                .put("perms", if executable { "rwx" } else { "rw" })
+                                .put("fileType", kind.as_str())
                                 .put("type", "001")
                                 .put("serverSize", size.as_str())
                                 .put("fileSize", size.as_str())
                                 .put("digest", digest.as_str())
                                 .put("handle", "unshelve")
                                 .put("func", "client-OpenFile");
-                            prepare_open_for_wire(&mut of, wire_charset, &head_type);
+                            if !force {
+                                let digest = record.as_ref().map_or_else(String::new, |record| {
+                                    let had = had.unwrap_or(0);
+                                    synced_digest(state, root, record, &f.depot_file, had, wire_charset)
+                                });
+                                of.put("haveDigest", digest);
+                            }
+                            prepare_open_for_wire(&mut of, wire_charset, &kind);
                             send(&mut stream, &of)?;
                             send_content_file_chunks_wire(
                                 &mut stream,
@@ -21901,6 +21941,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("handle", "unshelve")
                                 .put("func", "client-CloseFile");
                             send(&mut stream, &cf)?;
+                            unshelving.push_back((file, f.base_rev, said));
                             let token = new_token();
                             let workrec = make_work_rec(&client, &user, &local, &f.depot_file);
                             let mut have = Vec::new();
@@ -21928,6 +21969,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let mut fl = Message::new();
                         fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                         send(&mut stream, &fl)?;
+                        // The last answer sends it otherwise.
+                        if unshelving.is_empty() {
+                            send_release(&mut stream)?;
+                        }
                     }
                     Some(_) => {
                         send_message_line(
@@ -23017,18 +23062,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "dm-UnshelveFile" => {
-                if unshelve_pending > 0 {
-                    unshelve_pending -= 1;
+            "dm-UnshelveFile" | "dm-UnshelveFileFailed" => {
+                // Answers come in the order the files were sent.
+                let sent = unshelving.pop_front();
+                if let Some((file, base, said)) = sent.filter(|_| msg.func() == Some("dm-UnshelveFile")) {
+                    open_unshelved(&mut state.write_ok(), file, base);
+                    send_message_line(&mut stream, "318773759", "%message%", &[("message", &said)])?;
                 }
-                if unshelve_pending == 0 {
+                if unshelving.is_empty() {
                     send_release(&mut stream)?;
                 }
-            }
-
-            "dm-UnshelveFileFailed" => {
-                unshelve_pending = 0;
-                send_release(&mut stream)?;
             }
 
             "user-labelsync" => {
@@ -25267,6 +25310,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 content_id: rv.content_id.clone(),
                                 content_size: rv.content_size,
                                 content_digest: rv.content_digest.clone(),
+                                base_rev: rv.rev - 1,
+                                file_type: file.head_type.clone(),
+                                moved: String::new(),
                             });
                             let prev = file.revisions.iter().filter(|r| r.rev < rv.rev).max_by_key(|r| r.rev).cloned();
                             match prev {
@@ -29702,11 +29748,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         {
                             let st = state.read_ok();
                             for (depot, local) in &s.files {
-                                let action = st
-                                    .opened
-                                    .get(&open_key(&client, local))
-                                    .map(|o| o.action.clone())
-                                    .unwrap_or_else(|| "edit".to_string());
+                                let open = st.opened.get(&open_key(&client, local));
+                                let action = open.map_or("edit", |o| o.action.as_str()).to_string();
+                                let adds = matches!(action.as_str(), "add" | "branch" | "move/add");
+                                let base = st.have_rev.get(&have_key(&client, depot)).copied();
                                 let snapshot = match spools.remove(depot) {
                                     Some(spool) => spool.commit(root)?,
                                     None if deletes_file(&action) => ContentSnapshot::of_head(&st, depot),
@@ -29719,6 +29764,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     content_id: snapshot.content_id,
                                     content_size: snapshot.content_size,
                                     content_digest: snapshot.content_digest,
+                                    base_rev: base.filter(|_| !adds).unwrap_or(0),
+                                    file_type: open.map_or_else(String::new, |o| o.file_type.clone()),
+                                    moved: open.map_or_else(String::new, |o| o.moved.clone()),
                                 });
                             }
                         }
@@ -32133,6 +32181,18 @@ fn move_partner<'a>(st: &'a State, file: &OpenedFile) -> Option<&'a OpenedFile> 
     st.opened.values().find(|o| {
         o.client == file.client && o.depot_file == file.moved && o.moved == file.depot_file
     })
+}
+
+/// Opens a file that came from a shelf. The workspace then counts as having the
+/// revision the shelved change started from, so a submit asks to resolve what
+/// was submitted since.
+fn open_unshelved(st: &mut State, file: OpenedFile, base: u32) {
+    if base > 0 {
+        let hk = have_key(&file.client, &file.depot_file);
+        st.have.insert(hk.clone(), file.local_file.clone());
+        st.have_rev.insert(hk, base);
+    }
+    st.opened.insert(file.key(), file);
 }
 
 /// Adds the other half of every move in `files`.
@@ -43038,6 +43098,106 @@ mod stream_creation_tests {
         // Nobody answers for a refused file.
         let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["x"])]);
         assert_eq!(frames.iter().filter(|f| f.func() == Some("release")).count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unshelve_keeps_local_work_and_what_the_shelf_was_made_from() {
+        let (root, state, ws) = case_workspace("unshelve-safe");
+        for name in ["a", "b", "c", "m"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+        }
+        let shelved = |name: &str, action: &str, base_rev: u32, kind: &str, moved: &str| ShelvedFile {
+            depot_file: format!("//depot/{name}"),
+            action: action.to_string(),
+            content: b"shelved".to_vec(),
+            content_id: String::new(),
+            content_size: 7,
+            content_digest: md5_hex(b"shelved"),
+            base_rev,
+            file_type: kind.to_string(),
+            moved: moved.to_string(),
+        };
+        let change = ChangeRecord {
+            number: 9,
+            user: "u".to_string(),
+            client: "wsa".to_string(),
+            time: 0,
+            description: "x".to_string(),
+            files: Vec::new(),
+            status: "shelved".to_string(),
+            shelved: vec![
+                shelved("a", "edit", 1, "text", ""),
+                shelved("b", "edit", 1, "text", ""),
+                shelved("c", "delete", 1, "text", ""),
+                shelved("new", "add", 0, "binary+x", ""),
+                shelved("m", "move/delete", 1, "text", "//depot/m2"),
+                shelved("m2", "move/add", 0, "text", "//depot/m"),
+            ],
+            unsubmitted: false,
+            shelf_specs: Vec::new(),
+            global: false,
+        };
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(9, change);
+            // Someone submitted meanwhile, and this workspace got it.
+            for name in ["a", "b", "c"] {
+                let depot = format!("//depot/{name}");
+                st.files.get_mut(&depot).unwrap().head_rev = 3;
+                st.have_rev.insert(have_key("wsa", &depot), 3);
+            }
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: "//depot/b".to_string(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/b"),
+                change: 4,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let answer = |func: &str| {
+            let mut answer = Message::new();
+            answer.put("func", func);
+            answer
+        };
+        let sent = |frames: &[Message]| {
+            let opens = frames.iter().filter(|f| f.func() == Some("client-OpenFile"));
+            opens.map(|f| (f.get_str("path").unwrap().to_string(), f.get_str("haveDigest").is_some())).collect::<Vec<_>>()
+        };
+        let released = |frames: &[Message]| frames.iter().filter(|f| f.func() == Some("release")).count();
+        let ask = |flags: &[&str]| cwd_args("user-unshelve", &ws, &[&["-s", "9", "-c", "9"], flags].concat());
+
+        // The open file is not sent; the client keeps its own copy of the last.
+        let (yes, no) = (answer("dm-UnshelveFile"), answer("dm-UnshelveFileFailed"));
+        let frames = run(&root, &state, &[ask(&[]), yes.clone(), yes.clone(), no]);
+        let paths: Vec<_> = ["a", "new", "m2"].iter().map(|name| (format!("{ws}/{name}"), true)).collect();
+        assert_eq!(sent(&frames), paths, "{frames:?}");
+        assert_eq!(released(&frames), 1);
+        {
+            let st = state.read_ok();
+            let open = |name: &str| st.opened.get(&open_key("wsa", &format!("{ws}/{name}")));
+            assert_eq!((open("b").unwrap().change, open("m2").is_none()), (4, true));
+            assert_eq!(open("new").unwrap().file_type, "binary+x");
+            assert_eq!(open("m").unwrap().moved, "//depot/m2");
+            assert_eq!(open("c").unwrap().action, "delete");
+            assert_eq!(st.have_rev[&have_key("wsa", "//depot/a")], 1);
+            assert_eq!(st.have_rev[&have_key("wsa", "//depot/b")], 3);
+            // Submitting it asks to resolve the two newer revisions first.
+            let old = outdated_for_submit(&st, "wsa", &[open("a").unwrap().clone()]);
+            assert_eq!((old[0].1, old[0].2), (3, 1));
+        }
+
+        // Everything open already: nobody answers, the client still goes on.
+        let frames = run(&root, &state, &[ask(&["//depot/a", "//depot/b"])]);
+        assert_eq!((sent(&frames).len(), released(&frames)), (0, 1), "{frames:?}");
+
+        let frames = run(&root, &state, &[ask(&["-f", "//depot/b"]), yes]);
+        assert_eq!(sent(&frames), [(format!("{ws}/b"), false)]);
+        assert_eq!(state.read_ok().opened[&open_key("wsa", &format!("{ws}/b"))].change, 9);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -55471,6 +55631,12 @@ mod lazy_write_tests {
         }
     }
 
+    fn frame(func: &str) -> Message {
+        let mut frame = Message::new();
+        frame.put("func", func);
+        frame
+    }
+
     #[test]
     fn unshelve_opens_the_view_mapped_local_path() {
         let root = scratch("unshelve-path");
@@ -55496,6 +55662,9 @@ mod lazy_write_tests {
                         content_id,
                         content_size: 3,
                         content_digest: md5_hex(b"two"),
+                        base_rev: 0,
+                        file_type: String::new(),
+                        moved: String::new(),
                     }],
                     unsubmitted: false,
                     shelf_specs: Vec::new(),
@@ -55506,7 +55675,7 @@ mod lazy_write_tests {
         let mut unshelve = message("user-unshelve", "alice", "ws1", cwd);
         unshelve.put("", "-s").put("", "7");
 
-        let output = run(&root_s, &state, &[unshelve]);
+        let output = run(&root_s, &state, &[unshelve, frame("dm-UnshelveFile")]);
         let frames = decode_all(&output);
         let open = frames
             .iter()
@@ -55562,6 +55731,9 @@ mod lazy_write_tests {
                         content_id,
                         content_size: 7,
                         content_digest: md5_hex(b"shelved"),
+                        base_rev: 0,
+                        file_type: String::new(),
+                        moved: String::new(),
                     }],
                     unsubmitted: false,
                     shelf_specs: Vec::new(),
@@ -55643,6 +55815,9 @@ mod lazy_write_tests {
                 content_id,
                 content_size: 3,
                 content_digest: md5_hex(b"two"),
+                base_rev: 0,
+                file_type: String::new(),
+                moved: String::new(),
             }],
             shelf_specs: Vec::new(),
             global,
@@ -55739,7 +55914,7 @@ mod lazy_write_tests {
 
         let mut unshelve = message("user-unshelve", "bob", "ws2", "/ws");
         unshelve.put("", "-s").put("", "7");
-        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        let frames = decode_all(&run(&root_s, &state, &[unshelve, frame("dm-UnshelveFile")]));
         let open = frames
             .iter()
             .find(|frame| frame.func() == Some("client-OpenFile"))
@@ -55801,6 +55976,9 @@ mod lazy_write_tests {
                 content_id: write_blob(&root_s, b"one").unwrap(),
                 content_size: 3,
                 content_digest: md5_hex(b"one"),
+                base_rev: 0,
+                file_type: String::new(),
+                moved: String::new(),
             });
             rec.files = vec![a.to_string(), b.to_string()];
             state.changes.insert(7, rec);
@@ -55874,6 +56052,9 @@ mod lazy_write_tests {
                 content_id: write_blob(&root_s, b"one").unwrap(),
                 content_size: 3,
                 content_digest: md5_hex(b"one"),
+                base_rev: 0,
+                file_type: String::new(),
+                moved: String::new(),
             });
             rec.files = vec![a.to_string(), b.to_string()];
             state.changes.insert(7, rec);
@@ -55881,7 +56062,7 @@ mod lazy_write_tests {
         let mut unshelve = message("user-unshelve", "alice", "ws1", "/ws");
         unshelve.put("", "-s").put("", "7").put("", a);
 
-        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        let frames = decode_all(&run(&root_s, &state, &[unshelve, frame("dm-UnshelveFile")]));
         let opened = frames
             .iter()
             .filter(|frame| frame.func() == Some("client-OpenFile"))
@@ -56107,7 +56288,7 @@ mod lazy_write_tests {
 
         let mut unshelve = message("user-unshelve", "bob", "ws2", "/ws");
         unshelve.put("", "-s").put("", "7");
-        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        let frames = decode_all(&run(&root_s, &state, &[unshelve, frame("dm-UnshelveFile")]));
         assert!(
             !frames
                 .iter()
@@ -56338,7 +56519,7 @@ mod lazy_write_tests {
             .put("", "7")
             .put("", "-c")
             .put("", "9");
-        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        let frames = decode_all(&run(&root_s, &state, &[unshelve, frame("dm-UnshelveFile")]));
         assert!(
             !frames
                 .iter()
@@ -56568,6 +56749,9 @@ mod lazy_write_tests {
                             content_id,
                             content_size: 3,
                             content_digest: md5_hex(b"two"),
+                            base_rev: 0,
+                            file_type: String::new(),
+                            moved: String::new(),
                         }],
                         unsubmitted: true,
                         shelf_specs: Vec::new(),

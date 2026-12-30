@@ -642,7 +642,7 @@ const UNSHELVE_OPTIONS: &[Opt] = &[
     refuse("-r", false),
     refuse("-Af", false),
     refuse("-As", false),
-    refuse("-f", false),
+    pass("-f", false),
 ];
 
 const RESHELVE_OPTIONS: &[Opt] = &[
@@ -944,10 +944,6 @@ fn refusal_reason(command: &str, flag: &str) -> String {
         }
         ("unshelve", "-As") => {
             "the unshelve request has no archive-submit mode"
-        }
-        ("unshelve", "-f") => {
-            "unshelve already replaces the workspace copy; the request has no separate force \
-             field"
         }
         ("reshelve", "-p") => {
             "the reshelve request has no preview mode; -s names the source and -c the target"
@@ -3861,9 +3857,9 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
              \x20 -c CHANGE       put the restored opens into CHANGE\n\
              \x20 FILE ...        restore only these shelved files, keeping the rest on the shelf\n\
              \x20 -S, --stream STREAM  restore the named shelved stream spec\n\
-             \x20 -p, -r, -f, -Af, -As  refused: unshelve always replaces the workspace copy\n\
-             \x20  and the request has no preview, replace-shelf or archive\n\
-             \x20  field\n"
+             \x20 -f              replace open files and local changes\n\
+             \x20 -p, -r, -Af, -As  refused: the request has no preview, replace-shelf or\n\
+             \x20  archive field\n"
         }
         "reshelve" => {
             "options:\n\
@@ -4172,8 +4168,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "unshelve",
         summary: "restore a shelf or a shelved stream spec",
-        usage: "unshelve [-s CHANGE] [-c CHANGE] [-S STREAM | FILE ...]",
-        detail: "Opens the shelved files in the workspace. `-s` names the shelf and `-c` selects the receiving changelist; the default is the default changelist. FILE operands restore only those files and keep the rest on the shelf. `-S` restores a shelved stream spec and needs stream write access.",
+        usage: "unshelve [-f] [-s CHANGE] [-c CHANGE] [-S STREAM | FILE ...]",
+        detail: "Opens the shelved files in the workspace. `-s` names the shelf and `-c` selects the receiving changelist; the default is the default changelist. Open files and local changes are left alone and reported; `-f` replaces them. FILE operands restore only those files and keep the rest on the shelf. `-S` restores a shelved stream spec and needs stream write access.",
     },
     CommandDoc {
         topic: "reshelve",
@@ -7655,7 +7651,7 @@ mod tests {
             ("shelve", vec!["-c", "12", "-S", "//streams/dev"]),
             ("shelve", vec!["-c", "12", "//depot/a.txt"]),
             ("unshelve", vec!["-s", "12", "-c", "13", "-S", "//streams/dev"]),
-            ("unshelve", vec!["-s", "12", "//depot/a.txt"]),
+            ("unshelve", vec!["-f", "-s", "12", "//depot/a.txt"]),
             ("reshelve", vec!["-s", "12", "-c", "13"]),
             ("stream", vec!["-o", "-i", "-d", "-t", "mainline", "-P", "//p/main"]),
         ] {

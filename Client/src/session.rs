@@ -1325,8 +1325,9 @@ impl<'a> Session<'a> {
                 .is_some_and(|had| has_local_work(target, &[had, expected_digest.as_str()]))
         });
         if let Some(target) = changed {
+            let command = if msg.get_str("handle") == Some("unshelve") { "unshelve" } else { "sync" };
             let message = format!(
-                "fcc: {} has local changes and was not replaced; move it away, or use sync -f to drop them",
+                "fcc: {} has local changes and was not replaced; move it away, or use {command} -f to drop them",
                 target.display()
             );
             self.report(&message, true);
@@ -1936,6 +1937,9 @@ impl<'a> Session<'a> {
         };
         let func = match msg.get_str("decline") {
             Some("dm-SkippedFile") if std::mem::take(&mut self.skipped) => "dm-SkippedFile",
+            Some("dm-UnshelveFileFailed") if std::mem::take(&mut self.skipped) => {
+                "dm-UnshelveFileFailed"
+            }
             _ => func,
         };
 
