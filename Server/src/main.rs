@@ -29935,7 +29935,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-TookFile" | "dm-SkippedFile" => {
-                if msg.func() == Some("dm-SkippedFile") {
+                if sync_pending > 0 && msg.func() == Some("dm-SkippedFile") {
                     // The file did not arrive, so the workspace still has what
                     // it had before.
                     let had = msg.get_str("hadRev").and_then(|rev| rev.parse::<u32>().ok());
@@ -42289,7 +42289,8 @@ mod stream_creation_tests {
                 continue;
             }
             let frames = run(&root, &state, &[cwd_args("user-submit", &ws, &["-d", "x"])]);
-            assert!(format!("{frames:?}").contains("must resolve"), "{case}: {frames:?}");
+            let refused = |f: &Message| f.get_str("line").is_some_and(|t| t.contains("must resolve"));
+            assert!(frames.iter().any(refused), "{case}: {frames:?}");
             let st = state.read_ok();
             assert_eq!(st.opened.len(), 1, "{case}: the work stays open");
             assert!(!st.resolves.values().next().unwrap().resolved, "{case}");
