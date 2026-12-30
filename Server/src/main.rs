@@ -15882,7 +15882,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut mfa_pending_groups: Vec<String> = Vec::new();
     let mut mfa_pending_ldap = false;
     let mut deferred: Vec<Message> = Vec::new();
-    let mut reconcile_mode = false;
+    let mut scan = Scan::default();
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
     let mut reconcile_expected = 0usize;
     let mut reconcile_queue: VecDeque<Message> = VecDeque::new();
@@ -15891,7 +15891,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     // Files of the present add, edit or delete the client still has to answer.
     let mut opening = 0usize;
     let mut clean_mode = false;
-    let mut clean_preview = false;
     let mut passwd_first: Option<String> = None;
     let mut passwd_target: Option<String> = None;
 
@@ -16294,6 +16293,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     | "user-where"
                     | "user-status"
                     | "user-reconcile"
+                    | "user-rec"
                     | "user-integrate"
                     | "user-copy"
                     | "user-merge"
@@ -20700,39 +20700,55 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-status" | "user-reconcile" | "user-rec" => {
-                let preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
-                reconcile_mode = msg.func() == Some("user-reconcile") && !preview;
+                clean_mode = false;
+                scan = match start_scan(&mut stream, state, &msg, &user, &client, &cwd)? {
+                    Some(scan) => scan,
+                    None => continue 'session,
+                };
                 reconcile_seen.clear();
                 reconcile_queue.clear();
-                let have: Vec<(String, String)> = {
-                    let st = state.write_ok();
-                    let prefix = format!("{}\u{1}", client);
-                    st.have
-                        .iter()
-                        .filter(|(k, _)| k.starts_with(&prefix))
-                        .map(|(k, l)| (k[prefix.len()..].to_string(), l.clone()))
-                        .collect()
-                };
+                let mut have: Vec<(String, String, Option<u32>)> = Vec::new();
+                {
+                    let mut st = state.write_ok();
+                    let prefix = have_key(&client, "");
+                    let mut older = Vec::new();
+                    for (key, local) in st.have.iter() {
+                        let Some(depot) = key.strip_prefix(&prefix) else { continue };
+                        // Every tracked file of the folder: the client takes
+                        // the others there for new ones.
+                        if scan.dir != cwd && !local.starts_with(&format!("{}/", scan.dir)) {
+                            continue;
+                        }
+                        let head = st.files.get(depot).map(|rec| rec.head_rev);
+                        let old = st.have_rev.get(key).copied().filter(|rev| head != Some(*rev));
+                        if old.is_some() {
+                            older.push(depot.to_string());
+                        }
+                        have.push((depot.to_string(), local.clone(), old));
+                    }
+                    metadata::hydrate_histories(&mut st, root, &older);
+                }
                 reconcile_expected = have.len();
                 if have.is_empty() {
-                    send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+                    send_reconcile_adds(&mut stream, &mut fseq, &scan.dir)?;
                 } else {
                     let token = new_token();
                     let mut have_sorted = have;
                     have_sorted.sort_by(|a, b| a.1.cmp(&b.1));
                     let count = have_sorted.len();
-                    for (i, (depot, local)) in have_sorted.iter().enumerate() {
+                    for (i, (depot, local, old)) in have_sorted.iter().enumerate() {
                         let digest = {
                             let st = state.write_ok();
                             st.files
                                 .get(depot)
                                 .map(|r| {
-                                    stored_size_digest(
-                                        &r.content,
-                                        r.content_size,
-                                        &r.content_digest,
-                                    )
-                                    .1
+                                    // The synced revision, not a newer one.
+                                    let old = old.and_then(|old| r.revisions.iter().find(|v| v.rev == old));
+                                    let (content, size, digest) = match old {
+                                        Some(v) => (&v.content, v.content_size, &v.content_digest),
+                                        None => (&r.content, r.content_size, &r.content_digest),
+                                    };
+                                    stored_size_digest(content, size, digest).1
                                 })
                                 .unwrap_or_default()
                         };
@@ -20760,7 +20776,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // later `have` join ignores paths outside this workspace.
                 reconcile_seen.push((path, status));
                 if !reconcile_seen.is_empty() && reconcile_seen.len() >= reconcile_expected {
-                    send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+                    send_reconcile_adds(&mut stream, &mut fseq, &scan.dir)?;
                 } else if reconcile_seen.len() % RECONCILE_BATCH == 0 {
                     send_reconcile_batch(&mut stream, &mut fseq, &mut reconcile_queue)?;
                 }
@@ -20783,8 +20799,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 adds.truncate(10_000);
                 if clean_mode {
                     clean_mode = false;
+                    let mut plan = Vec::new();
                     for path in &adds {
                         let depot = depot_for(&cwd, path);
+                        if !scan.covers(&depot) {
+                            continue;
+                        }
                         let hk = have_key(&client, &depot);
                         let tracked = {
                             let st = state.read_ok();
@@ -20801,145 +20821,152 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "%depotFile%%haveRev% - deleted as %localPath%",
                             &[("depotFile", &depot), ("haveRev", "#none"), ("localPath", path)],
                         )?;
-                        if !clean_preview {
+                        plan.push(depot);
+                        if !scan.preview {
                             let mut df = Message::new();
                             df.put("path", path.as_str()).put("func", "client-DeleteFile");
                             send(&mut stream, &df)?;
                         }
                     }
+                    scan.report_unmatched(&mut stream, &plan)?;
                     send_release(&mut stream)?;
                     continue;
                 }
                 let mut flush = Message::new();
                 flush.put("func", "client-ReconcileFlush");
                 send(&mut stream, &flush)?;
-                let st = state.write_ok();
-                for (local, status) in &reconcile_seen {
-                    // Most files are unchanged; skip them before the lookup,
-                    // which walks every synced file.
-                    if status == "same" {
-                        continue;
-                    }
-                    let Some((depot, rec)) = st
-                        .have
-                        .iter()
-                        .filter(|(k, _)| k.starts_with(&format!("{}\u{1}", client)))
-                        .find(|(_, l)| *l == local)
-                        .map(|(k, _)| (k[format!("{}\u{1}", client).len()..].to_string(), st.files.get(&k[format!("{}\u{1}", client).len()..]).cloned()))
-                    else {
-                        continue;
-                    };
-                    let rev = rec.as_ref().map(|r| r.head_rev).unwrap_or(1);
-                    let work_rev = format!("#{}", rev);
-                    let action = if status == "missing" || status == "deleted" {
-                        "delete"
-                    } else {
-                        "edit"
-                    };
-                    if reconcile_mode {
-                        send_message_line(
-                            &mut stream,
-                            "318773544",
-                            "%depotFile%%workRev% - opened for %action%",
-                            &[("depotFile", &depot), ("workRev", &work_rev), ("action", action)],
-                        )?;
-                    } else {
-                        send_message_line(
-                            &mut stream,
-                            "335551148",
-                            "%localfile% - reconcile to %action% %depotFile%%workRev%",
-                            &[
-                                ("localfile", &relative_to(&cwd, local)),
-                                ("action", action),
-                                ("depotFile", &depot),
-                                ("workRev", &work_rev),
-                            ],
-                        )?;
-                    }
-                }
-                for path in &adds {
-                    let depot = depot_for(&cwd, path);
-                    if reconcile_mode {
-                        send_message_line(
-                            &mut stream,
-                            "318773544",
-                            "%depotFile%%workRev% - opened for %action%",
-                            &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
-                        )?;
-                    } else {
-                        send_message_line(
-                            &mut stream,
-                            "335551148",
-                            "%localfile% - reconcile to %action% %depotFile%%workRev%",
-                            &[
-                                ("localfile", &relative_to(&cwd, path)),
-                                ("action", "add"),
-                                ("depotFile", &depot),
-                                ("workRev", "#1"),
-                            ],
-                        )?;
-                    }
-                }
-                drop(st);
-                if reconcile_mode {
-                    let mut st = state.write_ok();
-                    for (local, status) in &reconcile_seen {
-                        if status == "same" {
+                let changed: HashMap<&str, &str> = reconcile_seen
+                    .iter()
+                    .filter(|(_, status)| status != "same")
+                    .map(|(local, status)| (local.as_str(), status.as_str()))
+                    .collect();
+                // The file, where it is, its revision and what to open it for.
+                let mut plan: Vec<(String, String, u32, &str)> = Vec::new();
+                {
+                    let st = state.read_ok();
+                    let prefix = have_key(&client, "");
+                    for (key, local) in st.have.iter().filter(|_| !changed.is_empty()) {
+                        let (Some(depot), Some(status)) =
+                            (key.strip_prefix(&prefix), changed.get(local.as_str()))
+                        else {
+                            continue;
+                        };
+                        let gone = matches!(*status, "missing" | "deleted");
+                        let rec = st.files.get(depot);
+                        if gone && rec.is_some_and(|rec| deletes_file(&rec.head_action)) {
                             continue;
                         }
-                        let prefix = format!("{}\u{1}", client);
-                        if let Some(depot) = st.have.iter().filter(|(k, _)| k.starts_with(&prefix)).find(|(_, l)| *l == local).map(|(k, _)| k[prefix.len()..].to_string()) {
-                            let action = if status == "missing" || status == "deleted" { "delete" } else { "edit" };
-                            st.opened.insert(
-                                open_key(&client, &local),
-                                OpenedFile {
-                                    moved: String::new(),
-                                    epoch: server_epoch(root),
-                                    depot_file: depot,
-                                    action: action.to_string(),
-                                    local_file: local.clone(),
-                                    change: 0,
-                                    locked: false,
-                                    client: client.clone(),
-                                    file_type: String::new(),
-                                },
-                            );
-                        }
+                        let head = rec.map_or(1, |rec| rec.head_rev);
+                        let rev = st.have_rev.get(key).copied().unwrap_or(head);
+                        let action = if gone { "delete" } else { "edit" };
+                        plan.push((depot.to_string(), local.clone(), rev, action));
                     }
+                    plan.sort_by(|a, b| a.1.cmp(&b.1));
                     for path in &adds {
                         let depot = depot_for(&cwd, path);
                         // A reconcile add must not turn a tracked path into a
                         // second add. `stored_get` applies the active case rule,
                         // so `//depot/A.txt` cannot be added beside `a.txt`.
-                        if stored_get(&st.files, &depot).is_some() {
+                        let rec = stored_get(&st.files, &depot);
+                        if rec.is_some_and(|rec| {
+                            !deletes_file(&rec.head_action) || !st.files.contains_key(&depot)
+                        }) {
                             continue;
                         }
+                        let rev = rec.map_or(1, |rec| rec.head_rev + 1);
+                        plan.push((depot, path.clone(), rev, "add"));
+                    }
+                    plan.retain(|(depot, local, _, action)| {
+                        let open = st.opened.get(&open_key(&client, local));
+                        scan.covers(depot)
+                            && scan.wants(action)
+                            // An open file keeps its state and changelist, but
+                            // an edit without its file is a delete.
+                            && open.is_none_or(|open| open.action == "edit" && *action == "delete")
+                    });
+                }
+                let named: Vec<String> = plan.iter().map(|(depot, ..)| depot.clone()).collect();
+                for (depot, local, rev, action) in plan {
+                    let work_rev = format!("#{rev}");
+                    if scan.preview {
+                        send_message_line(
+                            &mut stream,
+                            "335551148",
+                            "%localfile% - reconcile to %action% %depotFile%%workRev%",
+                            &[
+                                ("localfile", &relative_to(&cwd, &local)),
+                                ("action", action),
+                                ("depotFile", &depot),
+                                ("workRev", &work_rev),
+                            ],
+                        )?;
+                        continue;
+                    }
+                    let (allowed, conflict) = {
+                        let st = state.read_ok();
+                        (
+                            has_open_access(&st, &user, &depot),
+                            exclusive_open_conflict(&st, &client, &depot).is_some(),
+                        )
+                    };
+                    if !allowed {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        continue;
+                    }
+                    if conflict {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - can't %action% exclusive file already opened",
+                            &[("depotFile", &depot), ("action", action)],
+                        )?;
+                        continue;
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "318773544",
+                        "%depotFile%%workRev% - opened for %action%",
+                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", action)],
+                    )?;
+                    let mut st = state.write_ok();
+                    let key = open_key(&client, &local);
+                    if let Some(open) = st.opened.get_mut(&key) {
+                        open.action = action.to_string();
+                        continue;
+                    }
+                    let (file_type, locked) = if action == "add" {
                         // A typemap row wins over detection, matching `add`.
                         // Without a row, use the detector's report and fall
                         // back to plain text for clients that do not send one.
-                        let file_type = match typemap_lookup(&st.typemap, &depot) {
+                        let kind = match typemap_lookup(&st.typemap, &depot) {
                             Some(kind) => typemap_effective_type(&kind),
                             None => add_types
-                                .get(path)
+                                .get(&local)
                                 .and_then(|kind| validate_filetype(kind).ok())
                                 .unwrap_or_else(|| "text".to_string()),
                         };
-                        st.opened.insert(
-                            open_key(&client, &path),
-                            OpenedFile {
-                                moved: String::new(),
-                                epoch: server_epoch(root),
-                                depot_file: depot,
-                                action: "add".to_string(),
-                                local_file: path.clone(),
-                                change: 0,
-                                locked: false,
-                                client: client.clone(),
-                                file_type,
-                            },
-                        );
-                    }
+                        let locked = filetype_is_exclusive(&kind);
+                        (kind, locked)
+                    } else {
+                        let kind = st.files.get(&depot).map(|rec| rec.head_type.as_str());
+                        (String::new(), kind.is_some_and(filetype_is_exclusive))
+                    };
+                    st.opened.insert(
+                        key,
+                        OpenedFile {
+                            moved: String::new(),
+                            epoch: server_epoch(root),
+                            depot_file: depot,
+                            action: action.to_string(),
+                            local_file: local,
+                            change: scan.change,
+                            locked,
+                            client: client.clone(),
+                            file_type,
+                        },
+                    );
                 }
+                scan.report_unmatched(&mut stream, &named)?;
                 send_release(&mut stream)?;
             }
 
@@ -23806,9 +23833,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-clean" => {
+                scan = match start_scan(&mut stream, state, &msg, &user, &client, &cwd)? {
+                    Some(scan) => scan,
+                    None => continue 'session,
+                };
                 clean_mode = true;
-                clean_preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
-                send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+                send_reconcile_adds(&mut stream, &mut fseq, &scan.dir)?;
             }
 
             "user-streamspec" => {
@@ -30936,12 +30966,151 @@ fn send_reconcile_batch(
     send(stream, &fl)
 }
 
+/// What a `status`, `reconcile` or `clean` was asked for.
+#[derive(Default)]
+struct Scan {
+    preview: bool,
+    add: bool,
+    edit: bool,
+    delete: bool,
+    change: u32,
+    /// The operands as typed and as depot patterns; all files without any.
+    names: Vec<(String, String)>,
+    /// Where the client looks for new files.
+    dir: String,
+}
+
+impl Scan {
+    /// `*` stays within one folder here, since `clean` deletes what it matches.
+    fn covers(&self, depot: &str) -> bool {
+        self.names.is_empty() || self.names.iter().any(|(_, name)| depot_matches_strict(name, depot))
+    }
+
+    fn wants(&self, action: &str) -> bool {
+        match action {
+            "add" => self.add,
+            "delete" => self.delete,
+            _ => self.edit,
+        }
+    }
+
+    fn report_unmatched(&self, stream: &mut impl Write, found: &[String]) -> std::io::Result<()> {
+        for (typed, name) in &self.names {
+            if !found.iter().any(|depot| depot_matches_strict(name, depot)) {
+                let args = [("path", typed.as_str())];
+                send_message_line(stream, "554768771", "%path% - no file(s) to reconcile.", &args)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads the options and operands of a scan. `None`: it was refused, and the
+/// answer is complete. Nothing is guessed, since `clean` deletes files.
+fn start_scan(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    msg: &Message,
+    user: &str,
+    client: &str,
+    cwd: &str,
+) -> std::io::Result<Option<Scan>> {
+    let clean = msg.func() == Some("user-clean");
+    let mut scan = Scan {
+        preview: msg.func() == Some("user-status"),
+        dir: cwd.to_string(),
+        ..Scan::default()
+    };
+    let args = msg.args();
+    let mut rest = args.iter().map(|arg| String::from_utf8_lossy(arg));
+    while let Some(arg) = rest.next() {
+        let Some(flags) = arg.strip_prefix('-') else { continue };
+        if flags.starts_with('c') && !clean {
+            // Its number is read below.
+            if flags == "c" {
+                rest.next();
+            }
+            continue;
+        }
+        // `m` only saves work and `l` only names files: neither changes which.
+        let known = |flag| match flag {
+            'n' | 'a' | 'm' | 'l' => true,
+            'e' | 'd' => !clean,
+            _ => false,
+        };
+        if flags.is_empty() || !flags.chars().all(known) {
+            let args = [("flag", arg.as_ref())];
+            send_message_line(stream, "805379416", "Option %flag% is not supported here.", &args)?;
+            send_release(stream)?;
+            return Ok(None);
+        }
+        scan.preview |= flags.contains('n');
+        scan.add |= flags.contains('a');
+        scan.edit |= flags.contains('e');
+        scan.delete |= flags.contains('d');
+    }
+    if !(scan.add || scan.edit || scan.delete) {
+        (scan.add, scan.edit, scan.delete) = (true, true, true);
+    }
+    if !clean {
+        let change = open_change(&state.read_ok(), &args, user, client);
+        match change {
+            Ok(change) => scan.change = change.unwrap_or(0),
+            Err(number) => {
+                refuse_change(stream, &number, user)?;
+                return Ok(None);
+            }
+        }
+    }
+    let names = file_operands(&args, if clean { &[] } else { &["-c"] });
+    // The folder an operand is about, up to its first wildcard.
+    let folder = |name: &str| {
+        let local = local_for(cwd, name);
+        let plain = local.split("...").next().unwrap_or("").split('*').next().unwrap_or("");
+        plain.rsplit_once('/').map_or(String::new(), |(folder, _)| format!("{folder}/"))
+    };
+    let here = format!("{}/", cwd.trim_end_matches('/'));
+    for name in &names {
+        let folder = folder(name);
+        // The client looks only below its own folder.
+        let apart = cwd.starts_with('/')
+            && !case_insensitive()
+            && !folder.starts_with(&here)
+            && !(here.starts_with(&folder) && (name.contains("...") || name.contains('*')));
+        if apart {
+            let args = [("path", name.as_str())];
+            send_message_line(stream, "839061543", "%path% - not below the current folder; run this from the workspace folder.", &args)?;
+            continue;
+        }
+        let (inside, root) = VIEW_CTX.with(|v| {
+            let view = v.borrow();
+            (view.allows_local(name, cwd), view.root.clone())
+        });
+        if inside {
+            scan.names.push((name.clone(), depot_for(cwd, name)));
+        } else {
+            send_message_line(stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", name), ("root", &root)])?;
+        }
+    }
+    if names.len() > scan.names.len() && scan.names.is_empty() {
+        send_release(stream)?;
+        return Ok(None);
+    }
+    // One operand needs no look at the rest of the workspace.
+    if let ([name], false) = (names.as_slice(), case_insensitive()) {
+        let folder = folder(name);
+        if folder.len() > here.len() && folder.starts_with(&here) {
+            scan.dir = folder.trim_end_matches('/').to_string();
+        }
+    }
+    Ok(Some(scan))
+}
+
 /// Ask the client to enumerate untracked files under the workspace.
 fn send_reconcile_adds(
     stream: &mut impl Write,
     fseq: &mut u32,
     cwd: &str,
-    _client: &str,
 ) -> std::io::Result<()> {
     let token = new_token();
     let mut m = Message::new();
@@ -43571,6 +43740,122 @@ mod stream_creation_tests {
         resolve_listing_operands("user-print", &ws, &mut print);
         let args: Vec<_> = print.args().iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect();
         assert_eq!(args, ["-o", &local_a, "//depot/a/same.txt#1", "@rel/1"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_keep_to_what_they_were_asked() {
+        let (root, state, ws) = case_workspace("scan-scope");
+        state.write_ok().case_insensitive = false;
+        std::fs::create_dir_all(format!("{ws}/src")).unwrap();
+        for name in ["src/e", "src/d", "src/k", "doc/e", "doc/d"] {
+            let depot = format!("//depot/{name}");
+            seed_source_file(&root, &state, &depot, b"one\n", "add");
+            let mut st = state.write_ok();
+            st.have.insert(have_key("wsa", &depot), format!("{ws}/{name}"));
+            st.have_rev.insert(have_key("wsa", &depot), 1);
+        }
+        let go = |func: &str, args: &[&str]| -> (Vec<Message>, Vec<String>) {
+            let mut send = vec![cwd_args(func, &ws, args)];
+            if func != "user-clean" {
+                // Every question gets an answer, whatever it is about.
+                for (name, status) in [
+                    ("src/e", "diff"),
+                    ("src/d", "missing"),
+                    ("src/k", "same"),
+                    ("doc/e", "diff"),
+                    ("doc/d", "missing"),
+                ] {
+                    if args.iter().any(|arg| *arg == "src/...") && name.starts_with("doc") {
+                        continue;
+                    }
+                    let mut reply = Message::new();
+                    let path = format!("{ws}/{name}");
+                    reply.put("func", "server-ReconcileFile").put("path", path).put("status", status);
+                    send.push(reply);
+                }
+            }
+            let mut reply = Message::new();
+            reply
+                .put("func", "server-ReconcileAdds")
+                .put("file0", format!("{ws}/doc/n"))
+                .put("file1", format!("{ws}/src/n"));
+            send.push(reply);
+            let frames = run(&root, &state, &send);
+            let mut st = state.write_ok();
+            let mut open: Vec<String> = st
+                .opened
+                .values()
+                .map(|o| format!("{} {} {}", o.action, &o.depot_file[8..], o.change))
+                .collect();
+            open.sort();
+            let keys: Vec<String> = st.opened.keys().cloned().collect();
+            keys.iter().for_each(|key| drop(st.opened.remove(key)));
+            (frames, open)
+        };
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".into(),
+                client: "wsa".into(),
+                time: 0,
+                description: String::new(),
+                files: Vec::new(),
+                status: "pending".into(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let all = ["add src/n 0", "delete src/d 0", "edit src/e 0"];
+        for func in ["user-reconcile", "user-rec"] {
+            assert_eq!(go(func, &["src/..."]).1, all, "{func}");
+        }
+        assert_eq!(go("user-reconcile", &[]).1.len(), 6);
+        assert_eq!(go("user-reconcile", &["-a", "src/..."]).1, [all[0]]);
+        assert_eq!(go("user-reconcile", &["-d", "src/..."]).1, [all[1]]);
+        assert_eq!(go("user-reconcile", &["-ea", "src/..."]).1, [all[0], all[2]]);
+        assert_eq!(go("user-reconcile", &["-e", "-c", "7", "src/..."]).1, ["edit src/e 7"]);
+        for args in [&["-x"][..], &["-c", "9"], &["/etc/..."], &["-n", "src/..."]] {
+            assert!(go("user-reconcile", args).1.is_empty(), "{args:?}");
+        }
+        assert!(go("user-status", &["src/..."]).1.is_empty());
+
+        // What is open stays as it is, but an edit whose file is gone.
+        for (name, action) in [("src/n", "add"), ("src/d", "edit"), ("src/e", "delete")] {
+            let mut st = state.write_ok();
+            st.opened.insert(
+                open_key("wsa", &format!("{ws}/{name}")),
+                OpenedFile {
+                    depot_file: format!("//depot/{name}"),
+                    local_file: format!("{ws}/{name}"),
+                    action: action.into(),
+                    client: "wsa".into(),
+                    change: 7,
+                    locked: false,
+                    file_type: String::new(),
+                    epoch: 0,
+                    moved: String::new(),
+                },
+            );
+        }
+        let kept = ["add src/n 7", "delete src/d 7", "delete src/e 7"];
+        assert_eq!(go("user-reconcile", &["src/..."]).1, kept);
+
+        let deleted = |args: &[&str]| -> Vec<String> {
+            let frames = go("user-clean", args).0;
+            let gone = frames.iter().filter(|m| m.func() == Some("client-DeleteFile"));
+            gone.filter_map(|m| m.get_str("path")).map(|p| p[ws.len() + 1..].to_string()).collect()
+        };
+        assert_eq!(deleted(&["src/..."]), ["src/n"]);
+        assert_eq!(deleted(&["src/*"]), ["src/n"]);
+        assert!(deleted(&["*"]).is_empty());
+        assert_eq!(deleted(&[]), ["doc/n", "src/n"]);
+        for args in [&["-n"][..], &["-e"], &["-d"], &["-x"], &["/etc/..."], &["../n"], &["gone"]] {
+            assert!(deleted(args).is_empty(), "{args:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

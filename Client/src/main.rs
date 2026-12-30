@@ -606,17 +606,17 @@ const PASSWD_OPTIONS: &[Opt] = &[refuse("-O", true), refuse("-P", true)];
 const RECONCILE_OPTIONS: &[Opt] = &[
     pass("-n", false),
     refuse("-w", false),
-    refuse("-e", false),
-    refuse("-d", false),
+    pass("-e", false),
+    pass("-d", false),
     refuse("-l", false),
     refuse("-m", false),
     refuse("-k", false),
-    refuse("-c", true),
+    pass("-c", true),
     refuse("-t", false),
     refuse("-I", false),
     refuse("-K", false),
     refuse("-M", false),
-    refuse("-a", false),
+    pass("-a", false),
     refuse("-f", false),
 ];
 
@@ -878,13 +878,6 @@ fn refusal_reason(command: &str, flag: &str) -> String {
         ("reconcile", "-w") => {
             "the reconcile reply has no preview-only-adds mode; use -n to preview every action"
         }
-        ("reconcile", "-e") => {
-            "the reconcile reply reports every tracked edit; the request has no edit-only filter"
-        }
-        ("reconcile", "-d") => {
-            "the reconcile reply reports missing files as deletes; the request has no \
-             delete-only filter"
-        }
         ("reconcile", "-l") => {
             "the reconcile reply has no local-file listing mode"
         }
@@ -893,10 +886,6 @@ fn refusal_reason(command: &str, flag: &str) -> String {
         }
         ("reconcile", "-k") => {
             "the reconcile request has no keep-open selector"
-        }
-        ("reconcile", "-c") => {
-            "the reconcile request has no target-changelist field; reopen the files after \
-             reconcile"
         }
         ("reconcile", "-t") => {
             "the reconcile request has no test mode; use -n to preview"
@@ -909,9 +898,6 @@ fn refusal_reason(command: &str, flag: &str) -> String {
         }
         ("reconcile", "-M") => {
             "the reconcile request has no mod-time comparison selector"
-        }
-        ("reconcile", "-a") => {
-            "the reconcile reply reports both adds and edits; the request has no add-only filter"
         }
         ("reconcile", "-f") => {
             "the reconcile request has no force mode; use -n to review the proposed actions"
@@ -3775,9 +3761,12 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
         "reconcile" | "rec" => {
             "options:\n\
              \x20 -n              preview the proposed adds, edits and deletes; write nothing\n\
-             \x20 -w, -e, -d, -l, -m, -k, -c, -t, -I, -K, -M, -a, -f  refused: the reconcile\n\
-             \x20  request has no mode, filter, tolerance, target-change or\n\
-             \x20  case field beyond the preview flag\n"
+             \x20 -a              only new files; combines with -e and -d\n\
+             \x20 -e              only changed files\n\
+             \x20 -d              only missing files\n\
+             \x20 -c CHANGE       open the files in CHANGE\n\
+             \x20 -w, -l, -m, -k, -t, -I, -K, -M, -f  refused: the reconcile request has no\n\
+             \x20  mode, tolerance or case field\n"
         }
         "shelve" => {
             "options:\n\
@@ -3974,14 +3963,14 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "reconcile",
         summary: "open files to match the workspace",
-        usage: "reconcile [-n] [FILE ...]",
-        detail: "Compares the workspace with the depot and opens the necessary adds, edits and deletes. `-n` previews the opens. Hidden entries and symbolic links are skipped.",
+        usage: "reconcile [-n] [-a] [-e] [-d] [-c CHANGE] [FILE ...]",
+        detail: "Compares the workspace with the depot and opens the necessary adds, edits and deletes. `-n` previews the opens; `-a`, `-e` and `-d` keep to new, changed or missing files. Files that are open already keep their changelist. Hidden entries and symbolic links are skipped.",
     },
     CommandDoc {
         topic: "clean",
         summary: "remove or refresh untracked files",
         usage: "clean [-n] [FILE ...]",
-        detail: "Deletes workspace files that the client does not track. `-n` previews the deletion. Hidden entries and symbolic links are skipped.",
+        detail: "Deletes files at and below the current folder that the client does not track, or only those that FILE names. `-n` previews the deletion. Hidden entries and symbolic links are skipped.",
     },
     CommandDoc {
         topic: "flush",
@@ -7569,7 +7558,7 @@ mod tests {
             ("submit", vec!["-c", "12", "-r", "-d", "note"]),
             ("changes", vec!["-c", "ws", "-l", "-m", "5", "-s", "pending"]),
             ("describe", vec!["-s", "-d", "-ds", "12"]),
-            ("reconcile", vec!["-n"]),
+            ("reconcile", vec!["-n", "-a", "-e", "-d", "-c", "12", "src/..."]),
             ("shelve", vec!["-c", "12", "-g", "-d"]),
             ("shelve", vec!["-c", "12", "-S", "//streams/dev"]),
             ("shelve", vec!["-c", "12", "//depot/a.txt"]),
@@ -7625,17 +7614,13 @@ mod tests {
             ("passwd", "-O"),
             ("passwd", "-P"),
             ("reconcile", "-w"),
-            ("reconcile", "-e"),
-            ("reconcile", "-d"),
             ("reconcile", "-l"),
             ("reconcile", "-m"),
             ("reconcile", "-k"),
-            ("reconcile", "-c"),
             ("reconcile", "-t"),
             ("reconcile", "-I"),
             ("reconcile", "-K"),
             ("reconcile", "-M"),
-            ("reconcile", "-a"),
             ("reconcile", "-f"),
             ("shelve", "-p"),
             ("shelve", "-r"),
@@ -7752,7 +7737,7 @@ mod tests {
             ("changes", vec!["-c CLIENT", "-L, -e, -f, -i, -r, -t"]),
             ("describe", vec!["-d", "-O, -S, -a, -m"]),
             ("passwd", vec!["-O, -P"]),
-            ("reconcile", vec!["-n", "-w, -e, -d"]),
+            ("reconcile", vec!["-c CHANGE", "-w, -l, -m"]),
             ("shelve", vec!["-g, --global", "-Af, -As"]),
             ("unshelve", vec!["-s CHANGE", "-Af, -As"]),
             ("reshelve", vec!["-s CHANGE", "-p"]),
