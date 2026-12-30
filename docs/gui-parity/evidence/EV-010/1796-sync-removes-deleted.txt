@@ -1,0 +1,42 @@
+EV-010 1796 — Fork #72 at bb293d8
+
+Sync removes a file that was deleted in the depot, and forgets it.
+
+Live, release binaries, one local server and three workspaces. Before is the
+build ahead of round 15.
+
+                                   before                  after
+sync, unchanged copy               old text stays, listed  removed, not listed
+sync, copy already gone            old text written again  not listed
+sync, copy with local changes      replaced by old text    kept and listed, exit 1
+  then sync -f                     old text again          removed
+sync, file open for edit           kept, must resolve      same
+  then revert, sync                stays                   removed
+sync -n                            "refreshing"            "deleted as"; nothing touched
+sync file#1, then sync             written, then stays     written, then removed
+sync by the one who deleted it     stays                   removed
+sync from a subfolder that does    -                       kept and listed, exit 1
+not reach the file
+new workspace                      -                       deleted files not fetched
+
+The server asks whether the copy is unchanged, has it removed, asks again, and
+forgets it only when the client says it is gone. A test covers a client that
+stops half way (the next sync tries again), a copy that cannot be removed,
+sync -k, and rows left behind by an older server.
+
+Mixed versions, live:
+  old client, new server   same, except from a subfolder: the file stays on disk
+                           but is no longer listed
+  new client, old server   as before
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1742 passed, 2 ignored. Server 872, client 304, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 37 passed.
+
+Limits: emptied folders stay. A change made between the check and the removal is
+lost. Sync to a label uses the same code but was not run live. Reference parity
+suites, macOS and replicas were not run.
+Found, not fixed, both older: a moved file cannot be submitted (fork #74); a
+deleted path cannot be added again, and fcc delete leaves the local copy until
+the next sync (fork #75).
