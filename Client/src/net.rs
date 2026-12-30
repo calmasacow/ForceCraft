@@ -225,25 +225,37 @@ impl ProxyConfig {
 
     /// Negotiate the tunnel to `host:port` over an already connected proxy
     /// socket. Any rejection is an error; the caller never retries directly.
-    fn negotiate(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+    fn negotiate(
+        &self,
+        stream: &mut TcpStream,
+        host: &str,
+        port: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), String> {
         match self.kind {
-            ProxyKind::HttpConnect => self.http_connect(stream, host, port),
-            ProxyKind::Socks5 => self.socks5_connect(stream, host, port),
+            ProxyKind::HttpConnect => self.http_connect(stream, host, port, cancel),
+            ProxyKind::Socks5 => self.socks5_connect(stream, host, port, cancel),
         }
     }
 
-    fn http_connect(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+    fn http_connect(
+        &self,
+        stream: &mut TcpStream,
+        host: &str,
+        port: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), String> {
         let label = format!("HTTP CONNECT proxy {}:{}", self.host, self.port);
         let target = display_host_port(host, port);
         let request =
             format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\n\r\n");
         stream
             .write_all(request.as_bytes())
-            .map_err(|error| format!("{label}: send request: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "send request", error))?;
         stream.flush().ok();
 
         let head = read_http_response_head(stream)
-            .map_err(|error| format!("{label}: read response: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "read response", error))?;
         let head = String::from_utf8_lossy(&head);
         let status = head.lines().next().unwrap_or("").trim();
         let mut parts = status.split_whitespace();
@@ -256,15 +268,21 @@ impl ProxyConfig {
         }
     }
 
-    fn socks5_connect(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+    fn socks5_connect(
+        &self,
+        stream: &mut TcpStream,
+        host: &str,
+        port: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), String> {
         let label = format!("SOCKS5 proxy {}:{}", self.host, self.port);
         stream
             .write_all(&[0x05, 0x01, 0x00])
-            .map_err(|error| format!("{label}: send greeting: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "send greeting", error))?;
         let mut reply = [0u8; 2];
         stream
             .read_exact(&mut reply)
-            .map_err(|error| format!("{label}: read greeting reply: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "read greeting reply", error))?;
         if reply[0] != 0x05 {
             return Err(format!(
                 "{label}: unsupported protocol version {:#04x}",
@@ -301,13 +319,13 @@ impl ProxyConfig {
         request.extend_from_slice(&port.to_be_bytes());
         stream
             .write_all(&request)
-            .map_err(|error| format!("{label}: send connect request: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "send connect request", error))?;
         stream.flush().ok();
 
         let mut head = [0u8; 4];
         stream
             .read_exact(&mut head)
-            .map_err(|error| format!("{label}: read connect reply: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "read connect reply", error))?;
         if head[0] != 0x05 {
             return Err(format!(
                 "{label}: unsupported protocol version {:#04x}",
@@ -327,7 +345,7 @@ impl ProxyConfig {
                 let mut length = [0u8; 1];
                 stream
                     .read_exact(&mut length)
-                    .map_err(|error| format!("{label}: read bound address: {error}"))?;
+                    .map_err(|error| proxy_io_error(cancel, &label, "read bound address", error))?;
                 vec![0u8; length[0] as usize + 2]
             }
             other => {
@@ -338,8 +356,25 @@ impl ProxyConfig {
         };
         stream
             .read_exact(&mut skip)
-            .map_err(|error| format!("{label}: read bound address: {error}"))?;
+            .map_err(|error| proxy_io_error(cancel, &label, "read bound address", error))?;
         Ok(())
+    }
+}
+
+/// Classify a socket I/O error during proxy negotiation as cancellation only
+/// when the token was cancelled and the error is not a protocol validation
+/// failure (such as an oversized HTTP response header).
+fn proxy_io_error(
+    cancel: Option<&CancelToken>,
+    label: &str,
+    step: &str,
+    error: io::Error,
+) -> String {
+    if error.kind() != io::ErrorKind::InvalidData && cancel.is_some_and(CancelToken::is_cancelled)
+    {
+        cancelled_message()
+    } else {
+        format!("{label}: {step}: {error}")
     }
 }
 
@@ -1277,7 +1312,10 @@ fn open_socket(
         token.register(&tcp)?;
     }
     if let Some(proxy) = proxy {
-        proxy.negotiate(&mut tcp, &addr.host, addr.port)?;
+        proxy.negotiate(&mut tcp, &addr.host, addr.port, cancel)?;
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(cancelled_message());
     }
     Ok(tcp)
 }
@@ -2394,6 +2432,325 @@ mod tests {
             .expect("a rejected tunnel is an error");
         assert!(error.contains("SOCKS5"), "{error}");
         assert!(error.contains("rejected"), "{error}");
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn http_connect_cancel_interrupts_stalled_handshake_without_direct_retry() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = accepting(&target);
+
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let _ = read_http_response_head(&mut stream).unwrap();
+            received_tx.send(()).unwrap();
+            // Stall until the client shuts down the socket on cancellation.
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte);
+            assert!(read.is_err() || read.unwrap() == 0);
+        });
+
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            let addr = ServerAddr::parse(&format!("127.0.0.1:{target_port}")).unwrap();
+            let proxy = ProxyConfig {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+            };
+            connect_with_proxy(&addr, TrustPolicy::AcceptAny, Some(&worker_token), Some(&proxy))
+        });
+
+        received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HTTP CONNECT request reached proxy");
+        token.cancel();
+
+        let error = worker
+            .join()
+            .unwrap()
+            .err()
+            .expect("cancelled HTTP CONNECT must fail");
+        assert_eq!(error, CANCELLED);
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "cancelled proxy handshake must not fall back to direct connect"
+        );
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn socks5_cancel_interrupts_stalled_greeting_and_connect_reply() {
+        // Case 1: stalled waiting for SOCKS5 greeting reply.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = accepting(&target);
+
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            received_tx.send(()).unwrap();
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte);
+            assert!(read.is_err() || read.unwrap() == 0);
+        });
+
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            let addr = ServerAddr::parse(&format!("127.0.0.1:{target_port}")).unwrap();
+            let proxy = ProxyConfig {
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+            };
+            connect_with_proxy(&addr, TrustPolicy::AcceptAny, Some(&worker_token), Some(&proxy))
+        });
+
+        received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("SOCKS5 greeting reached proxy");
+        token.cancel();
+
+        let error = worker
+            .join()
+            .unwrap()
+            .err()
+            .expect("cancelled SOCKS5 greeting must fail");
+        assert_eq!(error, CANCELLED);
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        proxy_thread.join().unwrap();
+
+        // Case 2: stalled waiting for SOCKS5 connect reply.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[0x05, 0x00]).unwrap();
+            let mut req = [0u8; 10];
+            stream.read_exact(&mut req).unwrap();
+            received_tx.send(()).unwrap();
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte);
+            assert!(read.is_err() || read.unwrap() == 0);
+        });
+
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            let addr = ServerAddr::parse(&format!("127.0.0.1:{target_port}")).unwrap();
+            let proxy = ProxyConfig {
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+            };
+            connect_with_proxy(&addr, TrustPolicy::AcceptAny, Some(&worker_token), Some(&proxy))
+        });
+
+        received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("SOCKS5 connect request reached proxy");
+        token.cancel();
+
+        let error = worker
+            .join()
+            .unwrap()
+            .err()
+            .expect("cancelled SOCKS5 connect reply must fail");
+        assert_eq!(error, CANCELLED);
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_rejections_and_uncancelled_eof_stay_transport_errors_with_cancel_token() {
+        // Real SOCKS5 auth rejection with an uncancelled token stays a transport error.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[0x05, 0xff]).unwrap();
+        });
+        let addr = ServerAddr::parse("127.0.0.1:1666").unwrap();
+        let proxy_cfg = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let token = CancelToken::new();
+        let error = connect_with_proxy(&addr, TrustPolicy::AcceptAny, Some(&token), Some(&proxy_cfg))
+            .err()
+            .expect("SOCKS5 auth rejection must fail");
+        assert_ne!(error, CANCELLED);
+        assert!(error.contains("authentication method"), "{error}");
+        proxy_thread.join().unwrap();
+
+        // Proxy closing before sending HTTP status without cancel stays a transport error.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let _ = read_http_response_head(&mut stream);
+        });
+        let proxy_cfg = ProxyConfig {
+            kind: ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let token = CancelToken::new();
+        let error = connect_with_proxy(&addr, TrustPolicy::AcceptAny, Some(&token), Some(&proxy_cfg))
+            .err()
+            .expect("unexpected EOF during HTTP CONNECT must fail");
+        assert_ne!(error, CANCELLED);
+        assert!(error.contains("HTTP CONNECT"), "{error}");
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn session_opener_classifies_cancelled_proxy_negotiation_and_preserves_rejection() {
+        use crate::session::{CancelReport, Config, RunFailure, Session};
+        use crate::ui::Ui;
+
+        struct SilentUi;
+        impl Ui for SilentUi {
+            fn line(&mut self, _: &str, _: bool) {}
+            fn text(&mut self, _: &[u8]) {}
+            fn error_text(&mut self, _: &[u8]) {}
+            fn debug(&mut self, _: &str) {}
+            fn password(&mut self, _: &str) -> Result<String, String> {
+                Err("unexpected password prompt".into())
+            }
+        }
+
+        let make_cfg = |port: u16| Config {
+            addr: ServerAddr::parse(&format!("127.0.0.1:{port}")).unwrap(),
+            user: "alice".into(),
+            client: "ws".into(),
+            cwd: String::new(),
+            host: "host".into(),
+            insecure: false,
+            ca_file: None,
+            password: None,
+            input_spec: None,
+            verbose: false,
+            tickets: PathBuf::from("/nonexistent/forcecraft-net-test-tickets"),
+            ticket_store: TicketStoreMode::File,
+            trust: PathBuf::from("/nonexistent/forcecraft-net-test-trust"),
+            print_output: None,
+            print_range: None,
+            ignore_rules: crate::utils::IgnoreRules::empty(""),
+            charset: crate::charset::Charset::default(),
+        };
+
+        // Stalled SOCKS5 handshake cancelled via public Session opener -> Cancelled.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = accepting(&target);
+
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            tx.send(()).unwrap();
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte);
+            assert!(read.is_err() || read.unwrap() == 0);
+        });
+
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let cfg = make_cfg(target_port);
+        let worker = std::thread::spawn(move || {
+            let proxy_cfg = ProxyConfig {
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: proxy_port,
+            };
+            let mut ui = SilentUi;
+            Session::open_with_proxy_and_cancel_report(
+                &cfg,
+                &mut ui,
+                Some(worker_token),
+                Some(&proxy_cfg),
+            )
+            .err()
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        token.cancel();
+        match worker.join().unwrap().expect("must fail") {
+            RunFailure::Cancelled(report) => assert_eq!(report, CancelReport::default()),
+            RunFailure::Transport(msg) => panic!("expected Cancelled, got Transport({msg})"),
+        }
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        proxy_thread.join().unwrap();
+
+        // Real SOCKS5 rejection via public Session opener -> Transport.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[0x05, 0x00]).unwrap();
+            let mut req = [0u8; 10];
+            stream.read_exact(&mut req).unwrap();
+            stream
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+        });
+        let cfg = make_cfg(target_port);
+        let proxy_cfg = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+        };
+        let mut ui = SilentUi;
+        match Session::open_with_proxy_and_cancel_report(
+            &cfg,
+            &mut ui,
+            Some(CancelToken::new()),
+            Some(&proxy_cfg),
+        )
+        .err()
+        .expect("must fail")
+        {
+            RunFailure::Transport(msg) => assert!(msg.contains("rejected"), "{msg}"),
+            RunFailure::Cancelled(report) => {
+                panic!("real rejection must not be Cancelled: {report:?}")
+            }
+        }
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         proxy_thread.join().unwrap();
     }
 }

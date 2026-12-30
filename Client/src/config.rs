@@ -19,10 +19,17 @@ use std::path::{Path, PathBuf};
 ///
 /// `env_p4("P4USER")` reads `FCCUSER` first, then `P4USER`.
 pub fn env_p4(name: &str) -> Option<String> {
+    env_p4_with(name, |key| env::var(key).ok())
+}
+
+pub(crate) fn env_p4_with(
+    name: &str,
+    mut get_env: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     let suffix = name.strip_prefix("P4").unwrap_or(name);
     let fcc = format!("FCC{suffix}");
     for key in [fcc.as_str(), name] {
-        if let Ok(value) = env::var(key) {
+        if let Some(value) = get_env(key) {
             if !value.is_empty() {
                 return Some(value);
             }
@@ -36,9 +43,17 @@ pub fn env_p4(name: &str) -> Option<String> {
 /// `FCC` spelling wins over the matching `P4` spelling, and empty values do not
 /// count as set.
 pub fn resolve(name: &str, settings: &BTreeMap<String, String>) -> Option<String> {
+    resolve_with(name, settings, |key| env::var(key).ok())
+}
+
+pub(crate) fn resolve_with(
+    name: &str,
+    settings: &BTreeMap<String, String>,
+    get_env: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     let suffix = name.strip_prefix("P4").unwrap_or(name);
     let fcc = format!("FCC{suffix}");
-    env_p4(name)
+    env_p4_with(name, get_env)
         .or_else(|| settings.get(&fcc).cloned())
         .or_else(|| settings.get(name).cloned())
         .filter(|value| !value.is_empty())
@@ -137,7 +152,7 @@ fn read_settings(path: &Path, values: &mut BTreeMap<String, String>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::fs;
@@ -146,7 +161,7 @@ mod tests {
 
     /// Process environment is global, so every test that reads or writes it
     /// takes this lock and restores the keys it touched.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     const ENV_KEYS: &[&str] = &[
         "HOME",
@@ -510,6 +525,10 @@ mod tests {
         assert_eq!(resolve_in(dir.path(), "P4PORT"), None);
 
         env.set("P4PORT", "");
+        assert_eq!(resolve_in(dir.path(), "P4PORT"), None);
+
+        // An explicit empty FCC entry masks the legacy file value.
+        dir.write(".p4config", "FCCPORT=\nP4PORT=fallback.example:1666\n");
         assert_eq!(resolve_in(dir.path(), "P4PORT"), None);
     }
 }

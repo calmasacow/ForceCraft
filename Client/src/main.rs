@@ -6,6 +6,7 @@
 
 use forcecraft_client::charset::Charset;
 use forcecraft_client::config;
+use forcecraft_client::connection::{self, ConnectionOverrides, ResolvedConnection};
 use forcecraft_client::dvcs_client;
 use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
 use forcecraft_client::output::{self, Format, OutputOptions, Record};
@@ -304,77 +305,26 @@ fn real_main(
 
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
-    let lookup = |name: &str| config::resolve(name, &settings);
-    if let Some(value) = lookup("P4LANGUAGE") {
+    if let Some(value) = config::resolve("P4LANGUAGE", &settings) {
         validate_language_value("P4LANGUAGE", &value)?;
     }
 
-    // Character-set names are bounded to UTF-8 and ISO-8859-1. Validate every
-    // configured spelling even when a command-line option overrides it, then
-    // pick one value for the connection marker.
-    let configured_charset = lookup("P4CHARSET")
-        .map(|value| validate_charset_value("P4CHARSET", &value))
-        .transpose()?;
-    let configured_command_charset = lookup("P4COMMANDCHARSET")
-        .map(|value| validate_charset_value("P4COMMANDCHARSET", &value))
-        .transpose()?;
-    let charset = opts
-        .charset
-        .or(opts.command_charset)
-        .or(configured_charset)
-        .or(configured_command_charset)
-        .unwrap_or_default();
-    let port = if opts.port_cli {
-        opts.port.clone()
-    } else {
-        lookup("P4PORT").unwrap_or_else(|| "localhost:1666".to_string())
-    };
-    let user = opts
-        .user
-        .clone()
-        .or_else(|| lookup("P4USER"))
-        .unwrap_or_else(default_user);
-    let client = opts
-        .client
-        .clone()
-        .or_else(|| lookup("P4CLIENT"))
-        .unwrap_or_else(|| net::hostname());
-    let host = resolve_host(opts.host.clone(), lookup("P4HOST"))?;
-    let password = opts.password.clone().or_else(|| lookup("P4PASSWD"));
-    let tickets = lookup("P4TICKETS")
-        .or_else(|| lookup("FORCECRAFT_TICKETS"))
-        .map(PathBuf::from)
-        .unwrap_or_else(net::tickets_path);
-    let ticket_store = opts
-        .ticket_store
-        .clone()
-        .or_else(|| lookup("FORCECRAFT_TICKET_STORE"))
-        .map(|value| net::TicketStoreMode::parse(&value))
-        .transpose()?
-        .unwrap_or_default();
-    let trust = lookup("FORCECRAFT_TRUST")
-        .or_else(|| lookup("P4TRUST"))
-        .map(PathBuf::from)
-        .unwrap_or_else(net::trust_path);
-    let ca_file = opts
-        .ca_file
-        .clone()
-        .or_else(|| lookup("FORCECRAFT_CA_FILE"))
-        .map(PathBuf::from);
-    if ca_file.is_some() && opts.insecure {
-        return Err(
-            "--insecure cannot be combined with a CA file; choose certificate pinning or \
-             CA-chain validation, not both"
-                .to_string(),
-        );
-    }
-    let proxy = opts
-        .proxy
-        .clone()
-        .or_else(|| lookup("FORCECRAFT_PROXY"))
-        .map(|value| ProxyConfig::parse_optional(&value))
-        .transpose()?
-        .flatten();
+    let resolved = ResolvedConnection::resolve_cli(
+        &settings,
+        &ConnectionOverrides {
+            port: opts.port_cli.then(|| opts.port.clone()),
+            user: opts.user.clone(),
+            client: opts.client.clone(),
+            host: opts.host.clone(),
+            password: opts.password.clone(),
+            insecure: opts.insecure,
+            ca_file: opts.ca_file.clone(),
+            proxy: opts.proxy.clone(),
+            ticket_store: opts.ticket_store.clone(),
+            charset: opts.charset,
+            command_charset: opts.command_charset,
+        },
+    )?;
 
     if command.as_deref() == Some("trust") {
         if opts.output.is_machine() {
@@ -386,7 +336,13 @@ fn real_main(
         if opts.batch_size.is_some() {
             return Err("option -b needs an argument file: -x FILE -b N".to_string());
         }
-        return cmd_trust(&port, &trust, &cmd_args, proxy.as_ref(), out);
+        return cmd_trust(
+            &resolved.port,
+            &resolved.trust,
+            &cmd_args,
+            resolved.proxy.as_ref(),
+            out,
+        );
     }
 
     if let Some(local) = command.as_deref() {
@@ -402,14 +358,23 @@ fn real_main(
             }
             "remotes" => return cmd_remotes(&opts, &cwd, &cmd_args, out),
             "zip" => return cmd_zip(&opts, &cwd, &cmd_args, out),
-            "unzip" => return cmd_unzip(&opts, &cwd, &user, &client, &cmd_args, out),
+            "unzip" => {
+                return cmd_unzip(
+                    &opts,
+                    &cwd,
+                    &resolved.user,
+                    &resolved.client,
+                    &cmd_args,
+                    out,
+                )
+            }
             "set" => return cmd_set(&opts, &settings, &cwd, &cmd_args, out, err),
             "tickets" => {
                 return cmd_tickets(
                     &opts,
-                    &user,
-                    &tickets,
-                    ticket_store,
+                    &resolved.user,
+                    &resolved.tickets,
+                    resolved.ticket_store,
                     &cmd_args,
                     out,
                     err,
@@ -460,27 +425,9 @@ fn real_main(
         None
     };
 
-    let addr = ServerAddr::parse(&port)?;
+    let proxy = resolved.proxy.clone();
     let ignore_rules = utils::IgnoreRules::load(&settings, Path::new(&cwd));
-    let base = Config {
-        addr,
-        user,
-        client,
-        cwd,
-        host,
-        insecure: opts.insecure,
-        ca_file,
-        password,
-        input_spec: None,
-        verbose: opts.verbose,
-        tickets,
-        ticket_store,
-        trust,
-        print_output: None,
-        print_range: None,
-        ignore_rules,
-        charset,
-    };
+    let base = resolved.into_session_config(cwd, opts.verbose, ignore_rules)?;
 
     let mut exit = 0;
     for batch in batches {
@@ -2000,7 +1947,7 @@ struct Options {
 fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>), String> {
     let mut opts = Options {
         port: config::env_p4("P4PORT")
-            .unwrap_or_else(|| "localhost:1666".to_string()),
+            .unwrap_or_else(|| connection::DEFAULT_PORT.to_string()),
         ..Options::default()
     };
     let mut i = 0;
@@ -2254,39 +2201,16 @@ fn parse_retry_count(value: &str, flag: &str) -> Result<usize, String> {
     }
 }
 
-/// A host name is reported to the server as one frame value. It must be
-/// present, free of whitespace and free of control bytes so the greeting and
-/// command frames cannot be split or made ambiguous.
 fn validate_host_value(source: &str, value: &str) -> Result<(), String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{source} needs a non-empty host name"));
-    }
-    if trimmed.len() != value.len() || value.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(format!(
-            "{source} '{value}' is not a single host name; remove spaces and control \
-             characters"
-        ));
-    }
-    Ok(())
+    connection::validate_host_value(source, value)
 }
 
-/// Resolve the reported host with the same precedence as the other identity
-/// settings: explicit option, configured value, then the machine host name.
+#[cfg(test)]
 fn resolve_host(
     command_line: Option<String>,
     configured: Option<String>,
 ) -> Result<String, String> {
-    if let Some(host) = command_line {
-        validate_host_value("-H", &host)?;
-        return Ok(host);
-    }
-    if let Some(host) = configured {
-        validate_host_value("P4HOST", &host)?;
-        return Ok(host);
-    }
-    Ok(net::hostname())
+    connection::resolve_host(command_line, configured)
 }
 
 /// The message catalog is English. Accept the spellings that name English and
@@ -2386,26 +2310,13 @@ fn unknown_global_option(arg: &str) -> String {
     format!("unknown global option '{arg}' (put command options after the command)")
 }
 
-/// Refuse a charset setting outside the supported set. The same sentence
-/// serves `-C`, `-Q`, `P4CHARSET` and `P4COMMANDCHARSET` so the failure is
-/// testable and never varies by entry point.
+#[cfg(test)]
 fn unsupported_charset(source: &str, value: &str) -> String {
-    format!(
-        "{source} '{value}' is not supported: supported character sets are \
-         UTF-8 (utf8) and ISO-8859-1 (iso8859-1, latin1); other encodings are \
-         refused (#676)."
-    )
+    connection::unsupported_charset(source, value)
 }
 
-/// Accept the supported names and reject everything else without a fallback.
 fn validate_charset_value(source: &str, value: &str) -> Result<Charset, String> {
-    if value.trim().is_empty() {
-        return Err(format!(
-            "{source} needs a character-set name; supported values are UTF-8 \
-             (utf8) and ISO-8859-1 (iso8859-1, latin1) (#676)"
-        ));
-    }
-    Charset::parse(value).ok_or_else(|| unsupported_charset(source, value.trim()))
+    connection::validate_charset_value(source, value)
 }
 
 /// Parsed `fcc move`/`fcc rename` arguments.
@@ -2680,9 +2591,7 @@ fn move_workspace_file(cwd: &str, command: &MoveCommand) -> Result<(), String> {
 }
 
 fn default_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
+    connection::default_user()
 }
 
 /// One line of normal command output. Wire errors are returned to
@@ -2997,7 +2906,7 @@ fn client_variables(
                 _ => None,
             };
             let default = match name {
-                "P4PORT" => Some("localhost:1666".to_string()),
+                "P4PORT" => Some(connection::DEFAULT_PORT.to_string()),
                 "P4USER" => Some(default_user()),
                 "P4CLIENT" => Some(net::hostname()),
                 "P4TICKETS" => Some(net::tickets_path().display().to_string()),

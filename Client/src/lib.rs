@@ -5,6 +5,7 @@
 
 pub mod charset;
 pub mod config;
+pub mod connection;
 pub mod depot;
 #[path = "../../shared/dvcs.rs"]
 pub mod dvcs;
