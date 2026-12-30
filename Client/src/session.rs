@@ -1354,7 +1354,13 @@ impl<'a> Session<'a> {
         }
         if rejected {
             self.error = true;
-            let message = format!("fcc: refusing unsafe download path '{path}'");
+            let mut message = format!("fcc: refusing unsafe download path '{path}'");
+            if self.safe_workspace_path(&path).is_none() {
+                message.push_str(
+                    ": it is outside the current folder; if it belongs to this workspace, \
+                     run the command from the workspace root",
+                );
+            }
             self.report(&message, true);
         }
         let progress_path = path.clone();

@@ -17416,21 +17416,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-fstat" => {
-                let args = msg.args();
-                let mut pattern = String::new();
-                let mut index = 0;
-                while index < args.len() {
-                    let arg = String::from_utf8_lossy(args[index]).into_owned();
-                    if arg == "-T" {
-                        index += 2;
-                        continue;
-                    }
-                    if !arg.starts_with('-') {
-                        pattern = arg;
-                    }
-                    index += 1;
+                for pattern in listing_operands(&msg, &["-T"]) {
+                    send_fstat(&mut stream, state, root, &client, &cwd, &user, &pattern, &msg, allow_local_io)?;
                 }
-                send_fstat(&mut stream, state, root, &client, &cwd, &user, &pattern, &msg, allow_local_io)?;
+                send_release(&mut stream)?;
             }
 
             "user-cstat" => {
@@ -18720,34 +18709,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-filelog" => {
-                let args = msg.args();
-                let mut pattern = String::new();
-                let mut index = 0;
-                while index < args.len() {
-                    let arg = String::from_utf8_lossy(args[index]).into_owned();
-                    if arg == "-m" {
-                        index += 2;
-                        continue;
-                    }
-                    if !arg.starts_with('-') {
-                        pattern = arg;
-                    }
-                    index += 1;
+                for pattern in listing_operands(&msg, &["-m"]) {
+                    send_filelog(&mut stream, state, root, &pattern, &msg, &user)?;
                 }
-                send_filelog(&mut stream, state, root, &pattern, &msg, &user)?;
+                send_release(&mut stream)?;
             }
 
             "user-annotate" => {
-                let pattern = first_arg(&msg);
-                send_annotate(
-                    &mut stream,
-                    state,
-                    root,
-                    &pattern,
-                    &user,
-                    metadata_store_reads(),
-                    wire_charset,
-                )?;
+                for pattern in listing_operands(&msg, &[]) {
+                    let pattern = if pattern.is_empty() { pattern } else { depot_for(&cwd, &pattern) };
+                    send_annotate(&mut stream, state, root, &pattern, &user, metadata_store_reads(), wire_charset)?;
+                }
+                send_release(&mut stream)?;
             }
 
             "user-opened" => send_opened(&mut stream, state, &client, &user, &msg)?,
@@ -18755,16 +18728,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-have" => send_have(&mut stream, state, &client)?,
 
             "user-where" => {
-                let pattern = first_arg(&msg);
-                send_where(
-                    &mut stream,
-                    state,
-                    root,
-                    &client,
-                    &cwd,
-                    &pattern,
-                    metadata_store_reads(),
-                )?;
+                for pattern in listing_operands(&msg, &[]) {
+                    send_where(&mut stream, state, root, &client, &cwd, &pattern, metadata_store_reads())?;
+                }
+                send_release(&mut stream)?;
             }
 
             "user-change" | "user-changelist" => {
@@ -32708,6 +32675,16 @@ fn file_operands(args: &[&[u8]], value_flags: &[&str]) -> Vec<String> {
     out
 }
 
+/// The operands of a listing command, answered one after another. Without any,
+/// the command still runs once so that it can report the missing path.
+fn listing_operands(msg: &Message, value_flags: &[&str]) -> Vec<String> {
+    let mut out = file_operands(&msg.args(), value_flags);
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 /// This client's open files named by `operands` (all of them when there are
 /// none), optionally limited to one changelist, in depot order without
 /// repeats. The second list holds the operands that matched nothing.
@@ -32747,7 +32724,12 @@ fn opened_by_operands(
 fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
     if !matches!(
         func,
-        "user-files" | "user-print" | "user-filelog" | "user-sizes" | "user-changes" | "user-changelists"
+        "user-files"
+            | "user-print"
+            | "user-filelog"
+            | "user-sizes"
+            | "user-changes"
+            | "user-changelists"
     ) {
         return;
     }
@@ -34659,7 +34641,7 @@ fn send_fstat(
                     "%path% - must refer to client '%client%' or a depot.",
                     &[("path", pattern), ("client", client)],
                 )?;
-                return send_release(stream);
+                return Ok(());
             }
         }
     };
@@ -34845,7 +34827,7 @@ fn send_fstat(
         m.put("func", "client-FstatInfo");
         send(stream, &m)?;
     }
-    send_release(stream)
+    Ok(())
 }
 
 fn send_changes(
@@ -37302,7 +37284,7 @@ fn send_filelog(
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return send_release(stream);
+        return Ok(());
     }
     for (depot, rec) in selected {
         send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &depot)])?;
@@ -37331,7 +37313,7 @@ fn send_filelog(
             )?;
         }
     }
-    send_release(stream)
+    Ok(())
 }
 
 fn send_annotate(
@@ -37346,7 +37328,7 @@ fn send_annotate(
     let rec = record_for_path(state, root, pattern, use_store);
     let Some(rec) = rec else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return send_release(stream);
+        return Ok(());
     };
     let allowed = {
         let st = state.read_ok();
@@ -37354,7 +37336,7 @@ fn send_annotate(
     };
     if !allowed {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return send_release(stream);
+        return Ok(());
     }
     let rev = format!("#{}", rec.head_rev);
     let change = format!("change {}", rec.head_change);
@@ -37384,7 +37366,7 @@ fn send_annotate(
             binary,
         ) else {
             send_output_text(stream, "Binary file - no annotate.\n")?;
-            return send_release(stream);
+            return Ok(());
         };
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
         if attribution.is_empty() {
@@ -37407,7 +37389,7 @@ fn send_annotate(
         binary,
     ) else {
         send_output_text(stream, "Binary file - no annotate.\n")?;
-        return send_release(stream);
+        return Ok(());
     };
     let mut annotated = String::new();
     for (index, line) in content.lines().enumerate() {
@@ -37427,11 +37409,11 @@ fn send_annotate(
                     "%message%",
                     &[("message", &error)],
                 )?;
-                return send_release(stream);
+                return Ok(());
             }
         }
     }
-    send_release(stream)
+    Ok(())
 }
 
 /// Longest-common-subsequence alignment used by `annotate` to keep the
@@ -38234,7 +38216,7 @@ fn send_where(
     selected.sort();
     if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return send_release(stream);
+        return Ok(());
     }
     for depot in selected {
         let rel = depot.trim_start_matches("//depot/");
@@ -38256,7 +38238,7 @@ fn send_where(
             ],
         )?;
     }
-    send_release(stream)
+    Ok(())
 }
 
 /// The last positional (non-flag) argument, as text.
@@ -41994,6 +41976,38 @@ mod stream_creation_tests {
         assert_eq!(opened.file_type, "binary+x");
         drop(st);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn listings_answer_for_every_named_file_with_one_release() {
+        let (root, state, ws) = case_workspace("many-operands");
+        state.write_ok().case_insensitive = false;
+        for depot in ["//depot/x", "//depot/y"] {
+            seed_source_file(&root, &state, depot, b"body\n", "add");
+        }
+        let has = |frames: &[Message], text: &str| {
+            frames.iter().flat_map(|frame| &frame.fields).any(|(_, value)| {
+                String::from_utf8_lossy(value).contains(text)
+            })
+        };
+        let releases =
+            |frames: &[Message]| frames.iter().filter(|f| f.func() == Some("release")).count();
+        for (func, flags) in [
+            ("user-fstat", vec!["-T", "depotFile"]),
+            ("user-filelog", vec!["-m", "1"]),
+            ("user-where", vec![]),
+        ] {
+            // A miss in the middle must not hide the files around it.
+            let args = [flags, vec!["//depot/x", "//depot/none", "//depot/y"]].concat();
+            let frames = run(&root, &state, &[cwd_args(func, &ws, &args)]);
+            assert!(has(&frames, "//depot/x") && has(&frames, "//depot/y"), "{func}: {frames:?}");
+            assert_eq!(releases(&frames), 1, "{func}: {frames:?}");
+        }
+        let two = run(&root, &state, &[cwd_args("user-annotate", &ws, &["x", "y"])]);
+        assert!(!has(&two, "no such file"), "{two:?}");
+        assert_eq!(two.iter().filter(|frame| has(&[(*frame).clone()], "body")).count(), 2, "{two:?}");
+        assert_eq!(releases(&two), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

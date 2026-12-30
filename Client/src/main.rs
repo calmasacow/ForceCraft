@@ -4004,13 +4004,13 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "annotate",
         summary: "show a revision per file line",
-        usage: "annotate FILE",
+        usage: "annotate FILE ...",
         detail: "Attributes each line of the head revision to the revision that introduced it. Binary content is reported instead of annotated.",
     },
     CommandDoc {
         topic: "filelog",
         summary: "list a file's revision history",
-        usage: "filelog [-m MAX] FILE",
+        usage: "filelog [-m MAX] FILE ...",
         detail: "Prints the revision history for a path. `-m MAX` keeps only the newest MAX revisions.",
     },
     CommandDoc {
