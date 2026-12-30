@@ -19974,6 +19974,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                let had = state.read_ok().opened.get(&open_key(&client, &local)).cloned();
+                // Another action would forget that the file is new or moved.
+                let kept = had.as_ref().map(|open| open.action.as_str()).filter(|had| {
+                    !matches!(*had, "edit" | "delete")
+                });
+                if let Some(kept) = kept {
+                    let already = action == "edit" && kept != "move/delete";
+                    let (code, text) = match already {
+                        true => ("318773544", "%depotFile% - currently opened for %had%"),
+                        false => ("805379477", "%depotFile% - can't %action% (already open for %had%)"),
+                    };
+                    let args = [("depotFile", depot.as_str()), ("action", action), ("had", kept)];
+                    send_message_line(&mut stream, code, text, &args)?;
+                    continue;
+                }
                 let (head_rev, head_type) = {
                     let st = state.write_ok();
                     (
@@ -20006,8 +20021,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                let had_type = had.as_ref().map(|open| open.file_type.clone());
                 let effective_type = if filetype.is_empty() {
-                    head_type
+                    had_type.filter(|kind| !kind.is_empty()).unwrap_or(head_type)
                 } else {
                     filetype.clone()
                 };
@@ -20054,8 +20070,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 depot_file: depot.clone(),
                                 action: action.to_string(),
                                 local_file: local.clone(),
-                                change: 0,
-                                locked: exclusive,
+                                change: had.as_ref().map_or(0, |open| open.change),
+                                locked: exclusive || had.as_ref().is_some_and(|open| open.locked),
                                 client: client.clone(),
                                 file_type: effective_type.clone(),
                             },
@@ -42943,6 +42959,45 @@ mod stream_creation_tests {
         state.write_ok().opened.open(open("new.txt", "add"));
         go("user-move", &["//depot/new.txt", "//depot/newer.txt"]);
         assert_eq!(opened(), ["newer.txt add 0"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_again_keeps_what_the_file_was_open_for() {
+        let (root, state, ws) = case_workspace("open-again");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        for (had, func, now, refused) in [
+            ("edit", "user-edit", "edit", false),
+            ("delete", "user-edit", "edit", false),
+            ("edit", "user-delete", "delete", false),
+            ("add", "user-edit", "add", false),
+            ("branch", "user-edit", "branch", false),
+            ("move/add", "user-edit", "move/add", false),
+            ("move/delete", "user-edit", "move/delete", true),
+            ("add", "user-delete", "add", true),
+            ("move/add", "user-delete", "move/add", true),
+        ] {
+            let case = format!("{had} {func}");
+            state.write_ok().opened.clear();
+            state.write_ok().opened.open(OpenedFile {
+                moved: "//depot/y.txt".to_string(),
+                epoch: 0,
+                depot_file: "//depot/x.txt".to_string(),
+                action: had.to_string(),
+                local_file: format!("{ws}/x.txt"),
+                change: 9,
+                locked: true,
+                client: "wsa".to_string(),
+                file_type: "binary".to_string(),
+            });
+            let frames = run(&root, &state, &[cwd_args(func, &ws, &["//depot/x.txt"])]);
+            assert_eq!(has_fmt(&frames, "already open for"), refused, "{case}: {frames:?}");
+            let st = state.read_ok();
+            let open = st.opened.values().next().unwrap();
+            assert_eq!(st.opened.len(), 1, "{case}");
+            assert_eq!((open.action.as_str(), open.change, open.locked), (now, 9, true), "{case}");
+            assert_eq!(open.file_type, "binary", "{case}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
