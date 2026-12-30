@@ -236,10 +236,11 @@ pub fn render(browser: &Browser, cx: &mut Context<Browser>) -> Stateful<gpui::Di
 fn rows(
     browser: &mut Browser,
     range: Range<usize>,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Browser>,
 ) -> Vec<Stateful<gpui::Div>> {
     let tree = &browser.tree;
+    let focused = tree.focus.is_focused(window);
     range
         .filter_map(|ix| Some((ix, tree.rows.get(ix)?)))
         .map(|(ix, row)| {
@@ -257,7 +258,8 @@ fn rows(
                 .aria_level(row.depth + 1)
                 .aria_expanded(open)
                 .aria_selected(current)
-                .when(current, |s| s.aria_active_descendant().bg(rgb(SELECTION)))
+                .when(current, |s| s.bg(rgb(SELECTION)))
+                .when(current && focused, |s| s.aria_active_descendant())
                 .when(!current, |s| s.hover(|s| s.bg(rgb(HOVER))))
                 .flex()
                 .items_center()

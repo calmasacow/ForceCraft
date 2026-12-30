@@ -2,7 +2,7 @@
 
 use crate::net::{self, CancelToken, ProxyConfig};
 use crate::output::{Format, OutputOptions};
-use crate::session::{Config, RunFailure, Session};
+use crate::session::{Config, Outcome, RunFailure, Session};
 use crate::ui::Ui;
 use serde_json::Value;
 
@@ -10,6 +10,7 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_WORKSPACES: usize = 200;
 /// Folders kept of one level.
 pub const MAX_FOLDERS: usize = 5_000;
+const LOGIN_FIRST: &str = "the server asked for a password; run `fcc login`, then try again";
 /// The same bound the server puts on a workspace name.
 const MAX_NAME: usize = 256;
 
@@ -73,7 +74,7 @@ impl Ui for Sink<'_> {
     fn debug(&mut self, _text: &str) {}
 
     fn password(&mut self, _prompt: &str) -> Result<String, String> {
-        Err("the server asked for a password; run `fcc login`, then try again".into())
+        Err(LOGIN_FIRST.into())
     }
 }
 
@@ -125,14 +126,95 @@ pub fn records(
     if summary.truncated {
         return Ok(summary);
     }
+    finish(result, cancel, summary.notice.as_deref())?;
+    Ok(summary)
+}
+
+fn finish(
+    result: Result<Outcome, RunFailure>,
+    cancel: &CancelToken,
+    notice: Option<&str>,
+) -> Result<(), String> {
     match result {
         Ok(_) if cancel.is_cancelled() => Err(net::cancelled_message()),
-        Ok(outcome) if outcome.error => Err(summary
-            .notice
-            .unwrap_or_else(|| "the server refused the request".into())),
-        Ok(_) => Ok(summary),
+        Ok(outcome) if outcome.error => {
+            Err(notice.unwrap_or("the server refused the request").into())
+        }
+        Ok(_) => Ok(()),
         Err(RunFailure::Cancelled(_)) => Err(net::cancelled_message()),
         Err(RunFailure::Transport(error)) => Err(error),
+    }
+}
+
+/// The start of one file.
+#[derive(Debug, Default)]
+pub struct Body {
+    pub bytes: Vec<u8>,
+    /// The file is longer than the caller keeps.
+    pub truncated: bool,
+}
+
+struct BodySink {
+    body: Body,
+    notice: Option<String>,
+    max: usize,
+    cancel: CancelToken,
+}
+
+impl Ui for BodySink {
+    fn line(&mut self, text: &str, error: bool) {
+        if error {
+            self.notice.get_or_insert_with(|| display(text));
+        }
+    }
+
+    fn text(&mut self, data: &[u8]) {
+        let room = self.max - self.body.bytes.len();
+        self.body.bytes.extend(&data[..data.len().min(room)]);
+        if data.len() > room {
+            self.body.truncated = true;
+            // The rest is not wanted, however long it is.
+            self.cancel.cancel();
+        }
+    }
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, _prompt: &str) -> Result<String, String> {
+        Err(LOGIN_FIRST.into())
+    }
+}
+
+/// The content of `spec`, a depot path with its revision such as
+/// `//depot/a.txt#3`, up to `max` bytes. Give it a read-only config.
+///
+/// Blocks on the network, with the same rules as [`records`]. `cancel` is also
+/// cancelled when the file is longer than `max`.
+pub fn file(
+    cfg: &Config,
+    spec: &str,
+    max: usize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Body, String> {
+    let mut sink = BodySink {
+        body: Body::default(),
+        notice: None,
+        max,
+        cancel: cancel.clone(),
+    };
+    let args = ["-q".to_string(), spec.to_string()];
+    let result =
+        Session::open_with_proxy_and_cancel_report(cfg, &mut sink, Some(cancel.clone()), proxy)
+            .and_then(|session| session.run_cancellable("user-print", &args));
+    if sink.body.truncated {
+        return Ok(sink.body);
+    }
+    finish(result, cancel, sink.notice.as_deref())?;
+    // A refusal sent as a plain warning must not look like an empty file.
+    match sink.notice {
+        Some(notice) => Err(notice),
+        None => Ok(sink.body),
     }
 }
 
@@ -345,6 +427,40 @@ mod tests {
         server.join().unwrap();
         assert!(summary.truncated);
         assert_eq!(names.len(), MAX_FOLDERS);
+    }
+
+    #[test]
+    fn a_file_is_read_up_to_the_limit() {
+        let part = |stream: &mut TcpStream, data: &str| {
+            send(stream, &[("data", data), ("func", "client-OutputText")]);
+        };
+        let ask: &[&str] = &["-q", "//depot/a#2"];
+        let read = |port| file(&config(port), "//depot/a#2", 8, &CancelToken::new(), None);
+
+        let (port, server) = serve_command("user-print", ask, move |stream| {
+            part(stream, "1234");
+            part(stream, "5678");
+        });
+        let body = read(port).unwrap();
+        server.join().unwrap();
+        assert!(body.bytes == b"12345678" && !body.truncated);
+
+        let (port, server) = serve_command("user-print", ask, move |stream| {
+            (0..100).for_each(|_| part(stream, "12345"));
+        });
+        let body = read(port).unwrap();
+        server.join().unwrap();
+        assert!(body.bytes == b"12345123" && body.truncated);
+
+        // Refused, whether the server calls it an error or a warning.
+        for code in ["805306368", "554768759"] {
+            let (port, server) = serve_command("user-print", ask, move |stream| {
+                let text = [("code0", code), ("fmt0", "No."), ("func", "client-Message")];
+                send(stream, &text);
+            });
+            assert_eq!(read(port).unwrap_err(), "No.");
+            server.join().unwrap();
+        }
     }
 
     #[test]

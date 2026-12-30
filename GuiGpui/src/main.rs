@@ -8,6 +8,7 @@
 mod editor;
 mod history;
 mod path_input;
+mod preview;
 mod query;
 mod shell;
 mod tree;
@@ -94,6 +95,11 @@ struct Browser {
     stale: Option<&'static str>,
     visible: Range<usize>,
     scroll: UniformListScrollHandle,
+    /// The chosen row, which Enter shows below the list.
+    cursor: usize,
+    files: FocusHandle,
+    /// Text of a listed file. It goes when the rows go.
+    preview: Option<preview::Preview>,
     focus: FocusHandle,
 }
 
@@ -141,6 +147,9 @@ impl Browser {
             stale: None,
             visible: 0..0,
             scroll: UniformListScrollHandle::new(),
+            cursor: 0,
+            files: cx.focus_handle().tab_stop(true),
+            preview: None,
             focus,
         }
     }
@@ -157,7 +166,7 @@ impl Browser {
     ) {
         if matches!(event, PathEvent::Edited) {
             // Rows of one identity must never show under another.
-            self.listing = Listing::default();
+            self.clear_rows();
             self.tree.reset();
             // Choosing one of the found workspaces keeps the others on offer.
             let now = self.fields.read(cx);
@@ -221,6 +230,12 @@ impl Browser {
         cx.notify();
     }
 
+    fn clear_rows(&mut self) {
+        self.listing = Listing::default();
+        self.cursor = 0;
+        self.preview = None;
+    }
+
     fn refuse(&mut self, reason: String, cx: &mut Context<Self>) {
         self.failed = true;
         self.status = reason.into();
@@ -256,7 +271,7 @@ impl Browser {
         let cancel = self.occupy("Loading…", cx);
         self.source = Connection::of(&cfg);
         self.listed = path.clone();
-        self.listing = Listing::default();
+        self.clear_rows();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let proxy = self.proxy.clone();
         let work =
@@ -364,9 +379,9 @@ impl Browser {
         }
     }
 
-    fn scroll_to(&self, ix: usize, strategy: ScrollStrategy, cx: &mut Context<Self>) {
-        let last = self.listing.rows.len().saturating_sub(1);
-        self.scroll.scroll_to_item_strict(ix.min(last), strategy);
+    fn scroll_to(&mut self, ix: usize, strategy: ScrollStrategy, cx: &mut Context<Self>) {
+        self.cursor = ix.min(self.listing.rows.len().saturating_sub(1));
+        self.scroll.scroll_to_item_strict(self.cursor, strategy);
         cx.notify();
     }
 
@@ -450,22 +465,26 @@ impl Browser {
                 )
             })
             .when(count > 0, |s| {
-                s.child(
+                let list = div().flex().flex_col().flex_1().min_h_0().child(
                     uniform_list("files", count, cx.processor(Self::rows))
                         .track_scroll(&self.scroll)
                         .flex_1()
                         .min_h_0(),
-                )
+                );
+                s.child(preview::files(list, self, cx))
             })
+            .children(self.preview.as_ref().map(|p| preview::render(p, cx)))
     }
 
     /// Builds only the rows the list asks for.
     fn rows(
         &mut self,
         range: Range<usize>,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Vec<gpui::Stateful<Div>> {
+        // One window has one active item: that of the list with the focus.
+        let focused = self.files.is_focused(window);
         // Measuring asks for one row; keep the range that was really shown.
         if range.len() > 1 {
             self.visible = range.clone();
@@ -480,6 +499,7 @@ impl Browser {
                     change,
                     filetype,
                 } = row.clone();
+                let current = ix == self.cursor;
                 let label = format!("{path}, {rev}, {action}, {change}, {filetype}");
                 cells([path, rev, action, change, filetype].map(SharedString::from))
                     .id(ix)
@@ -487,8 +507,17 @@ impl Browser {
                     .role(Role::Row)
                     .aria_row_index(ix)
                     .aria_label(label)
+                    .aria_selected(current)
                     .when(ix % 2 == 1, |s| s.bg(rgb(STRIPE)))
-                    .hover(|s| s.bg(rgb(HOVER)))
+                    .when(current, |s| s.bg(rgb(SELECTION)))
+                    .when(current && focused, |s| s.aria_active_descendant())
+                    .when(!current, |s| s.hover(|s| s.bg(rgb(HOVER))))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            preview::choose(ix, this, window, cx)
+                        }),
+                    )
             })
             .collect()
     }
@@ -593,6 +622,7 @@ fn bind_keys(cx: &mut App) {
     ]);
     path_input::bind_keys(cx);
     tree::bind_keys(cx);
+    preview::bind_keys(cx);
 }
 
 /// Everything that reads files or arguments happens here, before the UI runs.
@@ -997,6 +1027,89 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("folder-0").is_some() && cx.debug_bounds("folder-1").is_none());
+    }
+
+    #[gpui::test]
+    fn a_chosen_file_is_shown_and_goes_with_its_rows(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let text = |stream: &mut std::net::TcpStream, data: &str| {
+            send(
+                stream,
+                &message(&[("data", data), ("func", "client-OutputText")]),
+            );
+        };
+        let list =
+            || -> Reply { Box::new(|_, stream| (0..9).for_each(|ix| send(stream, &file(ix)))) };
+        let (port, server) = serve_all(vec![
+            list(),
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-print"));
+                assert_eq!(command.args(), [&b"-q"[..], b"//depot/2.txt#3"]);
+                (0..500).for_each(|ix| text(stream, &format!("line {ix}\n")));
+            }),
+            Box::new(move |_, stream| text(stream, "\0binary")),
+            // The server goes away in the middle of an answer.
+            Box::new(move |_, stream| {
+                text(stream, "half");
+                stream.shutdown(std::net::Shutdown::Both).unwrap();
+            }),
+            // Asking again simply uses a new connection.
+            Box::new(move |_, stream| text(stream, "whole")),
+            list(),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes(TO_PATH);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        // Past the button, into the list.
+        cx.simulate_keystrokes("tab tab down down enter");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
+        });
+        assert!(cx.debug_bounds("line-0").is_some() && cx.debug_bounds("line-499").is_none());
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(
+            tree.contains("//depot/2.txt#3") && tree.contains("line 0"),
+            "{tree}"
+        );
+
+        // The close button comes first, then the text.
+        cx.simulate_keystrokes("tab tab end");
+        assert!(cx.debug_bounds("line-499").is_some() && cx.debug_bounds("line-0").is_none());
+        assert!(cx.debug_bounds("row-2").is_some());
+        cx.simulate_keystrokes("home down");
+        assert!(cx.debug_bounds("line-0").is_none() && cx.debug_bounds("line-1").is_some());
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("preview-text").is_none());
+
+        for (status, failed) in [
+            ("This file is not text", true),
+            ("", true),
+            ("//depot/2.txt#3, 1 line", false),
+        ] {
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            view.read_with(cx, |this, _| {
+                assert!(this.status.starts_with(status), "{}", this.status);
+                assert_eq!(
+                    (this.failed, this.preview.is_none()),
+                    (failed, failed),
+                    "{}",
+                    this.status
+                );
+            });
+        }
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert!(this.preview.is_none() && this.cursor == 0 && this.listing.rows.len() == 9);
+        });
     }
 
     #[gpui::test]

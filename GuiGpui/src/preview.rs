@@ -1,0 +1,394 @@
+//! The text of one revision, read-only, below the file list.
+
+use crate::query::{self, Row};
+use crate::shell::button;
+use crate::{Bottom, Browser, PageDown, PageUp, Top, ACCENT, BORDER, MUTED, PANEL};
+use forcecraft_client::net::CancelToken;
+use forcecraft_client::query::Body;
+use gpui::{
+    actions, div, prelude::*, px, rgb, uniform_list, App, Context, Div, FocusHandle, KeyBinding,
+    ListHorizontalSizingBehavior, Role, ScrollStrategy, SharedString, Stateful,
+    UniformListScrollHandle, Window,
+};
+use std::ops::Range;
+
+actions!(preview, [Up, Down, Show, Close]);
+
+const FILES: &str = "FileList";
+const PREVIEW: &str = "Preview";
+const MAX_BYTES: usize = 1024 * 1024;
+const MAX_LINES: usize = 20_000;
+/// ponytail: longer lines are cut, since every row has one height. Wrapping
+/// them needs a list with rows of different heights.
+const MAX_LINE: usize = 1_000;
+
+/// GPUI looks fonts up by their real name; `monospace` finds nothing.
+const FONTS: [&str; 8] = [
+    "Cascadia Mono",
+    "Consolas",
+    "Menlo",
+    "Adwaita Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+];
+
+pub struct Preview {
+    /// Path and revision.
+    title: SharedString,
+    /// Falls back to the window font when none of [`FONTS`] is installed.
+    font: Option<&'static str>,
+    lines: Vec<SharedString>,
+    /// The longest line decides how far the text scrolls sideways.
+    widest: usize,
+    visible: Range<usize>,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+}
+
+/// The lines to show, and whether anything was left out.
+fn lines(body: &[u8]) -> Result<(Vec<SharedString>, bool), &'static str> {
+    if body.contains(&0) {
+        return Err("This file is not text, so it cannot be shown here");
+    }
+    let text = String::from_utf8_lossy(body);
+    let mut cut = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if out.len() == MAX_LINES {
+            cut = true;
+            break;
+        }
+        let mut shown = String::new();
+        for (ix, c) in line.chars().enumerate() {
+            if ix == MAX_LINE {
+                cut = true;
+                shown.push('…');
+                break;
+            }
+            match c {
+                '\t' => shown.push_str("    "),
+                c if c.is_control() => shown.push('\u{fffd}'),
+                c => shown.push(c),
+            }
+        }
+        out.push(shown.into());
+    }
+    Ok((out, cut))
+}
+
+impl Browser {
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.cursor = ix.min(self.listing.rows.len().saturating_sub(1));
+        self.scroll
+            .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Asks for the text of the current row.
+    fn show_text(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.rows.get(self.cursor) else {
+            return;
+        };
+        if self.running.is_some() {
+            return;
+        }
+        let title = format!("{}{}", row.path, row.rev);
+        let spec = match text_of(row) {
+            Ok(spec) => spec,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        let cfg = match self.fields.read(cx).config(&self.cfg) {
+            Ok(cfg) => cfg,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        let (cancel, proxy) = (self.occupy("Reading the file…", cx), self.proxy.clone());
+        self.preview = None;
+        let work = cx.background_spawn(async move {
+            let read = |cancel: &CancelToken| {
+                forcecraft_client::query::file(&cfg, &spec, MAX_BYTES, cancel, proxy.as_ref())
+            };
+            let Body { bytes, truncated } = read(&cancel)?;
+            let (lines, cut) = lines(&bytes)?;
+            Ok((lines, cut || truncated))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((lines, cut)) = this.settle(result, cx) {
+                    this.show_lines(title, lines, cut, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_lines(
+        &mut self,
+        title: String,
+        lines: Vec<SharedString>,
+        cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let status = match (lines.len(), cut) {
+            (0, _) => format!("{title} is empty"),
+            (n, true) => format!("Part of {title}, {n} lines; use fcc print for all of it"),
+            (1, _) => format!("{title}, 1 line"),
+            (n, _) => format!("{title}, {n} lines"),
+        };
+        let widest = (0..lines.len()).max_by_key(|ix| lines[*ix].chars().count());
+        let installed = cx.text_system().all_font_names();
+        let known = |font: &&str| installed.iter().any(|name| name == font);
+        self.preview = Some(Preview {
+            font: FONTS.into_iter().find(known),
+            title: title.into(),
+            widest: widest.unwrap_or(0),
+            lines,
+            visible: 0..0,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle().tab_stop(true),
+        });
+        // Keep the row in sight in the list that just became shorter.
+        self.scroll
+            .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+        self.say(status, cx);
+    }
+
+    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview = None;
+        window.focus(&self.files.clone(), cx);
+        cx.notify();
+    }
+
+    fn scroll_text(&mut self, to: impl Fn(&Range<usize>) -> (usize, ScrollStrategy)) {
+        if let Some(preview) = &self.preview {
+            let (ix, strategy) = to(&preview.visible);
+            let last = preview.lines.len().saturating_sub(1);
+            preview.scroll.scroll_to_item_strict(ix.min(last), strategy);
+        }
+    }
+}
+
+/// The request for exactly the revision the list showed.
+fn text_of(row: &Row) -> Result<String, String> {
+    let Row { path, rev, .. } = row;
+    if row.action.ends_with("delete") {
+        return Err(format!("{path}{rev} is deleted, so it has no text"));
+    }
+    let number = rev.strip_prefix('#').unwrap_or_default();
+    let odd = |c: char| matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER);
+    if number.parse::<u32>().is_err() || path.contains(odd) || path.contains("...") {
+        return Err("This name cannot be requested safely; use fcc print".into());
+    }
+    query::depot_path(path).map(|path| format!("{path}{rev}"))
+}
+
+/// Makes the file list a place to move and choose with the keyboard.
+pub fn files(list: Div, browser: &Browser, cx: &mut Context<Browser>) -> Stateful<Div> {
+    list.id("file-list")
+        .key_context(FILES)
+        .track_focus(&browser.files)
+        .role(Role::Grid)
+        .aria_label("Files")
+        .on_action(
+            cx.listener(|this, _: &Up, _, cx| this.select(this.cursor.saturating_sub(1), cx)),
+        )
+        .on_action(cx.listener(|this, _: &Down, _, cx| this.select(this.cursor + 1, cx)))
+        .on_action(cx.listener(|this, _: &Show, _, cx| this.show_text(cx)))
+        .border_2()
+        .border_color(rgb(crate::BACKGROUND))
+        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+}
+
+pub fn choose(ix: usize, browser: &mut Browser, window: &mut Window, cx: &mut Context<Browser>) {
+    window.focus(&browser.files.clone(), cx);
+    browser.select(ix, cx);
+    browser.show_text(cx);
+}
+
+pub fn render(preview: &Preview, cx: &mut Context<Browser>) -> Stateful<Div> {
+    let step = |by: fn(&Range<usize>) -> (usize, ScrollStrategy)| {
+        move |this: &mut Browser, cx: &mut Context<Browser>| {
+            this.scroll_text(by);
+            cx.notify();
+        }
+    };
+    let up = step(|seen| (seen.start.saturating_sub(1), ScrollStrategy::Top));
+    let down = step(|seen| (seen.start + 1, ScrollStrategy::Top));
+    let top = step(|_| (0, ScrollStrategy::Top));
+    let bottom = step(|_| (usize::MAX, ScrollStrategy::Bottom));
+    let page_up = step(|seen| (seen.start, ScrollStrategy::Bottom));
+    let page_down = step(|seen| (seen.end.saturating_sub(1), ScrollStrategy::Top));
+    div()
+        .id("preview")
+        .key_context(PREVIEW)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .on_action(
+            cx.listener(|this, _: &Close, window, cx| match this.running {
+                Some(_) => this.cancel(cx),
+                None => this.close_preview(window, cx),
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_4()
+                .px_4()
+                .py_1()
+                .bg(rgb(PANEL))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(preview.title.clone()),
+                )
+                .child(
+                    button("close-preview", "Close file", true).on_click(
+                        cx.listener(|this, _, window, cx| this.close_preview(window, cx)),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .id("preview-text")
+                .debug_selector(|| "preview-text".into())
+                .track_focus(&preview.focus)
+                .role(Role::Document)
+                .aria_label(preview.title.clone())
+                .on_action(cx.listener(move |this, _: &Up, _, cx| up(this, cx)))
+                .on_action(cx.listener(move |this, _: &Down, _, cx| down(this, cx)))
+                .on_action(cx.listener(move |this, _: &Top, _, cx| top(this, cx)))
+                .on_action(cx.listener(move |this, _: &Bottom, _, cx| bottom(this, cx)))
+                .on_action(cx.listener(move |this, _: &PageUp, _, cx| page_up(this, cx)))
+                .on_action(cx.listener(move |this, _: &PageDown, _, cx| page_down(this, cx)))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .border_2()
+                .border_color(rgb(crate::BACKGROUND))
+                .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                .child(
+                    uniform_list("lines", preview.lines.len(), cx.processor(text_rows))
+                        .with_width_from_item(Some(preview.widest))
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                        .track_scroll(&preview.scroll)
+                        .flex_1()
+                        .min_h_0(),
+                ),
+        )
+}
+
+/// Builds only the lines the list asks for.
+fn text_rows(
+    browser: &mut Browser,
+    range: Range<usize>,
+    _: &mut Window,
+    _: &mut Context<Browser>,
+) -> Vec<Stateful<Div>> {
+    let Some(preview) = &mut browser.preview else {
+        return Vec::new();
+    };
+    // Measuring asks for one row; keep the range that was really shown.
+    if range.len() > 1 {
+        preview.visible = range.clone();
+    }
+    range
+        .filter_map(|ix| Some((ix, preview.lines.get(ix)?.clone())))
+        .map(|(ix, line)| {
+            div()
+                .id(ix)
+                .debug_selector(|| format!("line-{ix}"))
+                .role(Role::Paragraph)
+                .aria_label(line.clone())
+                .flex()
+                .h(px(20.))
+                .px_4()
+                .gap_4()
+                .text_sm()
+                .when_some(preview.font, |s, font| s.font_family(font))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(48.))
+                        .text_color(rgb(MUTED))
+                        .child((ix + 1).to_string()),
+                )
+                .child(div().flex_none().child(line))
+        })
+        .collect()
+}
+
+/// Call after the window-wide bindings: at equal depth the last one wins.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", Up, Some(FILES)),
+        KeyBinding::new("down", Down, Some(FILES)),
+        KeyBinding::new("enter", Show, Some(FILES)),
+        KeyBinding::new("up", Up, Some(PREVIEW)),
+        KeyBinding::new("down", Down, Some(PREVIEW)),
+        KeyBinding::new("escape", Close, Some(PREVIEW)),
+    ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cut_into_safe_bounded_lines() {
+        let (shown, cut) = lines(b"a\tb\r\n\x1b[31mred\nlast").unwrap();
+        assert_eq!(shown, ["a    b", "\u{fffd}[31mred", "last"]);
+        assert!(!cut);
+        assert_eq!(lines(b"").unwrap(), (vec![], false));
+        assert!(lines(b"PNG\0\0").is_err());
+
+        let (shown, cut) = lines("é".repeat(MAX_LINE + 1).as_bytes()).unwrap();
+        assert!(cut && shown[0].chars().count() == MAX_LINE + 1);
+        let (shown, cut) = lines("x\n".repeat(MAX_LINES + 1).as_bytes()).unwrap();
+        assert!(cut && shown.len() == MAX_LINES);
+    }
+
+    #[test]
+    fn only_an_exact_live_revision_is_requested() {
+        let row = |path: &str, rev: &str, action: &str| Row {
+            path: path.into(),
+            rev: rev.into(),
+            action: action.into(),
+            change: String::new(),
+            filetype: String::new(),
+        };
+        assert_eq!(
+            text_of(&row("//depot/a b.txt", "#3", "edit")).unwrap(),
+            "//depot/a b.txt#3"
+        );
+        for (path, rev, action) in [
+            ("//depot/a", "#3", "delete"),
+            ("//depot/a", "#3", "move/delete"),
+            ("//depot/a", "", "edit"),
+            ("//depot/a", "#head", "edit"),
+            ("//depot/*", "#1", "edit"),
+            ("//depot/...", "#1", "edit"),
+            ("//depot/a#2", "#1", "edit"),
+            ("//depot/a\u{fffd}", "#1", "edit"),
+            ("-o", "#1", "edit"),
+        ] {
+            assert!(
+                text_of(&row(path, rev, action)).is_err(),
+                "{path}{rev} {action}"
+            );
+        }
+    }
+}
