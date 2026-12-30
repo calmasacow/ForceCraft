@@ -1,0 +1,36 @@
+EV-010 1788 — Fork #50 at ec0f425
+
+Live local server, release binaries, before (7491da4) and after. The depot
+holds a/same.txt and b/same.txt; only the first is named, as a depot path, a
+relative path and an absolute local path:
+
+files, print, filelog,       before: both files
+sizes, where                 after: a/same.txt
+diff                         before: showed b/same.txt
+                             after: a/same.txt
+submit, both files open      before: submitted both
+                             after: submits a, b stays open
+shelve, only b in the change before: shelved b
+                             after: refused, no match
+shelve, both in the change   after: shelves a
+unshelve, only b on the      before: restored b
+shelf                        after: refused, no match
+unshelve, both on the shelf  after: restores a
+reshelve without -c          before (first fix only): copied the whole shelf
+                             after: copies a; a miss is refused
+
+Bare name same.txt, typed inside a/:
+diff, submit, shelve, where  after: the file in the current folder
+files, print, filelog, sizes unchanged: every file with that name
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1730 passed, 2 ignored. Server 864, client 300, egui 566.
+GPUI, 1.100.0 with ui-tests: 32 passed.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+Limits: archive, restore and resolve use the same new match but were not run
+live with two such files. sync with a bare name still takes every file with
+that name. reopen with several files still moves only the last one; that is a
+separate issue. The fix is in the server. Reference parity suites were not run;
+their binaries are not on this host.
