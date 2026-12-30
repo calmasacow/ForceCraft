@@ -1,14 +1,11 @@
 //! One bounded, read-only `files` query over the shared client session.
 
-use forcecraft_client::charset::Charset;
-use forcecraft_client::config;
-use forcecraft_client::net::{self, CancelToken, ProxyConfig, ServerAddr, TicketStoreMode};
+use forcecraft_client::connection::ResolvedConnection;
+use forcecraft_client::net::{self, CancelToken};
 use forcecraft_client::output::{Format, OutputOptions};
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
-use forcecraft_client::utils::IgnoreRules;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 pub const MAX_ROWS: usize = 5_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -37,51 +34,13 @@ pub struct Listing {
 /// nothing here can accept an unknown one. The saved password is never loaded:
 /// sign in with `fcc login` and this window uses that ticket.
 pub fn connection(settings: &BTreeMap<String, String>) -> Result<Config, String> {
-    let get = |name: &str| config::resolve(name, settings);
-    // ponytail: the client core has no session entry point that takes both a
-    // proxy and a cancel token. Refuse instead of silently going direct; drop
-    // this once the core offers one.
-    if let Some(spec) = get("FORCECRAFT_PROXY") {
-        if ProxyConfig::parse_optional(&spec)?.is_some() {
-            return Err("FORCECRAFT_PROXY is set, but this preview cannot use a proxy yet".into());
-        }
+    let resolved = ResolvedConnection::resolve_ticket_only(settings)?;
+    // ponytail: keep the preview's explicit proxy refusal until the GPUI query
+    // path routes sessions through `open_with_proxy_and_cancel_report`.
+    if resolved.proxy.is_some() {
+        return Err("FORCECRAFT_PROXY is set, but this preview cannot use a proxy yet".into());
     }
-    let charset = match get("P4CHARSET").or_else(|| get("P4COMMANDCHARSET")) {
-        Some(name) => {
-            Charset::parse(&name).ok_or_else(|| format!("unsupported character set '{name}'"))?
-        }
-        None => Charset::default(),
-    };
-    Ok(Config {
-        addr: ServerAddr::parse(&get("P4PORT").unwrap_or_else(|| "localhost:1666".into()))?,
-        user: get("P4USER")
-            .or_else(|| std::env::var("USER").ok())
-            .unwrap_or_else(|| "unknown".into()),
-        client: get("P4CLIENT").unwrap_or_else(net::hostname),
-        // The session confines every server-requested local file operation to
-        // `cwd`. An empty root resolves to nothing, so all of them are refused.
-        cwd: String::new(),
-        host: get("P4HOST").unwrap_or_else(net::hostname),
-        insecure: false,
-        ca_file: get("FORCECRAFT_CA_FILE").map(PathBuf::from),
-        password: None,
-        input_spec: None,
-        verbose: false,
-        tickets: get("P4TICKETS")
-            .or_else(|| get("FORCECRAFT_TICKETS"))
-            .map_or_else(net::tickets_path, PathBuf::from),
-        ticket_store: get("FORCECRAFT_TICKET_STORE")
-            .map(|mode| TicketStoreMode::parse(&mode))
-            .transpose()?
-            .unwrap_or_default(),
-        trust: get("FORCECRAFT_TRUST")
-            .or_else(|| get("P4TRUST"))
-            .map_or_else(net::trust_path, PathBuf::from),
-        print_output: None,
-        print_range: None,
-        ignore_rules: IgnoreRules::empty(""),
-        charset,
-    })
+    resolved.into_read_only_config()
 }
 
 /// Only depot syntax is accepted: it cannot be read as an option, and it does
@@ -191,9 +150,11 @@ pub fn list(cfg: &Config, path: &str, cancel: &CancelToken) -> Result<Listing, S
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use forcecraft_client::net::{ServerAddr, TicketStoreMode};
     use forcecraft_client::protocol::{decode, encode, Message};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
     use std::thread::JoinHandle;
 
     pub fn test_config(port: u16) -> Config {
@@ -369,7 +330,21 @@ pub mod tests {
         let settings = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
         let cfg = connection(&settings("P4PASSWD", "secret")).unwrap();
         assert!(!cfg.insecure && cfg.password.is_none() && cfg.cwd.is_empty());
-        assert!(connection(&settings("FORCECRAFT_PROXY", "http://127.0.0.1:1")).is_err());
+        let cfg = connection(&settings("FCCPASSWD", "secret")).unwrap();
+        assert!(!cfg.insecure && cfg.password.is_none() && cfg.cwd.is_empty());
+
+        let http_err = connection(&settings("FORCECRAFT_PROXY", "http://127.0.0.1:1"))
+            .err()
+            .expect("HTTP proxy must be refused");
+        assert!(http_err.contains("FORCECRAFT_PROXY"), "{http_err}");
+        let socks_err = connection(&settings("FORCECRAFT_PROXY", "socks5://127.0.0.1:1080"))
+            .err()
+            .expect("SOCKS5 proxy must be refused");
+        assert!(socks_err.contains("FORCECRAFT_PROXY"), "{socks_err}");
+        assert!(connection(&settings("FORCECRAFT_PROXY", "none")).is_ok());
+        assert!(connection(&settings("FORCECRAFT_PROXY", "off")).is_ok());
+        assert!(connection(&settings("P4HOST", "bad host")).is_err());
+        assert!(connection(&settings("P4CHARSET", "cp1252")).is_err());
 
         assert!(depot_path("//depot/main/...").is_ok());
         for bad in ["-e", "", "/etc/passwd", "main/...", "//depot/\n"] {
