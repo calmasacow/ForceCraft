@@ -1,0 +1,30 @@
+EV-010 1785 — Fork #43 at 4e4294d
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+30 passed. New: open, change, refused save, delete with confirmation, and an
+edit elsewhere during a write.
+
+cargo test --locked, suites as separate processes, the large server suite in
+four shards: 1722 passed, 2 ignored. Server 860, client 296, egui 566.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+Shared module against a live loopback server, two users:
+create without a root            refused before sending
+create, reread, change the root  stored
+save from an outdated copy       refused, nothing saved
+other user reads, saves, deletes refused by the server, root unchanged
+unknown stream                   refused, nothing saved
+delete, then list                gone
+
+Real window, debug binary, headless sway at 1100x760, keyboard only:
+Find listed two workspaces, Edit opened one with the root focused, a close
+request with unsaved changes was held back with a question, and Save stored
+the new root, confirmed with fcc client -o.
+
+Limits: another writer can still get in between the check and the save; the
+server has no conditional save. Blank description lines came back removed
+after a live save. Deletion is never forced. Lines cannot be reordered, and
+views over 200 lines must be edited with fcc.
+Not checked: mouse on a real display, screen readers, macOS, and the
+reference parity suites, whose binaries are not on this host.
