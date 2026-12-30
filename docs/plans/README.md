@@ -215,6 +215,7 @@ See the [native desktop migration](native-desktop.md) for fork scope and gates.
 | 23 | 2026-12-29 | 1 (#677, final private-repo epic) | #725–#730, #732–#735 | #731 |
 | Fork 1 | 2026-12-30 | 12 (#1–5, #13–16, #24–26) | #12, #23, #31 | 00bbce2, c047dd0, 4640ac2 |
 | Fork 2 | 2026-12-30 | 11 (#34–37, #43, #45, #48–50, #52, #54) | #42, #44, #47, #51, #53, #57 | 88cbc44, 0fc4eec, 8746433, 7491da4, 85a5734, 576acbd |
+| Fork 3 | 2026-12-30 | 10 (#56, #61, #63, #64, #68–70, #72, #74, #75) | #60, #62, #65, #67, #71, #73, #76, #77 | 4c8cc12, 5019fc8, 56c7efd, 2d00666, fd3eaac, f4d6ec1, c0ed485, 62fc57b |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
