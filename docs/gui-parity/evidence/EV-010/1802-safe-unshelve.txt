@@ -1,0 +1,40 @@
+EV-010 1802 — Fork #92 and #93 at 6d53772
+
+Unshelve no longer replaces local work, and a shelf keeps what it was made
+from. Checked with fcc against a live local server, release binaries.
+
+unshelve, before and after:
+  file open with edits        replaced, exit 0      left alone, named, exit 1
+  writable file, not open     replaced, exit 0      left alone, named, exit 1
+  file never added            replaced, exit 0      left alone, named, exit 1
+  other files in that shelf   restored              restored
+  with -f                     refused by fcc        replaces all of these
+  shelved delete              wrote an empty file   writes nothing
+  executable binary, new      back as text, 0444    binary+x, writable
+  one name of a move, revert  the other stayed      both names reverted
+Restored files are writable now; before they were read-only.
+
+Shelf made from revision 1, someone submits 2, unshelve and submit:
+  before                      submitted as 3, undoing 2
+  after                       submit refused until resolved
+
+The shelf fields survive a server restart. A shelf made by the previous server
+unshelves on this one; the previous fcc works with this server.
+
+egui: "Replace open files and local changes" is a choice, off each time. After
+a partly refused unshelve the pending list is read again. Deleting the shelf
+afterwards is not offered when only some of its files are restored: the server
+deletes whole shelves, so the unrestored files were lost.
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1751 passed, 2 ignored. Server 878, client 307, egui 566. The egui
+suite and release build were repeated after the last egui change.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 39 passed.
+
+Limits: shelves made before this version do not know their revision or type;
+submitting from one can still undo newer work. A reference client gets the
+check only if it honours the digest field. After -f on a file that was open
+elsewhere in a move, the older link is not repaired. The egui dialog was tested
+in code, not seen in a window. Not tried: the reference client, replicas,
+reference parity suites, macOS.
