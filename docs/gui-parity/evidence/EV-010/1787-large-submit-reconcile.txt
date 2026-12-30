@@ -1,0 +1,32 @@
+EV-010 1787 — Fork #48 and #49 at abc1768
+
+Live local server, release binaries, before (8746433) and after:
+
+submit of 6004 new files     before: failed, "no upload-open reply"
+submit of 10000 new files    after: submitted in about 3.3 s
+reconcile, a/same.txt and    before: one depot file //depot/same.txt
+b/same.txt                   after: //depot/a/same.txt, //depot/b/same.txt
+status inside a/             before: offered to delete the files of b/
+                             after: nothing to do
+status, 3000 tracked files   before: no answer in 15 s, server idle
+status, 7000 tracked files   after: about 1.2 s
+reconcile of 11000 new files before: 10000, silently
+                             after: 10000 with a message, the rest on the
+                             next run after a submit
+clean, file opened for add   before: listed for deletion
+                             after: left alone
+
+The hang was a deadlock: the server asked about every tracked file before
+reading any answer. It now asks about 500 at a time.
+
+cargo test --locked, suites as separate processes, the large server suite in
+six shards: 1729 passed, 2 ignored. Server 863, client 300, egui 566.
+GPUI, 1.100.0 with ui-tests: 32 passed.
+cargo build --release --locked --workspace
+Passed. This excludes the opt-in desktop binary.
+
+Limits: one scan still handles 10000 new files. Subfolder and limit fixes are
+in the client, the others in the server, so both need the update. Depot files
+flattened by an earlier reconcile stay where they are. print and files still
+return other files with the same name (#50). Reference parity suites were not
+run; their binaries are not on this host.
