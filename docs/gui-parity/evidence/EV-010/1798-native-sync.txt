@@ -1,0 +1,41 @@
+EV-010 1798 — Fork #80 and #81 at f703165
+
+The native window gets the newest files. A sync that breaks off no longer leaves
+a file missing.
+
+Window, driven by keyboard in an off-screen desktop against a live local server,
+release binaries. The disk and the server's list were read after each step:
+
+Get newest, first time        asks before using the folder; nothing changed
+Allow this folder             that one file updated
+Whole folder, 16000 files     counts while it runs
+  Escape on the way           "Stopped: 9679 files updated"; 9679 on disk
+  whole folder again          all 16000 there, deleted file gone, file with
+                              local work kept and named
+  once more                   only the kept file is named
+Server stopped                "Connection refused"; the keyboard still works
+
+Command line, 4000 small files, fcc killed on the way:
+                              before              after
+  first kill, disk / listed   2348 / 2349         2163 / 2162
+  after the next sync         3999 on disk, one   4000 on disk
+                              missing for good
+
+The server now lists a file when the client confirms it. A file that arrived but
+was not confirmed is fetched again. The probes of 1795 to 1797 gave the same
+results as before; an fcc from before round 15 did too, with its known limit in
+a subfolder.
+
+cargo test --locked, suites in separate processes, large server suite in six
+shards: 1744 passed, 2 ignored. Server 873, client 305, egui 566.
+cargo build --release --locked --workspace passed.
+GPUI, 1.100.0 with ui-tests: 37 passed.
+
+Eight server tests expected a file to be listed without a confirmation. They now
+send one, as clients do; what they check is unchanged.
+
+Limits: no forced sync, no older revisions, no list of all kept files, only the
+first and a count. "Whole folder" includes subfolders. A client that never
+confirms a file gets it again each time; the reference client was not at hand to
+check. Not tried: a real mouse, a screen reader, macOS or Windows window,
+replicas, reference parity suites.

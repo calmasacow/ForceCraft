@@ -5017,3 +5017,4 @@ ships in both 17-entry release archives.
 | [`1795-no-lost-work.txt`](1795-no-lost-work.txt) | fork #69, #70 | Submit refuses out-of-date files; sync keeps local work. |
 | [`1796-sync-removes-deleted.txt`](1796-sync-removes-deleted.txt) | fork #72 | Sync removes files deleted in the depot and keeps local work. |
 | [`1797-moves-and-readds.txt`](1797-moves-and-readds.txt) | fork #74, #75 | Moved files submit; a deleted path can be added again. |
+| [`1798-native-sync.txt`](1798-native-sync.txt) | fork #80, #81 | The native window syncs a file or folder; a broken sync leaves nothing missing. |
