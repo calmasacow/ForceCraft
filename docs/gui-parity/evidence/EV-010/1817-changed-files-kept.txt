@@ -1,0 +1,37 @@
+EV-010 1817 — Fork #130 at 863b6b7
+
+fcc against a reference server, version 2026.2, and against this server.
+
+fcc with the reference server          17a6916               now
+sync over a changed, unopened file     overwritten           kept, said, not recorded
+sync over an untracked file            overwritten           kept, said, not recorded
+the same with sync -f                  overwritten           overwritten
+delete of a changed, unopened file     removed               kept, said, not opened
+allwrite workspace, changed file       refused               refused
+allwrite workspace, unchanged file     refused               updated
+submit without -d                      unsupported           opens P4EDITOR, VISUAL,
+                                                             EDITOR, else vi or notepad
+file after its submit                  writable              read-only; +w stays writable
+edit and sync of a +x file             loses its +x          keeps it
+
+An editor that leaves the form as it was, or no terminal, submits nothing.
+
+This server                            17a6916               now
+have <file>                            lists everything      that file, or not on client
+delete, unchanged file                 on disk until submit  removed, back on revert
+delete, changed file                   kept                  kept, and said
+delete from an older fcc               on disk until submit  the same
+
+Older clients would remove changed files too, so the server asks for the removal
+only if the client says that it keeps them.
+
+Gate at 863b6b7: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1787 passed, 2 ignored. Server 894, client 327, egui
+566. cargo build --release --locked --workspace passed. GPUI: 45 passed.
+
+Limits: with the reference server a kept file counts as changed whenever it is
+writable and not the wanted revision. Only submit opens an editor. This server
+opens a file for edit whose newest revision is a delete.
+
+Not tried: Windows and its editor, macOS, the two windows by hand, the reference
+parity suites.
