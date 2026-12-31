@@ -1,0 +1,41 @@
+EV-010 1820 — Fork #136 at 24f662c
+
+Submitting part of a numbered changelist to this server. Before is fc06838
+(server of e698627; it did not change in between).
+
+a, b and c are open in changelist 1. `submit -c 1 //depot/b`, then submit the
+rest.
+  before   a and c stay open in 1. The second submit is change 1 again:
+           `describe 1` lists a and c, b is no longer in any change.
+  now      a and c go to the default changelist. The second submit is change 2:
+           1 lists b, 2 lists a and c. The same after a server restart.
+A server that already has files open under a submitted number refuses to submit
+that number and says to move them with `reopen -c default` (unit test only).
+
+`change -i` against the reference server, version 2026.2, and this server
+                                      reference          before     now
+  new changelist listing two files    takes them         ignored    takes them
+  form with one file left out         to the default     ignored    to the default
+  form with a file added              joins              ignored    joins
+  file that is not open               refused            ignored    refused
+  file open in another changelist     refused            ignored    refused
+  answer for a stored changelist      "updated, ..."     "created"  "updated, ..."
+
+Differences kept on purpose
+  A stored form without a `Files` field moves nothing here; the reference server
+  empties the changelist. Older egui clients save descriptions that way.
+  The description of a submitted change can still be edited here.
+
+What scripts will notice: `change -o | change -i` for a new changelist now takes
+the files of the default changelist along, as the form lists them.
+
+Also run against the new server: forms as older egui clients send them, the egui
+action code of 1819 and the native window's submit. All kept files where
+expected.
+
+Gate at 24f662c: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1792 passed, 2 ignored. Server 895, client 329, egui
+568, GPUI 45 more. cargo build --release --locked --workspace passed.
+
+Not tried: the windows by hand, replicas and forwarding with the new form,
+Windows and macOS.
