@@ -1440,12 +1440,6 @@ run_case_keep "branch: reopen" edit swb/a.txt
 run_case_keep "branch: revert it" revert swb/a.txt
 run_tree "branch: tree at the end" .
 
-section wu
-# Undo, tags and the state at the end.
-run_case_keep "undo: undo" undo //depot/wu/a.txt
-run_case_keep "undo: opened" opened
-run_case_keep "undo: submit" submit -d "undo it"
-run_case_keep "undo: print" print //depot/wu/a.txt
 section wl
 SEEDED=$(sed -nE 's/^.* change ([0-9]+) .*/\1/p' "$CAP/case.p4d.stdout" | head -1)
 run_case_keep "sync: edit" edit wl/a.txt
@@ -1453,12 +1447,38 @@ put wl/a.txt 'later\n'
 run_case_keep "sync: submit" submit -d "later"
 run_case_keep "tag: tag" tag -l "$LABEL_NAME" //depot/wl/...
 run_case_keep "tag: files" files "//depot/...@$LABEL_NAME"
+run_case_keep "tag: again" tag -l "$LABEL_NAME" //depot/wl/...
+run_case_keep "tag: unknown revision" tag -l "$LABEL_NAME" //depot/wl/a.txt#9
+run_case_keep "files: older change" files "//depot/wl/...@$SEEDED"
+run_case_keep "files: only that change" files "//depot/wl/...@=$SEEDED"
+run_case_keep "files: every revision" files -a //depot/wl/...
+run_case_keep "files: no such revision" files //depot/wl/...#7
+run_case_keep "files: no such label" files //depot/wl/...@nolabel
+run_case_keep "print: older change" print "//depot/wl/...@$SEEDED"
+run_case_keep "sync: preview older" sync -n "//depot/wl/...@$SEEDED"
 run_case_keep "sync: older change" sync "//depot/wl/...@$SEEDED"
 run_tree "sync: tree at older change" wl
+run_case_keep "tag: have" labelsync -l "$LABEL_NAME" //depot/wl/...
+run_case_keep "files: label" files "//depot/wl/...@$LABEL_NAME"
+run_case_keep "tag: delete" tag -d -l "$LABEL_NAME" //depot/wl/b.txt
+run_case_keep "sync: label" sync "//depot/wl/...@$LABEL_NAME"
+run_case_keep "sync: label again" sync "//depot/wl/...@$LABEL_NAME"
+run_case_keep "sync: first of two" sync -m1 //depot/wl/...
+run_case_keep "sync: too early" sync //depot/wl/...@2001/01/01
+run_case_keep "sync: nothing to take" sync //depot/wl/...#9
+run_case_keep "sync: all again" sync //depot/wl/...
+run_case_keep "sync: open" edit wl/c.txt
+run_case_keep "sync: none while open" sync //depot/wl/...#none
+run_case_keep "sync: close" revert wl/c.txt
 run_case_keep "sync: none" sync //depot/wl/...#none
 run_tree "sync: tree at none" wl
 run_case_keep "sync: head" sync
 run_tree "sync: tree at head" .
+section wu
+run_case_keep "undo: undo" undo //depot/wu/a.txt
+run_case_keep "undo: opened" opened
+run_case_keep "undo: submit" submit -d "undo it"
+run_case_keep "undo: print" print //depot/wu/a.txt
 for side in p4d fc; do capture "$side" "$CAP/clean" revert //...; done
 run_case_keep "end: changes" changes
 run_case_keep "end: opened" opened -a

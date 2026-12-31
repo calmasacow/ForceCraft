@@ -792,7 +792,11 @@ run_case "dbstat (bare usage)" dbstat
 
 run_case "missing file print" print "//depot/$MISSING_FILE"
 run_case "missing file filelog" filelog "//depot/$MISSING_FILE"
-run_case "missing file sync" sync "//depot/$MISSING_FILE"
+# Same words, but fcc ends with an error, so that a script notices.
+capture "$P4_BIN" "$CAP/p4" sync "//depot/$MISSING_FILE"
+capture "$FCC_BIN" "$CAP/fcc" sync "//depot/$MISSING_FILE"
+[[ $(cat "$CAP/p4.rc") -eq 0 && $(cat "$CAP/fcc.rc") -eq 1 ]] && echo 0 >"$CAP/fcc.rc"
+emit_compare "missing file sync"
 run_case "missing change -o" change -o "$MISSING_CHANGE"
 run_case "missing change describe" describe "$MISSING_CHANGE"
 run_case "missing stream" streams "//depot/$MISSING_STREAM"

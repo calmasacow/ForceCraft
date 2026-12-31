@@ -354,7 +354,7 @@ impl Request {
 // ---------------------------------------------------------------------------
 
 /// All revisions, oldest first: number, action and change.
-fn revisions(file: &FileRecord) -> Vec<(u32, &str, u32)> {
+pub(super) fn revisions(file: &FileRecord) -> Vec<(u32, &str, u32)> {
     let mut all: Vec<_> =
         file.revisions.iter().map(|rev| (rev.rev, rev.action.as_str(), rev.change)).collect();
     if !all.iter().any(|(rev, ..)| *rev == file.head_rev) {
@@ -985,7 +985,7 @@ impl Job {
                 opening.settle(&mut state.write_ok());
                 return Ok(());
             }
-            send_guarded_delete(stream, "integ", &local, &kind)?;
+            send_guarded_delete(stream, "integ", &local, &kind, true)?;
         }
         let mut ack = Message::new();
         ack.put("func2", new_token())

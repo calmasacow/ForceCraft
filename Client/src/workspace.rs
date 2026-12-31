@@ -410,6 +410,8 @@ impl Ui for Synced<'_> {
             self.first
                 .get_or_insert_with(|| crate::query::display(text));
         } else if text.contains(" - refreshing ")
+            || text.contains(" - updating ")
+            || text.contains(" - added as ")
             || text.ends_with(" - opened for add")
             || text.contains(" - unshelved, opened for ")
             // `edit //depot/a#1`, from a shelve.
@@ -2015,9 +2017,9 @@ mod tests {
             assert_eq!(command.args(), [&b"//depot/..."[..]]);
             let root = std::env::temp_dir().canonicalize().unwrap();
             let root = root.join(format!("fc-sync-{}", std::process::id()));
-            for name in ["new", "mine"] {
+            for (name, did) in [("new", "added as"), ("mine", "updating")] {
                 let path = root.join(name);
-                say(stream, "318773594", "//depot/x#2 - refreshing x");
+                say(stream, "318773594", &format!("//depot/x#2 - {did} x"));
                 let open = [
                     ("path", path.to_str().unwrap()),
                     ("handle", "sync"),

@@ -1,0 +1,48 @@
+Fork #149: sync, files, print and tag folders by label, change, date or #none
+Date: 2026-12-31   Linux x86_64
+Reference server and client 2026.2, build 3151160, observed from outside only.
+
+Before: on a folder these commands ignored a change number or #none, or found
+nothing. Two copies of sync existed in main.rs.
+
+Now, in Server/src/pick.rs and Server/src/sync.rs:
+  - sync, files, print, tag and labelsync take #REV, #have, #none, @CHANGE,
+    @LABEL, @CLIENT, @DATE, @=CHANGE and ranges, for files and folders;
+  - sync removes files that are not in the chosen state; files with local
+    changes stay unless -f is given;
+  - an open file is never written or removed;
+  - tag creates a missing label; files -a lists every revision;
+  - the reference client's print -o works; it also accepts -m5 as one word;
+  - both windows count "updating" and "added as" as updated files.
+
+Five command sequences ran against both servers and were compared by diff. 21
+cases were added to scripts/parity-server.sh.
+
+scripts/parity-server.sh: 320 of 355 matched, 35 known differences
+  (before: 286 of 334, 48 known).
+parity-client 69/69, parity-authz 70/70, parity 42/42.
+
+Two cases in the client suites changed: for a file that does not exist the
+reference client now exits 0, as on its own server. fcc still exits 1, so that a
+script notices. The cases check exactly that.
+
+10,000 files, own client, one run each (the first two also before the change:
+0.028 s and 0.017 s):
+  sync up to date 0.025 s, of a folder 0.018 s; sync @1 with one changed file
+  0.019 s; tag 0.06 s; files @1 0.06 s; sync #none 3.9 s; all again 0.74 s.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1798 passed, 2 ignored. Server 901, client 329, egui 568. GPUI 45
+more. cargo build --release --locked --workspace passed.
+
+Different on purpose or still open:
+  - after sync of an open file to an older revision, revert brings back the
+    revision that was edited; the reference server goes back to the older one;
+  - a label with a Revision field is refused when saved. It was dropped without
+    a word before, and such an empty label would now empty a workspace;
+  - other commands (changes, sizes, fstat, filelog, dirs, diff2, annotate, grep,
+    verify, have) do not take all of these forms yet;
+  - fcc sync -m is still refused by our client;
+  - usage texts are our own.
+
+Not tried: Windows by hand, macOS, a proxy, broker or replica.

@@ -5044,3 +5044,4 @@ ships in both 17-entry release archives.
 | [`1822-reference-client-merges.txt`](1822-reference-client-merges.txt) | fork #142 | The reference client can merge here: automatic, chosen, forced, binary and by answering its questions. |
 | [`1823-reference-client-folders.txt`](1823-reference-client-folders.txt) | fork #144 | The reference client edits, adds, deletes, locks and reverts folders here; file types and unchanged files are read from its answers. |
 | [`1824-integration-history.txt`](1824-integration-history.txt) | fork #143 | Folders and branch views integrate, merge and copy; history is kept, so only missing revisions are offered. |
+| [`1825-sync-revision-marks.txt`](1825-sync-revision-marks.txt) | fork #149 | `sync`, `files`, `print` and `tag` take a label, change, date or `#none` for whole folders. |

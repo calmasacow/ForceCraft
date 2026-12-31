@@ -11,17 +11,14 @@ move: fstat
 move: revert
 move: filelog
 
-# Deleted files: wording, old text printed, an edit without a synced copy.
+# Deleted files: wording, an edit without a synced copy.
 delete: files -e
-delete: print
 delete: edit old
-delete: sync head
 disk: revert
 
 # Around merging: wording.
 merge: outdated submit
 merge: sync
-theirs: back
 
 # Changelists: wording, and pending changes described without their files.
 change: opened -c
@@ -44,22 +41,11 @@ shelf: unshelve
 shelf: delete all
 shelf: delete none
 
-# No label, change or #none for a folder; undo of a first revision; and change
-# numbers that differ since the branch cases.
+# Undo of a first revision, and what differs at the end because of it.
 undo: undo
 undo: opened
 undo: submit
 undo: print
-wl: seeded
-sync: submit
-tag: tag
-tag: files
-sync: older change
-sync: tree at older change
-sync: none
-sync: tree at none
-sync: head
-sync: tree at head
 end: changes
 end: have
 end: verify

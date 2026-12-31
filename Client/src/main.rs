@@ -3859,8 +3859,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "files",
         summary: "list depot files",
-        usage: "files [-e] [-m MAX] [FILE ...]",
-        detail: "Lists depot paths and head revisions. `-e` hides deleted heads; `-m MAX` caps the row count; `@LABEL` selects the revisions recorded in a label.",
+        usage: "files [-a] [-e] [-m MAX] [FILE[#REV|@CHANGE|@LABEL] ...]",
+        detail: "Lists depot paths and head revisions. `-a` lists every revision; `-e` hides deleted ones; `-m MAX` caps the row count. A `FILE` may end in `#REV`, `#have`, `#none`, `@CHANGE`, `@LABEL`, `@CLIENT` or `@YYYY/MM/DD`, also for a folder; `@=CHANGE` lists only what that change touched.",
     },
     CommandDoc {
         topic: "fstat",
@@ -3871,14 +3871,14 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "print",
         summary: "write depot content to stdout",
-        usage: "print [-q] [-a] [-T TRAIT] [-o FILE] [FILE[#REV|#head|#have]] ...",
+        usage: "print [-q] [-a] [-T TRAIT] [-o FILE] [FILE[#REV|@CHANGE|@LABEL]] ...",
         detail: "Writes file content exactly as stored. `-q` omits the header; `-a` prints every revision; `-T` selects an attribute trait. `-o FILE` is handled by the client and writes the bytes to a local file; an interrupted transfer can resume.",
     },
     CommandDoc {
         topic: "sync",
         summary: "copy depot revisions into the workspace",
-        usage: "sync [-f] [-k] [-n] [-q] [FILE[#REV|#head|#have]] ...",
-        detail: "Downloads the selected revisions into the mapped workspace. `-f` forces a write, `-k` keeps a locally modified file in place, `-n` previews the plan, and `-q` suppresses up-to-date notices.",
+        usage: "sync [-f] [-k] [-n] [-q] [FILE[#REV|@CHANGE|@LABEL]] ...",
+        detail: "Downloads the selected revisions into the mapped workspace. `-f` forces a write, `-k` keeps a locally modified file in place, `-n` previews the plan, and `-q` suppresses up-to-date notices. A `FILE` may end in `#REV`, `#have`, `#none`, `@CHANGE`, `@LABEL`, `@CLIENT` or `@YYYY/MM/DD`, also for a folder; files that are not in it leave the workspace.",
     },
     CommandDoc {
         topic: "add",
@@ -4231,14 +4231,14 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "tag",
         summary: "tag files with a label",
-        usage: "tag -l LABEL [-d] FILE ...",
-        detail: "Adds the selected revisions to a label. `-d` removes them instead.",
+        usage: "tag -l LABEL [-d] [-n] FILE[#REV|@CHANGE|@LABEL] ...",
+        detail: "Adds the selected revisions, the newest unless one is named, to a label and creates it if needed. `-d` removes them instead; `-n` previews.",
     },
     CommandDoc {
         topic: "labelsync",
         summary: "synchronize a label with the workspace",
-        usage: "labelsync -l LABEL [-d] FILE ...",
-        detail: "Replaces the label contents with the selected workspace files. `-d` deletes the named entries from the label.",
+        usage: "labelsync -l LABEL [-a] [-d] [-n] [-q] [FILE ...]",
+        detail: "Replaces the label contents with the selected workspace files. `-a` only adds, `-d` deletes the named entries from the label, and `-n` previews.",
     },
     CommandDoc {
         topic: "logger",

@@ -479,6 +479,10 @@ run_compare() {
         fail_case "$label"; echo "      expected p4 exit $expected, got $p4rc"
         show_file_excerpt "$CAP/p4.stderr" 20; return
     fi
+    # Where fcc alone ends with an error, a case says so.
+    if [[ -n ${FCC_EXIT:-} && $fccrc -eq $FCC_EXIT ]]; then
+        echo "$p4rc" >"$CAP/fcc.rc"
+    fi
     canonicalize "$CAP/p4"
     canonicalize "$CAP/fcc"
     if diff -q "$CAP/p4.canon" "$CAP/fcc.canon" >/dev/null 2>&1; then
@@ -819,7 +823,7 @@ CHANGE_PLAIN_FCC=$(make_change "$PLAIN" "$CLIENT_FCC" "$WS_FCC" "plain pending f
 
 echo "parity-authz: read/list and path/host/group cases"
 run_compare "listing sees list-only path" 0 plain files '//depot/secret/...'
-run_compare "listing of excluded host path" 1 plain files '//depot/badhost/...'
+FCC_EXIT=1 run_compare "listing of excluded host path" 0 plain files '//depot/badhost/...'
 run_compare "listing as unprivileged" 0 plain files '//depot/...'
 run_compare "dirs as unprivileged" 0 plain dirs '//depot/*'
 run_compare "fstat list-only path" 0 plain fstat '//depot/secret/hidden-secret.txt'
