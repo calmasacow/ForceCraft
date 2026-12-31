@@ -38,6 +38,7 @@ mod hosted_ops;
 mod hosted_review;
 mod clients;
 mod integrate;
+mod labels;
 mod lockstat;
 mod metadata;
 mod mfa;
@@ -18119,48 +18120,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 } else {
                     let name = last_nonflag_arg(&msg);
                     if args.iter().any(|a| *a == b"-d".as_slice()) {
-                        if let Some(n) = name.as_ref() {
-                            let allowed = {
-                                let st = state.write_ok();
-                                match stored_get(&st.label_specs, n) {
-                                    Some(l) => l.owner == user || is_super_user(&st, &user),
-                                    None => true,
-                                }
-                            };
-                            if !allowed {
-                                deny_permission(&mut stream)?;
-                                send_release(&mut stream)?;
-                                continue;
-                            }
-                        }
-                        let deleted = name
-                            .as_ref()
-                            .map(|n| {
-                                let mut st = state.write_ok();
-                                let key = stored_key(&st.label_specs, n)
-                                    .or_else(|| stored_key(&st.labels, n))
-                                    .or_else(|| stored_key(&st.label_revs, n))
-                                    .unwrap_or_else(|| n.clone());
-                                st.labels.remove(&key);
-                                st.label_revs.remove(&key);
-                                st.label_specs.remove(&key).is_some()
-                            })
-                            .unwrap_or(false);
-                        if deleted {
-                            send_message_line(
-                                &mut stream,
-                                "301996260",
-                                "%domainType% %domainName% deleted.",
-                                &[("domainType", "Label"), ("domainName", name.as_deref().unwrap_or(""))],
-                            )?;
-                        } else {
-                            send_message_line(
-                                &mut stream,
-                                "822220069",
-                                "%name% - no such label.",
-                                &[("name", name.as_deref().unwrap_or(""))],
-                            )?;
-                        }
+                        let force = args.contains(&b"-f".as_slice());
+                        let name = name.unwrap_or_default();
+                        let said = { labels::delete(&mut state.write_ok(), &user, &name, force) };
+                        pick::refuse(&mut stream, &said)?;
                         send_release(&mut stream)?;
                     } else {
                         let existing = name.as_ref().and_then(|n| {
@@ -18179,10 +18142,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 l.view.lines().map(|s| format!("\t{}", s.trim())).collect::<Vec<_>>().join("\n")
                             ),
                             None => format!(
-                                "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nOwner:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\tunlocked noautoreload\n\nView:\n\t//depot/...\n",
+                                "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nOwner:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\tunlocked noautoreload\n\nView:\n\t{}\n",
                                 name.unwrap_or_else(|| "newlabel".to_string()),
                                 user,
-                                user
+                                user,
+                                text_block(&labels::whole_view(&state.read_ok()))
                             ),
                         };
                         send_spec(&mut stream, &data)?;
@@ -18200,69 +18164,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                if let Some(data) = msg.get(b"data") {
-                    let spec = String::from_utf8_lossy(data).into_owned();
-                    let name = spec_field(&spec, "Label").unwrap_or_else(|| "newlabel".to_string());
-                    let collision = {
-                        let st = state.write_ok();
-                        case_variant_key(&st.label_specs, &name)
-                            .or_else(|| case_variant_key(&st.labels, &name))
-                            .or_else(|| case_variant_key(&st.label_revs, &name))
-                    };
-                    if let Some(existing) = collision {
-                        send_message_line(
-                            &mut stream,
-                            "805379470",
-                            "Label not saved: '%name%' names the existing label '%existing%' and differs only by case.",
-                            &[("name", &name), ("existing", &existing)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    }
-                    let allowed = {
-                        let st = state.write_ok();
-                        match stored_get(&st.label_specs, &name) {
-                            Some(l) => l.owner == user || is_super_user(&st, &user),
-                            None => true,
-                        }
-                    };
-                    if !allowed {
-                        deny_permission(&mut stream)?;
-                        send_release(&mut stream)?;
-                        continue;
-                    }
-                    // Dropping it would leave an empty label, and `sync @label`
-                    // would then empty the workspace.
-                    if spec_field(&spec, "Revision").is_some_and(|revision| !revision.trim().is_empty()) {
-                        let text = "Label not saved: the 'Revision' field is not supported. Tag the files instead.";
-                        send_message_line(&mut stream, "822220069", text, &[])?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    }
-                    let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
-                    let desc = spec_field(&spec, "Description").unwrap_or_default();
-                    let mut options = spec_field(&spec, "Options").unwrap_or_else(|| "unlocked noautoreload".to_string());
-                    if !options.contains("noautoreload") {
-                        options = format!("{} noautoreload", options.trim());
-                    }
-                    let view = spec_field(&spec, "View").unwrap_or_else(|| "//depot/...".to_string());
-                    state.write_ok().label_specs.insert(
-                        name.clone(),
-                        LabelRecord {
-                            name: name.clone(),
-                            owner,
-                            time: unix_now(),
-                            description: desc,
-                            options,
-                            view,
-                        },
-                    );
-                    send_message_line(
-                        &mut stream,
-                        "301996258",
-                        "%domainType% %domainName% saved.",
-                        &[("domainType", "Label"), ("domainName", &name)],
-                    )?;
+                let form = String::from_utf8_lossy(msg.get(b"data").unwrap_or_default()).into_owned();
+                let saved = { labels::save(&mut state.write_ok(), &user, &form) };
+                let values = |name| vec![("domainType", "Label".to_string()), ("domainName", name)];
+                let lines = saved.map_or_else(
+                    |why| why,
+                    |name| vec![("301996258", "%domainType% %domainName% saved.", values(name))],
+                );
+                for line in &lines {
+                    pick::refuse(&mut stream, line)?;
                 }
                 send_release(&mut stream)?;
             }
@@ -18302,6 +18212,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .filter(|label| !archived.contains_key(&label.name))
                     .collect();
                 specs.sort_by(|a, b| a.name.cmp(&b.name));
+                labels::filter(&mut specs, &args);
                 for l in specs {
                     let desc = if l.description.is_empty() {
                         String::new()

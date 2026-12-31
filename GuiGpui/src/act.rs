@@ -40,6 +40,10 @@ pub enum Task {
     Integrate(String, String, bool),
     /// Moves the workspace to this stream.
     Switch(String),
+    /// Makes the workspace what this label holds.
+    GetLabel(String),
+    /// Puts files into a label: its name, then a file with its revision or a folder.
+    Tag(String, String),
     Submit(Submission),
 }
 
@@ -56,6 +60,8 @@ pub enum Ask {
     /// From and into; what would happen is on show.
     Integrate(String, String),
     Switch,
+    GetLabel,
+    Tag,
     Submit,
     /// Closing the window while the server still has to answer.
     Close,
@@ -91,7 +97,7 @@ impl Browser {
         };
         let path = row.path.clone();
         match row.kind {
-            Kind::Change | Kind::Past | Kind::Stream => {
+            Kind::Change | Kind::Past | Kind::Stream | Kind::Label => {
                 self.refuse("Choose a file first".into(), cx)
             }
             Kind::Depot => self.act(Action::Edit, path, cx),
@@ -265,6 +271,88 @@ impl Browser {
         self.ask = None;
         self.preview = None;
         self.say("Not integrated", cx);
+    }
+
+    pub fn new_label(cx: &mut Context<Self>) -> Entity<PathInput> {
+        let input = cx.new(|cx| PathInput::new("label", "New label", String::new(), cx));
+        // What was asked no longer matches the name.
+        cx.subscribe(&input, |this, _, _: &PathEvent, cx| {
+            if this.running.is_none() {
+                this.ask = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        input
+    }
+
+    /// Lets the user choose a label for `files`.
+    fn press_label(&mut self, files: String, cx: &mut Context<Self>) {
+        self.fill(Some(query::LABELS.into()), cx);
+        // Not if the list could not be asked for.
+        if self.running.is_some() {
+            self.labelling = Some(files);
+        }
+    }
+
+    fn press_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(files) = self.labelling.clone().filter(|_| self.running.is_none()) else {
+            return;
+        };
+        let typed = self.label.read(cx).text().trim().to_string();
+        let chosen = self.listing.rows.get(self.cursor);
+        let known = |name: &str| self.listing.rows.iter().any(|row| row.path == name);
+        let (name, new) = match (typed.is_empty(), chosen) {
+            (false, _) => (typed.clone(), !known(&typed)),
+            (true, Some(row)) => (row.path.clone(), false),
+            (true, None) => return self.refuse("Type a name for a new label first".into(), cx),
+        };
+        if self.ask == Some(Ask::Tag) {
+            return self.start(Task::Tag(name, files), cx);
+        }
+        let question = match new {
+            true => format!("Make label {name} with {files}?"),
+            false => {
+                format!("Put {files} into label {name}? Other revisions of it leave the label")
+            }
+        };
+        self.ask = Some(Ask::Tag);
+        self.say(question, cx);
+    }
+
+    pub fn stop_labelling(&mut self, cx: &mut Context<Self>) {
+        self.labelling = None;
+        self.ask = None;
+        self.say("Not labelled", cx);
+    }
+
+    /// Makes the workspace what the chosen label holds, after a question.
+    fn press_get_label(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = label(self).filter(|_| self.running.is_none()) else {
+            return;
+        };
+        if self.ask == Some(Ask::GetLabel) {
+            return self.start(Task::GetLabel(name), cx);
+        }
+        let question = format!(
+            "Make workspace {} what label {name} holds? Files that are not in it leave this \
+             computer; open and changed ones stay",
+            self.source.workspace
+        );
+        self.ask = Some(Ask::GetLabel);
+        self.say(question, cx);
+    }
+
+    /// Lists the files of the chosen label.
+    fn show_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = label(self).filter(|_| self.running.is_none()) else {
+            return;
+        };
+        let path = format!("//...@{name}");
+        let field = self.path.clone();
+        field.update(cx, |field, cx| field.set_text(&path, window, cx));
+        // After the edit was reported, or it would cancel this very request.
+        cx.defer_in(window, |this, _, cx| this.load(cx));
     }
 
     fn press_switch(&mut self, cx: &mut Context<Self>) {
@@ -515,6 +603,8 @@ impl Browser {
             Task::Integrate(_, _, true) => ("Looking what is new there…", false),
             Task::Integrate(..) => ("Integrating…", false),
             Task::Switch(_) => ("Switching…", false),
+            Task::GetLabel(_) => ("Getting the files…", true),
+            Task::Tag(..) => ("Labelling…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
@@ -531,7 +621,7 @@ impl Browser {
             let proxy = proxy.as_ref();
             let root = match doing {
                 // Touches no file here.
-                Task::Edit(_) | Task::Read(_) | Task::Switch(_) => String::new(),
+                Task::Edit(_) | Task::Read(_) | Task::Switch(_) | Task::Tag(..) => String::new(),
                 // Read every time: someone may have moved the workspace.
                 _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
             };
@@ -574,6 +664,10 @@ impl Browser {
                 Task::Edit(what) => workspace::edit(&cfg, what, &cancel, proxy),
                 Task::Switch(stream) => workspace::switch(&cfg, stream, &cancel, proxy)
                     .map(|said| format!("{said} Get the newest to change the files here")),
+                Task::GetLabel(label) => {
+                    workspace::get_label(&cfg, &root, label, &seen, &cancel, proxy)
+                }
+                Task::Tag(label, files) => workspace::tag(&cfg, label, files, &cancel, proxy),
                 Task::Resolve(how, path) => {
                     workspace::resolve(&cfg, &root, *how, path, &cancel, proxy)
                 }
@@ -581,6 +675,7 @@ impl Browser {
             };
             let same = match doing {
                 Task::File(action, _) => action == Action::Sync,
+                Task::GetLabel(_) => true,
                 Task::Submit(_) => said.as_ref().is_err_and(|error| error == CANCELLED),
                 _ => false,
             };
@@ -650,6 +745,10 @@ impl Browser {
                             Ok(said) => {
                                 let used =
                                     matches!(task, Task::Edit(Edit::New(_) | Edit::Describe(..)));
+                                if matches!(task, Task::Tag(..)) {
+                                    this.labelling = None;
+                                    this.label = Self::new_label(cx);
+                                }
                                 if submit || used {
                                     this.read = None;
                                     this.description = Self::new_description(String::new(), cx);
@@ -860,6 +959,9 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     if browser.listed.as_deref() == Some(query::STREAMS) {
         return bar.child(streams(browser, cx));
     }
+    if browser.listed.as_deref() == Some(query::LABELS) {
+        return bar.child(labels(browser, cx));
+    }
     let label = match (&browser.ask, kind) {
         (Some(Ask::Folder(..)), _) => "Allow this folder",
         (Some(Ask::Revert), _) => "Confirm revert",
@@ -1041,6 +1143,17 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
             )
         });
+    let row = browser.listing.rows.get(browser.cursor);
+    let one = row.map(|row| format!("{}{}", row.path, row.rev));
+    let label = |id, text, files: Option<String>| {
+        button(id, text, files.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(files) = files.clone() {
+                this.press_label(files, cx);
+            }
+        }))
+    };
+    let label_file = label("label", "Label file…", one.filter(|_| file));
+    let label_all = label("label-all", "Label whole folder…", whole.clone());
     let from = button("integrate", "Integrate file…", file).on_click(cx.listener(
         |this, _, window, cx| {
             let row = this.listing.rows.get(this.cursor);
@@ -1073,7 +1186,10 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         true => buttons.child(here).child(stop),
         // An open text needs the room more.
         false => buttons.when(browser.listed.is_some() && browser.preview.is_none(), |s| {
-            s.child(from).child(from_all)
+            s.child(from)
+                .child(from_all)
+                .child(label_file)
+                .child(label_all)
         }),
     };
     // Differences get the room of the lines below; closing them brings it back.
@@ -1109,6 +1225,52 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         )
         .child(line().children([place, create, read, describe, remove]))
     })
+}
+
+/// The name of the chosen label.
+fn label(browser: &Browser) -> Option<String> {
+    let row = browser.listing.rows.get(browser.cursor);
+    row.filter(|row| row.kind == Kind::Label)
+        .map(|row| row.path.clone())
+}
+
+/// The buttons for the chosen label, or for the files that are to go into one.
+fn labels(browser: &Browser, cx: &mut Context<Browser>) -> Div {
+    let idle = browser.running.is_none();
+    let line = div().flex().items_end().gap_3();
+    if browser.labelling.is_some() {
+        let put = match browser.ask {
+            Some(Ask::Tag) => "Confirm label",
+            _ => "Put into label",
+        };
+        let put = button("tag", put, idle).on_click(cx.listener(
+            |this, event: &gpui::ClickEvent, _, cx| {
+                if this.ask.is_none() || event.click_count() < 2 {
+                    this.press_tag(cx);
+                }
+            },
+        ));
+        let stop = button("tag-stop", "Do not label", idle)
+            .on_click(cx.listener(|this, _, _, cx| this.stop_labelling(cx)));
+        let name = labelled("New label (empty: the chosen one)", &browser.label);
+        return line.child(name).child(put).child(stop);
+    }
+    let chosen = idle && label(browser).is_some();
+    let show = button("label-files", "Show its files", chosen)
+        .on_click(cx.listener(|this, _, window, cx| this.show_label(window, cx)));
+    let get = match browser.ask {
+        Some(Ask::Folder(..)) => "Allow this folder",
+        Some(Ask::GetLabel) => "Confirm",
+        _ => "Get its files",
+    };
+    let get = button("label-get", get, chosen).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| match this.ask {
+            Some(_) if event.click_count() > 1 => {}
+            Some(Ask::Folder(..)) => this.press(cx),
+            _ => this.press_get_label(cx),
+        },
+    ));
+    line.child(show).child(get)
 }
 
 /// The buttons for the chosen stream and for the workspace.

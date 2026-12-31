@@ -5049,3 +5049,4 @@ ships in both 17-entry release archives.
 | [`1827-native-integrate.txt`](1827-native-integrate.txt) | fork #153 | The native window integrates a file or folder after listing what would happen; result compared on both servers. |
 | [`1828-stream-workspaces.txt`](1828-stream-workspaces.txt) | fork #155 | Workspace forms are saved under their own name, workspaces switch streams, and `sync` follows a changed view. |
 | [`1829-native-streams.txt`](1829-native-streams.txt) | fork #157 | The native window lists streams and switches the workspace to one after a question; checked on both servers. |
+| [`1830-labels.txt`](1830-labels.txt) | fork #160 | The native window lists labels, fills them and gets their files; our server honours label locks, views, names and filters. |

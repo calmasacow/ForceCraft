@@ -86,8 +86,8 @@ struct Browser {
     /// The connection `listing` was requested from.
     source: Connection,
     path: Entity<PathInput>,
-    /// The path `listing` was requested for, or [`query::STREAMS`]; the editor may
-    /// have moved on. `None` for the open files of the workspace.
+    /// The path `listing` was requested for, [`query::STREAMS`] or
+    /// [`query::LABELS`]; the editor may have moved on. `None` for the open files of the workspace.
     listed: Option<String>,
     listing: Listing,
     /// The files and the chosen one while `listing` is the history of it.
@@ -120,6 +120,9 @@ struct Browser {
     moving: Option<String>,
     /// The file or folder that waits for the place to integrate it into.
     from: Option<String>,
+    /// The files that wait for a label.
+    labelling: Option<String>,
+    label: Entity<PathInput>,
     /// Text of a listed file. It goes when the rows go.
     preview: Option<preview::Preview>,
     focus: FocusHandle,
@@ -180,6 +183,8 @@ impl Browser {
             choosing: false,
             moving: None,
             from: None,
+            labelling: None,
+            label: Self::new_label(cx),
             preview: None,
             focus,
         }
@@ -199,6 +204,7 @@ impl Browser {
             // Rows of one identity must never show under another.
             self.clear_rows();
             self.from = None;
+            self.labelling = None;
             self.tree.reset();
             // Choosing one of the found workspaces keeps the others on offer.
             let now = self.fields.read(cx);
@@ -315,6 +321,7 @@ impl Browser {
         let cancel = self.occupy("Loading…", cx);
         self.source = Connection::of(&cfg);
         self.listed = path.clone();
+        self.labelling = None;
         self.clear_rows();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let proxy = self.proxy.clone();
@@ -389,6 +396,8 @@ impl Browser {
             self.say("Not moved", cx);
         } else if self.from.take().is_some() {
             self.stop_integration(cx);
+        } else if self.labelling.is_some() {
+            self.stop_labelling(cx);
         } else if self.preview.take().is_some() {
             cx.notify();
         } else {
@@ -425,6 +434,9 @@ impl Browser {
             .count();
         let path = self.listed.as_deref();
         self.status = match (files, listing.truncated, &listing.notice) {
+            (n, true, _) if path == Some(query::LABELS) => format!("First {n} labels"),
+            (1, ..) if path == Some(query::LABELS) => "1 label".into(),
+            (n, ..) if path == Some(query::LABELS) => format!("{n} labels"),
             (n, true, _) if path == Some(query::STREAMS) => format!("First {n} streams"),
             (1, ..) if path == Some(query::STREAMS) => "1 stream".into(),
             (n, ..) if path == Some(query::STREAMS) => format!("{n} streams"),
@@ -511,14 +523,21 @@ impl Browser {
                     cx.listener(|this, _, _, cx| this.fill(Some(query::STREAMS.into()), cx)),
                 ),
             )
+            .child(
+                shell::button("labels", "Labels", self.running.is_none()).on_click(
+                    cx.listener(|this, _, _, cx| this.fill(Some(query::LABELS.into()), cx)),
+                ),
+            )
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
         let count = self.listing.rows.len();
         let streams = self.listed.as_deref() == Some(query::STREAMS);
+        let labels = self.listed.as_deref() == Some(query::LABELS);
         // Rows stay readable while the path is edited, under their own path.
         let file = match (count, &self.listed) {
             _ if streams => "Stream".into(),
+            _ if labels => "Label".into(),
             (0, _) => "File".into(),
             _ if self.behind.is_some() => format!("History of {}", self.listing.rows[0].path),
             (_, Some(path)) => format!("Files in {path}"),
@@ -526,6 +545,7 @@ impl Browser {
         };
         let [rev, action, change, last] = match (streams, self.behind.is_some()) {
             (true, _) => ["", "Kind", "Workspace", "Parent"],
+            _ if labels => ["", "", "", "Date"],
             (_, true) => ["Rev", "Action", "Change", "Date"],
             _ => ["Rev", "Action", "Change", "Type"],
         };
@@ -551,6 +571,7 @@ impl Browser {
                         .child(match self.running {
                             Some(_) => "Waiting for the server…",
                             None if streams => "No streams to show.",
+                            None if labels => "No labels to show.",
                             None => "No files to show. Press Ctrl+R to load.",
                         }),
                 )
@@ -598,6 +619,7 @@ impl Browser {
                     Kind::Change if filetype.is_empty() => format!("{path}, {action}"),
                     Kind::Change => format!("{path}, {action}, {filetype}"),
                     Kind::Past => format!("{rev}, {action}, {change}, {filetype}, {note}"),
+                    Kind::Label => format!("{path}, {note}, {filetype}"),
                     Kind::Stream if change.is_empty() => {
                         format!("{path}, {action}, parent {filetype}")
                     }
@@ -609,6 +631,7 @@ impl Browser {
                 };
                 let (path, action) = match kind {
                     Kind::Past => (note, action),
+                    Kind::Label if !note.trim().is_empty() => (format!("{path}: {note}"), action),
                     _ if note.is_empty() => (path, action),
                     _ => (path, format!("{note}, {action}")),
                 };
@@ -1187,7 +1210,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         // Past the button, into the list.
-        cx.simulate_keystrokes("tab tab tab tab down down enter");
+        cx.simulate_keystrokes("tab tab tab tab tab down down enter");
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
@@ -1451,7 +1474,7 @@ mod tests {
         assert!(tree.contains("Changelist 7: fix, 1 file"), "{tree}");
 
         // Neither a changelist nor a new file has text on the server.
-        cx.simulate_keystrokes("tab tab enter down enter");
+        cx.simulate_keystrokes("tab tab tab enter down enter");
         view.read_with(cx, |this, _| {
             assert!(this.failed && this.running.is_none(), "{}", this.status);
         });
@@ -1992,6 +2015,122 @@ mod tests {
                 this.status
             );
             assert_eq!(this.listing.rows[0].change, "in use");
+        });
+    }
+
+    #[gpui::test]
+    fn files_go_into_a_label_and_come_back_from_it(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let list = |names: &'static [&'static str]| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-labels"));
+                for name in names {
+                    let row = [
+                        ("code0", "335550694"),
+                        ("fmt0", "Label %domainName%"),
+                        ("domainName", name),
+                        ("updateDate", "2026/12/31"),
+                        ("description", "ours "),
+                        ("func", "client-Message"),
+                    ];
+                    send(out, &message(&row));
+                }
+            })
+        };
+        let tag = |label: &'static str, files: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-tag"));
+                assert_eq!(command.args(), [b"-l", label.as_bytes(), files.as_bytes()]);
+                let row = [
+                    ("code0", "301996304"),
+                    ("fmt0", "%depotFile%%haveRev% - added"),
+                    ("depotFile", "//depot/main/7.txt"),
+                    ("haveRev", "#3"),
+                    ("func", "client-Message"),
+                ];
+                send(out, &message(&row));
+            })
+        };
+        let files = |asked: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.args().last(), Some(&asked.as_bytes()));
+                send(out, &file(7));
+            })
+        };
+        let form = || -> Reply {
+            Box::new(|_, out| {
+                let form = format!(
+                    "Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n",
+                    std::env::temp_dir().display()
+                );
+                let fields = [("data", form.as_str()), ("func", "client-OutputData")];
+                send(out, &message(&fields));
+            })
+        };
+        let (port, server) = serve_all(vec![
+            files("//depot/main/..."),
+            list(&["rel"]),
+            tag("new", "//depot/main/..."),
+            list(&["new", "rel"]),
+            form(),
+            form(),
+            // An empty label must not empty the workspace.
+            Box::new(|command, _| {
+                assert_eq!(command.args().last(), Some(&&b"//...@rel"[..]));
+            }),
+            files("//...@rel"),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/main/...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        press(cx, "label-all");
+        view.update_in(cx, |this, window, cx| {
+            assert_eq!(this.status, "1 label");
+            assert_eq!(this.labelling.as_deref(), Some("//depot/main/..."));
+            this.label
+                .clone()
+                .update(cx, |field, cx| field.set_text("new", window, cx));
+        });
+        press(cx, "tag");
+        view.read_with(cx, |this, _| {
+            assert!(this.status.starts_with("Make label new"), "{}", this.status);
+        });
+        press(cx, "tag");
+        view.read_with(cx, |this, cx| {
+            assert!(this.status.starts_with("1 file put"), "{}", this.status);
+            assert!(this.labelling.is_none() && this.label.read(cx).text().is_empty());
+        });
+
+        press(cx, "row-1");
+        press(cx, "label-get");
+        view.read_with(cx, |this, _| assert!(this.ask == Some(act::Ask::GetLabel)));
+        press(cx, "label-get");
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.ask, Some(act::Ask::Folder(..))))
+        });
+        press(cx, "label-get");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("holds no files"),
+                "{}",
+                this.status
+            );
+        });
+        press(cx, "label-files");
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.listed.as_deref(), Some("//...@rel"))
         });
     }
 

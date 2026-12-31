@@ -1,0 +1,53 @@
+Fork #160: labels in the native window
+Date: 2026-12-31
+Linux x86_64
+Reference server 2026.2, build 3151160, observed from outside only.
+
+Before: the native window could not show labels. On our server a locked label
+could still be changed and deleted, the view of a label meant nothing, and
+"labels" ignored its filters.
+
+Now, in the native window:
+
+- "Labels" lists them with description and date;
+- "Show its files" lists what a label holds. "Get its files" asks first, then
+  makes the workspace what the label holds: other files leave the disk, open and
+  locally changed ones stay. A label without files is refused, since it would
+  empty the workspace;
+- "Label file" and "Label whole folder" put the listed revision, or the newest
+  of a folder, into a label that is chosen or typed. A new name makes a label.
+  This too asks first.
+
+On our server:
+
+- a locked label refuses "tag" and "labelsync", and "label -d" needs -f;
+- a label holds only files its view names, and "labelsync" takes others out;
+- new label names are checked: no @ # * or commas, no spaces, not only digits,
+  not the name of a workspace. Labels that exist keep their names;
+- "labels" takes -u, -e, -E and -m. A new label covers every depot.
+
+Checked in the running window, with scripted key presses and screenshots, on our
+server and on a local reference server: listing, putting a folder into a new
+label, its files, and getting the files of an older label. Both ended with the
+same labels and files; an untracked file stayed. Lock, view, name and filter
+rules were compared from the command line. New automated tests: three for the
+server, one for the client, one for the window.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1807 passed, 2 ignored. Server 908, client 331, egui 568. GPUI 51
+more. parity-server 320 of 355 matched, 35 known differences; parity-client
+69/69; parity-authz 70/70; parity 42/42.
+
+Still different or open:
+
+- a label whose view is still the old standard one, "//depot/...", may hold files
+  of every depot here, since labels made before this change do;
+- "labels" with -t or with a file, and the Revision field, are not supported;
+- an empty Description or View is still shown in a label form, and some
+  messages have other words;
+- labels are not edited, locked or deleted in the window, and files are not taken
+  out of one there;
+- the reference server keeps "%" out of names only as "%%x"; the window refuses
+  every "%", comma and "@", and points to fcc.
+
+Not tried: a label with very many files, Windows by hand, macOS.

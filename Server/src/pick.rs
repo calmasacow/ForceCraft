@@ -470,6 +470,8 @@ pub(super) fn print(
     send_release(stream)
 }
 
+const NOT_IN_LABEL: &str = "[%argc% - file(s)|File(s)] not in label.";
+
 /// Answers `tag` and `labelsync`: puts file revisions into a label.
 pub(super) fn label_files(
     stream: &mut impl Write,
@@ -503,13 +505,14 @@ pub(super) fn label_files(
         named.push(String::new());
     }
     ensure_snapshot_files(state, root);
-    let (key, known, owned) = {
+    let (key, known, owned, spec) = {
         let st = state.read_ok();
         let key = stored_key(&st.label_specs, &label)
             .or_else(|| stored_key(&st.labels, &label))
             .or_else(|| stored_key(&st.label_revs, &label));
-        let owner = stored_get(&st.label_specs, &label).is_some_and(|spec| spec.owner == user);
-        (key.clone().unwrap_or_else(|| label.clone()), key.is_some(), owner || is_super_user(&st, user))
+        let spec = stored_get(&st.label_specs, &label).cloned();
+        let owner = spec.as_ref().is_some_and(|spec| spec.owner == user) || is_super_user(&st, user);
+        (key.clone().unwrap_or_else(|| label.clone()), key.is_some(), owner, spec)
     };
     if known && !owned {
         deny_permission(stream)?;
@@ -524,10 +527,12 @@ pub(super) fn label_files(
         )?;
         return send_release(stream);
     }
-    if label.bytes().all(|byte| byte.is_ascii_digit()) {
-        send_message_line(stream, "822155276", "Purely numeric name not allowed - '%id%'.", &[("id", &label)])?;
+    let refusal = labels::bad_name(&state.read_ok(), &label).or_else(|| spec.as_ref().and_then(labels::locked));
+    if let Some(refusal) = refusal {
+        refuse(stream, &refusal)?;
         return send_release(stream);
     }
+    let view = spec.map_or_else(|| labels::whole_view(&state.read_ok()), |spec| spec.view);
     let rows = label_rows(&state.read_ok(), &key).unwrap_or_default();
     // The new revision of each file that changes; none leaves the label.
     let mut changes: BTreeMap<String, Option<u32>> = BTreeMap::new();
@@ -545,8 +550,7 @@ pub(super) fn label_files(
         if delete && !sync {
             let gone: Vec<&String> = rows.keys().filter(|depot| pick.matches(depot)).collect();
             if gone.is_empty() {
-                let text = "[%argc% - file(s)|File(s)] not in label.";
-                send_message_line(stream, "554768762", text, &[("argc", &typed)])?;
+                send_message_line(stream, "554768762", NOT_IN_LABEL, &[("argc", &typed)])?;
             }
             changes.extend(gone.into_iter().map(|depot| (depot.clone(), None)));
             continue;
@@ -555,12 +559,19 @@ pub(super) fn label_files(
         let st = state.read_ok();
         let mut files = pick.files(&st);
         files.retain(|(depot, _)| has_list_access(&st, user, depot));
+        let any = !files.is_empty();
+        files.retain(|(depot, _)| labels::in_view(&view, depot));
+        if any && files.is_empty() && !(sync && rows.keys().any(|depot| pick.matches(depot))) {
+            drop(st);
+            send_message_line(stream, "554768762", NOT_IN_LABEL, &[("argc", &typed)])?;
+            continue;
+        }
         let picked: HashMap<&String, u32> = files
             .iter()
             .filter_map(|(depot, file)| Some((*depot, pick.revisions(&st, depot, file, false).first()?.0)))
             .collect();
         // Known files the workspace lacks leave the label.
-        let lacking = sync && !pick.marked && !files.is_empty();
+        let lacking = sync && !pick.marked && any;
         if picked.is_empty() && !lacking {
             // Without files a label sync only looks at what the workspace has.
             let refusal = pick.nothing(&st, client, !files.is_empty() || sync);
@@ -594,7 +605,7 @@ pub(super) fn label_files(
                 time: unix_now(),
                 description: format!("Created by {user}."),
                 options: "unlocked noautoreload".to_string(),
-                view: "//depot/...".to_string(),
+                view,
             };
             st.label_specs.insert(key.clone(), spec);
         }

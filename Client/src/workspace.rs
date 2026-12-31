@@ -358,6 +358,122 @@ pub fn delete(
     Ok(said.unwrap_or_else(|| format!("Client {} deleted.", cfg.client)))
 }
 
+/// `@name`, if it can only mean this label.
+fn label_mark(name: &str) -> Result<String, String> {
+    let number = name.bytes().all(|byte| byte.is_ascii_digit());
+    if number || !plain(name) || name.contains([',', '%']) || name.starts_with(['=', '-']) {
+        return Err("This label name cannot be requested safely; use fcc".into());
+    }
+    Ok(format!("@{name}"))
+}
+
+/// Makes the whole workspace what the label holds: other files leave it. Never
+/// replaces local work. `root` and `seen` are as for [`act`].
+pub fn get_label(
+    cfg: &Config,
+    root: &str,
+    label: &str,
+    seen: &AtomicUsize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let files = format!("//...{}", label_mark(label)?);
+    // Without this an empty label would empty the workspace.
+    let mut holds = false;
+    crate::query::records(
+        cfg,
+        "user-files",
+        &["-m", "1", &files],
+        "depotFile",
+        1,
+        cancel,
+        proxy,
+        &mut |_| holds = true,
+    )?;
+    if !holds {
+        return Err(format!("Label {label} holds no files"));
+    }
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    sync(&cfg, &files, seen, cancel, proxy)
+}
+
+#[derive(Default)]
+struct Tagged {
+    files: usize,
+    said: Option<String>,
+    refused: Option<String>,
+}
+
+impl Ui for Tagged {
+    fn line(&mut self, text: &str, error: bool) {
+        let done = [" - added", " - updated", " - deleted"];
+        if !error && text.starts_with("//") && done.iter().any(|end| text.ends_with(end)) {
+            self.files += 1;
+            return;
+        }
+        let slot = if error {
+            &mut self.refused
+        } else {
+            &mut self.said
+        };
+        slot.get_or_insert_with(|| {
+            crate::query::display(text.strip_prefix("fcc: ").unwrap_or(text))
+        });
+    }
+
+    fn text(&mut self, _data: &[u8]) {}
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        Reply::default().password(prompt)
+    }
+}
+
+/// Puts `files` into a label, which is made if there is none: one file with its
+/// revision, such as `//depot/a#3`, or the newest of a folder that ends in `/...`.
+pub fn tag(
+    cfg: &Config,
+    label: &str,
+    files: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    label_mark(label)?;
+    let name = match files.strip_suffix("/...") {
+        Some(folder) => folder,
+        None => files.rsplit_once('#').map_or(files, |(name, _)| name),
+    };
+    if name.is_empty() || label.is_empty() || !files.starts_with("//") || !plain(name) {
+        return Err("This name cannot be requested safely; use fcc".into());
+    }
+    let mut ui = Tagged::default();
+    let args = ["-l", label, files].map(String::from);
+    let outcome =
+        Session::open_with_proxy_and_cancel_report(cfg, &mut ui, Some(cancel.clone()), proxy)
+            .map_err(RunFailure::message)?
+            .run_cancellable("user-tag", &args)
+            .map_err(|error| {
+                format!(
+                    "{}. Some files may be in the label now; look at it",
+                    error.message()
+                )
+            })?;
+    if outcome.error || ui.refused.is_some() {
+        return Err(ui
+            .refused
+            .unwrap_or_else(|| "the server refused the request".into()));
+    }
+    match ui.files {
+        0 => Err(ui
+            .said
+            .unwrap_or_else(|| "the server gave no answer".into())),
+        1 => Ok(format!("1 file put into label {label}")),
+        n => Ok(format!("{n} files put into label {label}")),
+    }
+}
+
 /// Moves the workspace `cfg.client` to another stream. Files on disk change with
 /// the next sync. Never forces: the server refuses while files are open.
 pub fn switch(
@@ -1729,6 +1845,14 @@ mod tests {
     fn say(stream: &mut TcpStream, code: &str, text: &str) {
         let fields = [("code0", code), ("fmt0", text), ("func", "client-Message")];
         send(stream, &fields);
+    }
+
+    #[test]
+    fn only_a_plain_label_is_asked_for() {
+        for name in ["12", "a@1", "a#1", "a*", "=5", "-d", "a,b", "a...", ""] {
+            assert!(label_mark(name).is_err(), "{name}");
+        }
+        assert_eq!(label_mark("rel 1/x").unwrap(), "@rel 1/x");
     }
 
     #[test]
