@@ -456,6 +456,7 @@ pub struct Session<'a> {
     skipped: bool,
     /// The server advertised the ForceCraft download-resume extension.
     download_resume: bool,
+    already_merged: bool,
     /// Append-only sink for a non-resumable `print -o` body. A resumable open
     /// takes over through the normal download part and this file is dropped.
     print_sink: Option<fs::File>,
@@ -579,6 +580,7 @@ impl<'a> Session<'a> {
             commit_requested: None,
             skipped: false,
             download_resume,
+            already_merged: false,
             print_sink: None,
             print_skip: 0,
             print_remaining: None,
@@ -706,6 +708,13 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// `resolve -af` takes the workspace file as the merged result, instead of
+    /// asking the server to merge.
+    pub fn already_merged(mut self, merged: bool) -> Self {
+        self.already_merged = merged;
+        self
+    }
+
     /// Run one command and drive the server's follow-up messages.
     pub fn run(self, func: &str, args: &[String]) -> Result<Outcome, String> {
         self.run_cancellable(func, args).map_err(RunFailure::message)
@@ -747,6 +756,9 @@ impl<'a> Session<'a> {
             cmd.put("resolveCallback", "1")
                 .put("resolveAck", "1")
                 .put("resolveSafeCallback", "1");
+            if !self.already_merged {
+                cmd.put("resolveMerge", "1");
+            }
         }
         if func == "user-print" {
             if let Some(path) = self.cfg.print_output.clone() {
@@ -1326,9 +1338,13 @@ impl<'a> Session<'a> {
                 .is_some_and(|had| has_local_work(target, &[had, expected_digest.as_str()]))
         });
         if let Some(target) = changed {
-            let command = if msg.get_str("handle") == Some("unshelve") { "unshelve" } else { "sync" };
+            let advice = match msg.get_str("handle") {
+                Some("resolve") => "resolve it again",
+                Some("unshelve") => "move it away, or use unshelve -f to drop them",
+                _ => "move it away, or use sync -f to drop them",
+            };
             let message = format!(
-                "fcc: {} has local changes and was not replaced; move it away, or use {command} -f to drop them",
+                "fcc: {} has local changes and was not replaced; {advice}",
                 target.display()
             );
             self.report(&message, true);
@@ -1598,6 +1614,10 @@ impl<'a> Session<'a> {
                     }
                     return Ok(());
                 }
+                // A resolve rewrites an open file, which keeps its mode.
+                let mode = fs::metadata(&target)
+                    .ok()
+                    .filter(|meta| ack_resolve && !meta.permissions().readonly());
                 if target.exists() {
                     set_perms(&target, "rw");
                 }
@@ -1613,7 +1633,10 @@ impl<'a> Session<'a> {
                 match written {
                     Ok(()) => {
                         self.skipped = false;
-                        set_perms(&target, &dl.perms);
+                        match mode {
+                            Some(meta) => drop(fs::set_permissions(&target, meta.permissions())),
+                            None => set_perms(&target, &dl.perms),
+                        }
                         if let Some(mtime) = dl.mtime {
                             set_mtime(&target, mtime);
                         }
@@ -4791,6 +4814,78 @@ mod tests {
             assert_eq!(fs::read_to_string(&target).unwrap(), text, "{local:?}");
             assert_eq!(server.join().unwrap(), answer, "{local:?}");
             assert_eq!(outcome.error, stays, "{local:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The merge replaces only the copy the server was given.
+    #[test]
+    fn resolve_writes_the_merge_unless_the_file_changed() {
+        let dir = temp_dir("resolve-merge").canonicalize().unwrap();
+        let target = dir.join("asset.txt");
+        for (saved_meanwhile, merged, text) in
+            [(false, false, "new"), (true, false, "later"), (false, true, "mine")]
+        {
+            fs::write(&target, "mine").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let path = target.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let asked = greeting_for(&mut stream, false, "user-resolve");
+                let merges = asked.get_str("resolveMerge") == Some("1");
+                assert_eq!(merges, !merged);
+                if merges {
+                    let mut ask = Message::new();
+                    ask.put("path", path.to_str().unwrap())
+                        .put("open", "server-ResolveOpen")
+                        .put("write", "server-ResolveData")
+                        .put("confirm", "server-ResolveFile")
+                        .put("func", "client-SendFile");
+                    send_message(&mut stream, &ask);
+                    let mut copy = Vec::new();
+                    loop {
+                        let frame = decode(&mut stream).unwrap().unwrap();
+                        copy.extend_from_slice(frame.get(b"data").unwrap_or_default());
+                        if frame.func() == Some("server-ResolveFile") {
+                            break;
+                        }
+                    }
+                    assert_eq!(copy, b"mine");
+                    if saved_meanwhile {
+                        fs::write(&path, "later").unwrap();
+                    }
+                    let mut open = open_file_message(&path, 3, &md5_hex(b"new"), false);
+                    open.put("haveDigest", md5_hex(b"mine")).put("resolveAck", "1");
+                    send_message(&mut stream, &open);
+                    send_message(&mut stream, &write_file_message(b"new"));
+                    send_message(&mut stream, &close_file_message());
+                    let answer = decode(&mut stream).unwrap().unwrap();
+                    let status = if saved_meanwhile { "error" } else { "ok" };
+                    assert_eq!(answer.func(), Some("client-ResolveAck"));
+                    assert_eq!(answer.get_str("status"), Some(status));
+                }
+                send_message(&mut stream, &release_message());
+                let _ = decode(&mut stream);
+            });
+            let cfg = sync_config(port, &dir);
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap().already_merged(merged);
+            let outcome = session.run("user-resolve", &["-af".to_string()]).unwrap();
+            server.join().unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), text);
+            assert_eq!(outcome.error, saved_meanwhile);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o755);
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }

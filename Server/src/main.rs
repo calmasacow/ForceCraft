@@ -21043,15 +21043,57 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         let callback = msg.get_str("resolveCallback") == Some("1");
                         let safe_callback = msg.get_str("resolveSafeCallback") == Some("1");
+                        let merges = !allow_local_io && msg.get_str("resolveMerge") == Some("1");
                         for (rec, binary) in records {
+                            let mut choice = choice.unwrap_or(ResolveChoice::Safe);
+                            let by_merge = matches!(
+                                choice,
+                                ResolveChoice::Safe | ResolveChoice::Merged | ResolveChoice::Force
+                            );
+                            if merges && by_merge && binary {
+                                // Not lines: at best one side is unchanged.
+                                choice = ResolveChoice::Safe;
+                            } else if merges && by_merge {
+                                match resolve_by_upload(
+                                    &mut stream,
+                                    &mut deferred,
+                                    state,
+                                    root,
+                                    &client,
+                                    &rec,
+                                    choice,
+                                    wire_charset,
+                                )? {
+                                    Ok(true) => {}
+                                    Ok(false) => continue 'session,
+                                    Err(message) => send_message_line(
+                                        &mut stream,
+                                        "839061543",
+                                        "%line%",
+                                        &[("line", &message)],
+                                    )?,
+                                }
+                                continue;
+                            } else if matches!(choice, ResolveChoice::Force)
+                                && !allow_local_io
+                                && !callback
+                            {
+                                // Nobody merged; accepting would drop the other side.
+                                let message = format!(
+                                    "{} - this client cannot merge here; use -at or -ay.",
+                                    rec.depot
+                                );
+                                send_message_line(&mut stream, "839061543", "%line%", &[("line", &message)])?;
+                                continue;
+                            }
                             let mut remote_safe = RemoteSafe::Unavailable;
                             let mut remote_source = None;
                             if !allow_local_io {
-                                if matches!(choice, Some(ResolveChoice::Source)) && callback {
+                                if matches!(choice, ResolveChoice::Source) && callback {
                                     remote_safe = RemoteSafe::Source;
                                     let st = state.read_ok();
                                     remote_source = resolve_stream_content(&st, &client, &rec);
-                                } else if matches!(choice, Some(ResolveChoice::Safe)) {
+                                } else if matches!(choice, ResolveChoice::Safe) {
                                     let probe = {
                                         let st = state.read_ok();
                                         remote_safe_probe(&st, &client, &rec)
@@ -21092,7 +21134,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     &mut st,
                                     &client,
                                     &rec.depot,
-                                    choice.unwrap_or(ResolveChoice::Safe),
+                                    choice,
                                     root,
                                     allow_local_io,
                                     remote_safe,
@@ -21126,6 +21168,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                                 &digest,
                                                 &file_type,
                                                 wire_charset,
+                                                None,
                                             )? {
                                                 continue 'session;
                                             }
@@ -21160,7 +21203,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         }
                                     }
                                     if applied {
-                                        if remote_safe == RemoteSafe::WorkspaceChanged {
+                                        if remote_safe == RemoteSafe::WorkspaceChanged && !binary {
                                             send_message_line(
                                                 &mut stream,
                                                 "318773565",
@@ -32705,6 +32748,70 @@ fn remote_workspace_local_allowed(st: &State, client: &str, local: &str) -> bool
     local_path == root_path || local_path.starts_with(root_path)
 }
 
+/// The text both sides of a resolve started from, with its digest.
+///
+/// A newer revision of the same file starts from the recorded revision. Two
+/// different files start from the newest text of the source the target has also
+/// held; taking the target itself would make its own changes look like none and
+/// drop them. Files that never agreed start from nothing, so they conflict.
+///
+/// ponytail: found by content, since integrations are not recorded. After an
+/// edited merge an older start is found and settled conflicts can return. Keep
+/// the merged source revision with the submit to end that.
+fn resolve_base<'a>(
+    st: &'a State,
+    rec: &ResolveRecord,
+) -> Result<(ContentRef<'a>, String), String> {
+    let target = st
+        .files
+        .get(&rec.depot)
+        .ok_or_else(|| format!("{} - target file is no longer available.", rec.depot))?;
+    let (file, rev) = if rec.source_depot == rec.depot {
+        let rev = if rec.base_rev == 0 { target.head_rev } else { rec.base_rev };
+        (target, rev)
+    } else {
+        let source = st
+            .files
+            .get(&rec.source_depot)
+            .ok_or_else(|| format!("{} - source file is no longer available.", rec.source_depot))?;
+        // Old records have the text itself instead of a digest.
+        let digest = |stored: &str, content: &[u8]| match stored.is_empty() && !content.is_empty() {
+            true => md5_hex(content),
+            false => stored.to_string(),
+        };
+        let texts = |file: &FileRecord| {
+            let head = (file.head_rev, digest(&file.content_digest, &file.content));
+            let mut all: Vec<_> = file
+                .revisions
+                .iter()
+                .map(|old| (old.rev, digest(&old.content_digest, &old.content)))
+                .chain([head])
+                .filter(|(_, digest)| !digest.is_empty())
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        let held: HashSet<String> = texts(target).into_iter().map(|(_, digest)| digest).collect();
+        let mut seen = HashSet::new();
+        // Going back to an earlier text is a change, so only its first
+        // revision counts.
+        let start = texts(source)
+            .into_iter()
+            .filter(|(rev, digest)| *rev <= rec.source_rev && seen.insert(digest.clone()))
+            .filter(|(_, digest)| held.contains(digest))
+            .last();
+        let Some((rev, _)) = start else {
+            let nothing = ContentRef { content: &[], content_id: "", content_size: 0 };
+            return Ok((nothing, md5_hex(b"")));
+        };
+        (source, rev)
+    };
+    let base = content_ref_at_revision(file, rev)
+        .ok_or_else(|| format!("{}#{} - base revision is no longer available.", rec.depot, rev))?;
+    let digest = content_digest_at_revision(file, rev).unwrap_or_default();
+    Ok((base, digest.to_string()))
+}
+
 /// Compare the incoming revision with the recorded base using stored metadata
 /// only. `None` means safe resolve cannot be evaluated without local I/O.
 fn remote_safe_probe(st: &State, client: &str, rec: &ResolveRecord) -> Option<RemoteSafeProbe> {
@@ -32714,17 +32821,10 @@ fn remote_safe_probe(st: &State, client: &str, rec: &ResolveRecord) -> Option<Re
     let source_file = st.files.get(&rec.source_depot)?;
     let source = content_ref_at_revision(source_file, rec.source_rev)?;
     let source_digest = content_digest_at_revision(source_file, rec.source_rev);
-    let target_file = st.files.get(&rec.depot)?;
-    let base_rev = if rec.base_rev == 0 {
-        target_file.head_rev
-    } else {
-        rec.base_rev
-    };
-    let base = content_ref_at_revision(target_file, base_rev)?;
-    let base_digest = content_digest_at_revision(target_file, base_rev);
-    let source_is_base = content_refs_equal(&source, source_digest, &base, base_digest);
+    let (base, base_digest) = resolve_base(st, rec).ok()?;
+    let source_is_base = content_refs_equal(&source, source_digest, &base, Some(&base_digest));
     let (base_size, base_digest) =
-        stored_size_digest(base.content, base.content_size, base_digest.unwrap_or(""));
+        stored_size_digest(base.content, base.content_size, &base_digest);
     if base_digest.is_empty() {
         // A lazy body without a stored digest cannot be compared client-side.
         return None;
@@ -32935,28 +33035,12 @@ fn analyze_binary_merge(
     })?;
     let source_digest = content_digest_at_revision(source_file, rec.source_rev);
 
-    let target_file = st
-        .files
-        .get(&rec.depot)
-        .ok_or_else(|| format!("{} - target file is no longer available.", rec.depot))?;
-    let base_rev = if rec.base_rev == 0 {
-        target_file.head_rev
-    } else {
-        rec.base_rev
-    };
-    let base = content_ref_at_revision(target_file, base_rev).ok_or_else(|| {
-        format!(
-            "{}#{} - base revision is no longer available.",
-            rec.depot, base_rev
-        )
-    })?;
-    let base_digest = content_digest_at_revision(target_file, base_rev);
-
-    let source_is_base = content_refs_equal(&source, source_digest, &base, base_digest);
+    let (base, base_digest) = resolve_base(st, rec)?;
+    let source_is_base = content_refs_equal(&source, source_digest, &base, Some(&base_digest));
     let workspace_is_base = local_matches_content(
         std::path::Path::new(&rec.local),
         base.content,
-        base_digest.unwrap_or(""),
+        &base_digest,
     );
     let stats = if source_is_base && workspace_is_base {
         MergeStats::default()
@@ -32983,19 +33067,18 @@ fn analyze_binary_merge(
     })
 }
 
-/// Load base, workspace and source and run the shared diff3 engine.
+/// Load the base and source sides of a merge.
 ///
 /// The recorded base revision is authoritative; records without one fall back
 /// to the target head, the same reference point used when the record was
 /// created. Base and source bodies may be lazy, so they are materialized only
 /// within the text limits. Binary or over-limit inputs are refused here; the
 /// caller reports a conservative failure rather than resolving blindly.
-fn analyze_local_merge(
+fn merge_sides(
     st: &State,
-    client: &str,
     rec: &ResolveRecord,
     root: &str,
-) -> Result<LocalMerge, String> {
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let source_file = st
         .files
         .get(&rec.source_depot)
@@ -33030,25 +33113,20 @@ fn analyze_local_merge(
             rec.depot
         ));
     }
-    let base_rev = if rec.base_rev == 0 {
-        target_file.head_rev
-    } else {
-        rec.base_rev
-    };
-    let base = content_ref_at_revision(target_file, base_rev).ok_or_else(|| {
-        format!(
-            "{}#{} - base revision is no longer available.",
-            rec.depot, base_rev
-        )
-    })?;
+    let (base, _) = resolve_base(st, rec)?;
     let base_bytes = load_merge_content(root, base.content, base.content_size, base.content_id)
-        .ok_or_else(|| {
-            format!(
-                "{}#{} - base revision is too large to merge as text.",
-                rec.depot, base_rev
-            )
-        })?;
+        .ok_or_else(|| format!("{} - base revision is too large to merge as text.", rec.depot))?;
+    Ok((base_bytes, theirs))
+}
 
+/// Merge a workspace file the server can read itself.
+fn analyze_local_merge(
+    st: &State,
+    client: &str,
+    rec: &ResolveRecord,
+    root: &str,
+) -> Result<LocalMerge, String> {
+    let (base, theirs) = merge_sides(st, rec, root)?;
     if !workspace_local_allowed(st, client, &rec.local) {
         return Err(format!(
             "{} - resolve path is outside the client workspace.",
@@ -33071,11 +33149,20 @@ fn analyze_local_merge(
         )
     })?;
 
-    let result = merge(&base_bytes, &workspace, &theirs)
+    merge_with(rec, &base, &workspace, &theirs)
+}
+
+fn merge_with(
+    rec: &ResolveRecord,
+    base: &[u8],
+    yours: &[u8],
+    theirs: &[u8],
+) -> Result<LocalMerge, String> {
+    let result = merge(base, yours, theirs)
         .map_err(|error| format!("{} - cannot merge text: {}", rec.depot, error))?;
     Ok(LocalMerge {
-        workspace_is_base: workspace == base_bytes,
-        source_is_base: theirs == base_bytes,
+        workspace_is_base: yours == base,
+        source_is_base: theirs == base,
         merged: result.merged,
         stats: result.stats,
         conflict: result.conflict,
@@ -33243,141 +33330,75 @@ fn accept_resolve_with(
                     ("source", None, false)
                 }
                 ResolveChoice::Target => ("target", None, false),
-                ResolveChoice::Merged => {
-                    if allow_local_io {
-                        let analysis = analyze_local_merge(st, client, &rec, root)?;
-                        if analysis.source_is_base {
-                            // Only the workspace changed: keep it.
-                            ("target", Some(analysis.stats), false)
-                        } else if analysis.workspace_is_base {
-                            // Only the incoming side changed: take the source.
-                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                                format!("{} - cannot write workspace file: {}", rec.depot, error)
-                            })?;
-                            ("source", Some(analysis.stats), false)
-                        } else if analysis.conflict {
-                            // The reference leaves conflicted merges untouched and
-                            // unresolved for `-am`.
-                            ("", Some(analysis.stats), true)
-                        } else {
-                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                                format!("{} - cannot write workspace file: {}", rec.depot, error)
-                            })?;
-                            ("merged", Some(analysis.stats), false)
-                        }
-                    } else {
-                        // Remote clients own the merge result (`-am` is client-driven):
-                        // the server can only record the decision, and only when the
-                        // incoming side is unchanged so no server-side merge is needed.
-                        let source = st
-                            .files
-                            .get(&rec.source_depot)
-                            .and_then(|file| content_ref_at_revision(file, rec.source_rev))
-                            .ok_or_else(|| {
-                                format!(
-                                    "{}#{} - source revision is no longer available.",
-                                    rec.source_depot, rec.source_rev
-                                )
-                            })?;
-                        let base = if rec.base_rev == 0 {
-                            None
-                        } else {
-                            st.files
-                                .get(&rec.depot)
-                                .and_then(|file| content_ref_at_revision(file, rec.base_rev))
-                        };
-                        let source_is_base = base
-                            .as_ref()
-                            .map(|base| {
-                                (!source.content_id.is_empty() && source.content_id == base.content_id)
-                                    || (source.content_id.is_empty()
-                                        && base.content_id.is_empty()
-                                        && source.content == base.content)
-                            })
-                            .unwrap_or(false);
-                        if !source_is_base {
-                            return Err(format!(
-                                "{} - automatic merge needs local workspace access to compare the target side; use -at or -ay.",
-                                rec.depot
-                            ));
-                        }
-                        ("merged", None, false)
+                ResolveChoice::Merged | ResolveChoice::Safe | ResolveChoice::Force
+                    if allow_local_io =>
+                {
+                    let analysis = analyze_local_merge(st, client, &rec, root)?;
+                    let (accepted, write) = merge_decision(choice, &analysis);
+                    if write {
+                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                            format!("{} - cannot write workspace file: {}", rec.depot, error)
+                        })?;
                     }
+                    (accepted, Some(analysis.stats), accepted.is_empty())
+                }
+                ResolveChoice::Merged => {
+                    // Remote clients own the merge result (`-am` is client-driven):
+                    // the server can only record the decision, and only when the
+                    // incoming side is unchanged so no server-side merge is needed.
+                    let source = st
+                        .files
+                        .get(&rec.source_depot)
+                        .and_then(|file| content_ref_at_revision(file, rec.source_rev))
+                        .ok_or_else(|| {
+                            format!(
+                                "{}#{} - source revision is no longer available.",
+                                rec.source_depot, rec.source_rev
+                            )
+                        })?;
+                    let source_digest = st
+                        .files
+                        .get(&rec.source_depot)
+                        .and_then(|file| content_digest_at_revision(file, rec.source_rev));
+                    let (base, digest) = resolve_base(st, &rec)?;
+                    let source_is_base =
+                        content_refs_equal(&source, source_digest, &base, Some(&digest));
+                    if !source_is_base {
+                        return Err(format!(
+                            "{} - automatic merge needs local workspace access to compare the target side; use -at or -ay.",
+                            rec.depot
+                        ));
+                    }
+                    ("merged", None, false)
                 }
                 ResolveChoice::Safe => {
-                    if !allow_local_io {
-                        match remote {
-                            RemoteSafe::SourceIsBase => {
-                                // The incoming side is unchanged: the workspace is the answer.
-                                ("target", Some(remote_safe_stats(remote)), false)
-                            }
-                            RemoteSafe::WorkspaceIsBase => {
-                                // The client proved its copy still matches the base;
-                                // the caller streams the source into the workspace.
-                                ("source", Some(remote_safe_stats(remote)), false)
-                            }
-                            RemoteSafe::WorkspaceChanged => {
-                                // The workspace and the incoming side both changed; keep
-                                // the record unresolved, exactly like a local `-as` skip.
-                                ("", Some(remote_safe_stats(remote)), true)
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
-                                    rec.depot
-                                ))
-                            }
-                        }
-                    } else {
-                        let analysis = analyze_local_merge(st, client, &rec, root)?;
-                        if analysis.source_is_base {
+                    match remote {
+                        RemoteSafe::SourceIsBase => {
                             // The incoming side is unchanged: the workspace is the answer.
-                            ("target", Some(analysis.stats), false)
-                        } else if analysis.workspace_is_base {
-                            // The workspace is unchanged: take the incoming side.
-                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                                format!("{} - cannot write workspace file: {}", rec.depot, error)
-                            })?;
-                            ("source", Some(analysis.stats), false)
-                        } else {
-                            // Both sides changed: the reference leaves the file unresolved
-                            // even when the edits do not overlap.
-                            ("", Some(analysis.stats), true)
+                            ("target", Some(remote_safe_stats(remote)), false)
+                        }
+                        RemoteSafe::WorkspaceIsBase => {
+                            // The client proved its copy still matches the base;
+                            // the caller streams the source into the workspace.
+                            ("source", Some(remote_safe_stats(remote)), false)
+                        }
+                        RemoteSafe::WorkspaceChanged => {
+                            // The workspace and the incoming side both changed; keep
+                            // the record unresolved, exactly like a local `-as` skip.
+                            ("", Some(remote_safe_stats(remote)), true)
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                                rec.depot
+                            ))
                         }
                     }
                 }
-                ResolveChoice::Force => {
-                    if !allow_local_io {
-                        // Remote clients own the merge result: the GUI writes
-                        // the edited workspace content and sends `-af` to
-                        // accept it. The server cannot read that path, so it
-                        // records the decision without a second merge pass.
-                        ("edit", None, false)
-                    } else {
-                        let analysis = analyze_local_merge(st, client, &rec, root)?;
-                        if analysis.source_is_base {
-                            // The incoming side is unchanged: keep the workspace copy.
-                            ("target", Some(analysis.stats), false)
-                        } else if analysis.workspace_is_base {
-                            // The workspace is unchanged: take the incoming side.
-                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                                format!("{} - cannot write workspace file: {}", rec.depot, error)
-                            })?;
-                            ("source", Some(analysis.stats), false)
-                        } else {
-                            // Unlike -am, -af keeps the merge result even when the engine
-                            // found conflicts. The reference labels that accept "edit".
-                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                                format!("{} - cannot write workspace file: {}", rec.depot, error)
-                            })?;
-                            if analysis.conflict {
-                                ("edit", Some(analysis.stats), false)
-                            } else {
-                                ("merged", Some(analysis.stats), false)
-                            }
-                        }
-                    }
-                }
+                // The client already merged: its editor wrote the result and
+                // sends `-af` to accept it. The server cannot read that path,
+                // so it records the decision without a second merge pass.
+                ResolveChoice::Force => ("edit", None, false),
             }
         };
     if defer_commit {
@@ -33385,27 +33406,190 @@ fn accept_resolve_with(
         // a broken stream leaves the record unresolved.
         return Ok(ResolveAcceptance::applied(rec));
     }
-    let mut record = rec;
-    if skipped {
-        // The reference's "resolve skipped." leaves the file unresolved and
-        // awaiting another accept (also when -f re-opens a resolved record).
-        record.resolved = false;
-        record.accepted.clear();
-    } else {
-        record.resolved = true;
-        record.accepted = accepted.to_string();
-        // One decision clears the whole skipped-revision history.
-        record.pending_sources.clear();
-    }
-    if let Some(slot) = st.resolves.get_mut(&key) {
-        *slot = record.clone();
-    }
+    let record = settle_resolve(st, rec, accepted);
     Ok(ResolveAcceptance {
         record,
         stats,
         skipped,
         printed_sources,
     })
+}
+
+/// Store the outcome of one accept decision; an empty `accepted` is a skip.
+fn settle_resolve(st: &mut State, mut record: ResolveRecord, accepted: &str) -> ResolveRecord {
+    // A skip leaves the file awaiting another accept, also when a resolved
+    // record was opened again.
+    record.resolved = !accepted.is_empty();
+    record.accepted = accepted.to_string();
+    if record.resolved {
+        // One decision clears the whole skipped-revision history.
+        record.pending_sources.clear();
+    }
+    let key = resolve_key(&record.client, &record.depot);
+    if let Some(slot) = st.resolves.get_mut(&key) {
+        *slot = record.clone();
+    }
+    record
+}
+
+/// What a merge accepts and whether the workspace file has to be written. An
+/// empty accept leaves the file unresolved.
+fn merge_decision(choice: ResolveChoice, merge: &LocalMerge) -> (&'static str, bool) {
+    if merge.source_is_base {
+        // Only the workspace changed: keep it.
+        ("target", false)
+    } else if merge.workspace_is_base {
+        // Only the incoming side changed: take it.
+        ("source", true)
+    } else if matches!(choice, ResolveChoice::Safe) {
+        // Both sides changed: not safe even when the edits do not overlap.
+        ("", false)
+    } else if !merge.conflict {
+        ("merged", true)
+    } else if matches!(choice, ResolveChoice::Force) {
+        // Keeps the conflict markers for the user to edit.
+        ("edit", true)
+    } else {
+        ("", false)
+    }
+}
+
+/// Merge a file the server cannot read: the client sends its copy, the server
+/// merges, and the client writes the result unless the file changed meanwhile.
+/// The record is settled only after the client confirmed the write. The outer
+/// `false` means the reply is already released.
+fn resolve_by_upload(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &RwLock<State>,
+    root: &str,
+    client: &str,
+    rec: &ResolveRecord,
+    choice: ResolveChoice,
+    charset: Charset,
+) -> std::io::Result<Result<bool, String>> {
+    let sides = {
+        let st = state.read_ok();
+        if remote_workspace_local_allowed(&st, client, &rec.local) {
+            merge_sides(&st, rec, root)
+        } else {
+            Err(format!("{} - resolve path is outside the client workspace.", rec.depot))
+        }
+    };
+    let (base, theirs) = match sides {
+        Ok(sides) => sides,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut ask = Message::new();
+    ask.put("path", rec.local.as_str())
+        .put("type", "000")
+        .put("handle", "resolve")
+        .put("open", "server-ResolveOpen")
+        .put("write", "server-ResolveData")
+        .put("confirm", "server-ResolveFile")
+        .put("func", "client-SendFile");
+    send(stream, &ask)?;
+    let raw = match read_resolve_upload(stream, deferred)? {
+        Ok(raw) => raw,
+        Err(reason) => return Ok(Err(format!("{} - {}", rec.depot, reason))),
+    };
+    let yours = if charset.is_utf8() {
+        raw.clone()
+    } else {
+        match charset.decode_to_utf8(&raw) {
+            Ok(text) => text.to_vec(),
+            Err(error) => return Ok(Err(format!("{} - {}", rec.depot, error))),
+        }
+    };
+    let merge = match merge_with(rec, &base, &yours, &theirs) {
+        Ok(merge) => merge,
+        Err(error) => return Ok(Err(error)),
+    };
+    let (accepted, write) = merge_decision(choice, &merge);
+    if write {
+        let kind = {
+            let st = state.read_ok();
+            let file = st.files.get(&rec.depot).or_else(|| st.files.get(&rec.source_depot));
+            file.map(|file| file.head_type.clone()).unwrap_or_default()
+        };
+        if !send_resolve_download(
+            stream,
+            root,
+            &rec.local,
+            &merge.merged,
+            "",
+            merge.merged.len() as u64,
+            &md5_hex(&merge.merged),
+            &kind,
+            charset,
+            Some(&md5_hex(&raw)),
+        )? {
+            return Ok(Ok(false));
+        }
+        let confirmed = matches!(
+            decode(stream),
+            Ok(Some(ack)) if ack.func() == Some("client-ResolveAck")
+                && ack.get_str("status") == Some("ok")
+        );
+        if !confirmed {
+            return Ok(Err(format!(
+                "{} - the client did not confirm the workspace write; the file remains unresolved.",
+                rec.depot
+            )));
+        }
+    }
+    let settled = {
+        let mut st = state.write_ok();
+        // Another sync may have brought a newer revision while the file moved.
+        let same = st.resolves.get(&resolve_key(client, &rec.depot)).is_some_and(|now| {
+            (now.source_rev, now.base_rev, &now.source_depot)
+                == (rec.source_rev, rec.base_rev, &rec.source_depot)
+        });
+        same.then(|| settle_resolve(&mut st, rec.clone(), accepted))
+    };
+    let Some(record) = settled else {
+        return Ok(Err(format!("{} - changed while it was being resolved; resolve it again.", rec.depot)));
+    };
+    for line in format_resolve_merge_lines(&record, merge.stats, accepted.is_empty(), false) {
+        send_message_line(stream, "318773565", "%line%", &[("line", &line)])?;
+    }
+    Ok(Ok(true))
+}
+
+/// Collect the workspace copy asked for by `resolve_by_upload`. The inner error
+/// says why there is none; the upload is always read to its end.
+fn read_resolve_upload(
+    stream: &mut impl Read,
+    deferred: &mut Vec<Message>,
+) -> std::io::Result<Result<Vec<u8>, String>> {
+    let mut data = Vec::new();
+    let mut too_large = false;
+    let mut pending = Vec::new();
+    let result = loop {
+        let Some(msg) = decode(stream)? else {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        };
+        match msg.func() {
+            Some("server-ResolveOpen") => {}
+            Some("server-ResolveData") => {
+                let part = msg.get(b"data").unwrap_or_default();
+                too_large |= (data.len() + part.len()) as u64 > max_text_materialize();
+                if !too_large {
+                    data.extend_from_slice(part);
+                }
+            }
+            Some("server-ResolveFile") if too_large => {
+                break Err("workspace file is too large to merge as text.".to_string());
+            }
+            Some("server-ResolveFile") => break Ok(data),
+            Some("dm-AbortCommand") => {
+                break Err("the workspace file could not be read; it remains unresolved.".to_string());
+            }
+            _ => pending.push(msg),
+        }
+    };
+    deferred.extend(pending.into_iter().rev());
+    Ok(result)
 }
 
 /// Format a timestamp the way `p4 diff -du` headers do.
@@ -36737,6 +36921,7 @@ fn send_resolve_download(
     digest: &str,
     file_type: &str,
     charset: Charset,
+    had: Option<&str>,
 ) -> std::io::Result<bool> {
     let binary = wire_binary_type(file_type);
     if !binary && !charset.is_utf8() {
@@ -36753,7 +36938,8 @@ fn send_resolve_download(
     }
     let mut open = Message::new();
     open.put("path", local)
-        .put("perms", filetype_download_perms(file_type))
+        // The file is open here, so it stays writable.
+        .put("perms", if filetype_parts(file_type).1.contains('x') { "rwx" } else { "rw" })
         .put("fileType", file_type)
         .put("type", wire_file_type(file_type))
         .put("serverSize", size.to_string())
@@ -36762,6 +36948,10 @@ fn send_resolve_download(
         .put("resolveAck", "1")
         .put("handle", "resolve")
         .put("func", "client-OpenFile");
+    if let Some(had) = had {
+        // The client keeps a file that changed since it sent this copy.
+        open.put("haveDigest", had);
+    }
     let convert = prepare_open_for_wire(&mut open, charset, file_type);
     send(stream, &open)?;
     if convert {
@@ -42880,6 +43070,106 @@ mod stream_creation_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The client sends its copy, writes the merge and confirms it.
+    #[test]
+    fn resolve_merges_the_copy_the_client_sends() {
+        let (root, state, ws) = case_workspace("resolve-upload");
+        let (a, b) = ("//depot/a.txt".to_string(), "//depot/b.txt".to_string());
+        let seed = |depot: &String, texts: &[&str]| {
+            seed_source_file(&root, &state, depot, texts[texts.len() - 1].as_bytes(), "edit");
+            let mut st = state.write_ok();
+            let file = st.files.get_mut(depot).unwrap();
+            let last = file.revisions[0].clone();
+            file.head_rev = texts.len() as u32;
+            file.revisions = (1..)
+                .zip(texts)
+                .map(|(rev, text)| Revision {
+                    rev,
+                    content: text.as_bytes().to_vec(),
+                    content_id: String::new(),
+                    content_size: text.len() as u64,
+                    content_digest: md5_hex(text.as_bytes()),
+                    ..last.clone()
+                })
+                .collect();
+        };
+        let base = "1\n2\n3\n4\n5\n";
+        let theirs = "1\n2\n3\n4\nT\n";
+        let mine = "M\n2\n3\n4\n5\n";
+        let clash = "1\n2\n3\n4\nC\n";
+        let marked = "1\n2\n3\n4\n<<<<<<< yours\nC\n=======\nT\n>>>>>>> theirs\n";
+        seed(&a, &[base, theirs]);
+        // The other file: started as a copy of `a`, then went its own way.
+        seed(&b, &[base, mine]);
+        // Target, flag, the client's copy, whether it confirms, what it is
+        // told to write, and the answer kept.
+        for (depot, flag, copy, confirms, writes, kept) in [
+            (&a, "-am", Some(mine), true, Some("M\n2\n3\n4\nT\n"), "merged"),
+            (&a, "-am", Some(mine), false, Some("M\n2\n3\n4\nT\n"), ""),
+            (&a, "-am", Some(clash), true, None, ""),
+            (&a, "-am", Some(base), true, Some(theirs), "source"),
+            (&a, "-am", None, true, None, ""),
+            (&a, "-as", Some(mine), true, None, ""),
+            (&a, "-as", Some(base), true, Some(theirs), "source"),
+            (&a, "-af", Some(clash), true, Some(marked), "edit"),
+            // The target's own change is not taken for the start.
+            (&b, "-am", Some(mine), true, Some("M\n2\n3\n4\nT\n"), "merged"),
+            (&b, "-as", Some(mine), true, None, ""),
+        ] {
+            let key = resolve_key("wsa", depot);
+            {
+                let mut st = state.write_ok();
+                st.resolves.clear();
+                let record = ResolveRecord {
+                    depot: depot.clone(),
+                    client: "wsa".to_string(),
+                    local: format!("{ws}/{}", &depot["//depot/".len()..]),
+                    source_depot: a.clone(),
+                    source_rev: 2,
+                    base_rev: if *depot == a { 1 } else { 2 },
+                    ..ResolveRecord::default()
+                };
+                st.resolves.insert(key.clone(), record);
+            }
+            let mut ask = cwd_args("user-resolve", &ws, &[flag, depot]);
+            ask.put("resolveCallback", "1").put("resolveMerge", "1");
+            let mut talk = vec![ask];
+            if let Some(copy) = copy {
+                talk.push(cwd_args("server-ResolveOpen", &ws, &[]));
+                let mut data = cwd_args("server-ResolveData", &ws, &[]);
+                data.put("data", copy);
+                talk.push(data);
+                talk.push(cwd_args("server-ResolveFile", &ws, &[]));
+            } else {
+                talk.push(cwd_args("dm-AbortCommand", &ws, &[]));
+            }
+            if writes.is_some() {
+                let mut ack = cwd_args("client-ResolveAck", &ws, &[]);
+                ack.put("status", if confirms { "ok" } else { "error" });
+                talk.push(ack);
+            }
+            let frames = run(&root, &state, &talk);
+            let case = format!("{depot} {flag} {copy:?} {confirms}");
+            let find = |func: &str| frames.iter().find(|f| f.func() == Some(func));
+            let written = find("client-WriteFile").and_then(|f| f.get_str("data"));
+            assert_eq!(written, writes, "{case}: {frames:?}");
+            if let (Some(open), Some(copy)) = (find("client-OpenFile"), copy) {
+                let had = md5_hex(copy.as_bytes());
+                assert_eq!(open.get_str("haveDigest"), Some(had.as_str()), "{case}");
+                assert_eq!(open.get_str("perms"), Some("rw"), "{case}");
+            }
+            let st = state.read_ok();
+            assert_eq!(st.resolves[&key].accepted, kept, "{case}");
+            assert_eq!(st.resolves[&key].resolved, !kept.is_empty(), "{case}");
+        }
+        // Without a merge on either side, accepting would drop their change.
+        let frames = run(&root, &state, &[cwd_args("user-resolve", &ws, &["-af", &b])]);
+        let refused = |f: &Message| f.get_str("line").is_some_and(|t| t.contains("cannot merge"));
+        assert!(frames.iter().any(refused), "{frames:?}");
+        assert!(!state.read_ok().resolves[&resolve_key("wsa", &b)].resolved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Only a file the client confirms is recorded as synced.
     #[test]
     fn a_skipped_download_restores_what_the_workspace_had() {
@@ -48061,10 +48351,12 @@ mod resolve_tests {
 
     fn conflicted_state(local_content: &str) -> (State, String) {
         let mut st = default_state();
+        // The target was once a copy of the source.
+        let mut source = file_record(b"source head", 5);
+        source.revisions.insert(0, file_record(b"target head", 4).revisions.remove(0));
         st.files
             .insert("//depot/target.txt".to_string(), file_record(b"target head", 2));
-        st.files
-            .insert("//depot/source.txt".to_string(), file_record(b"source head", 5));
+        st.files.insert("//depot/source.txt".to_string(), source);
         let local = temp_workspace("conflict", local_content);
         if let Some(parent) = std::path::Path::new(&local).parent() {
             st.clients.insert(
@@ -48839,7 +49131,7 @@ mod resolve_tests {
         );
         st.files.insert(
             "//depot/source.txt".to_string(),
-            file_record(theirs.as_bytes(), 2),
+            source_after(base, theirs),
         );
         let local = temp_workspace(tag, yours);
         if let Some(parent) = std::path::Path::new(&local).parent() {
@@ -48867,6 +49159,13 @@ mod resolve_tests {
             },
         );
         (st, local)
+    }
+
+    /// A second revision of a file whose first text was `base`.
+    fn source_after(base: &str, theirs: &str) -> FileRecord {
+        let mut source = file_record(theirs.as_bytes(), 2);
+        source.revisions.insert(0, file_record(base.as_bytes(), 1).revisions.remove(0));
+        source
     }
 
     fn target_record(st: &State) -> ResolveRecord {

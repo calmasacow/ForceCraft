@@ -90,9 +90,14 @@ For remote clients without the override:
   than reverting unseen edits.
 - `-at` (accept source/theirs) streams the source revision to a client that
   advertises `resolveCallback=1` (fcc/GUI), which writes it inside its own
-  workspace; the server never touches the path. `-ay` and `-am` record the
-  decision only.
-- Safe resolve (`-as`) works remotely when the incoming revision equals the
+  workspace; the server never touches the path. `-ay` records the decision only.
+- `-am`, `-as` and `-af` merge text for a client that advertises
+  `resolveMerge=1`. The server asks for the workspace copy with
+  `client-SendFile`, merges it in memory within the text size limit, and streams
+  the result with the digest of that copy. The client writes it only when the
+  file still has that digest, and the record is settled only after the client
+  confirms. `-af` from a client that can neither merge nor be asked is refused.
+- Without `resolveMerge`, and for binary files, safe resolve (`-as`) works when the incoming revision equals the
   recorded base: the decision is provable from depot metadata alone, so the
   workspace is kept and nothing is streamed. Otherwise the server asks a
   `resolveSafeCallback=1` client to hash its own copy of the file against the

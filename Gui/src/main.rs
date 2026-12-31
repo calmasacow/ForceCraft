@@ -29527,6 +29527,8 @@ impl App {
                 .and_then(|session| {
                     session
                         .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
+                        // The merged editor wrote the result itself.
+                        .already_merged(args.iter().any(|arg| arg == "-af"))
                         .run_cancellable(func.as_str(), &args)
                 });
             let (error, cancel) = match outcome {

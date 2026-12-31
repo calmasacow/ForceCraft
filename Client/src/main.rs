@@ -4060,7 +4060,7 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         topic: "resolve",
         summary: "inspect or accept merge conflicts",
         usage: "resolve [-n] [-ay|-at|-am|-as|-af] [FILE ...]",
-        detail: "`-n` previews unresolved records. Accept the target with `-at`, the source with `-ay`, a completed local merge with `-am`, a safe automatic merge with `-as`, or force the source with `-af`.",
+        detail: "`-n` previews unresolved records. `-ay` keeps your file and `-at` takes theirs. `-as` settles files that only one side changed, `-am` also merges changes to different lines, and `-af` writes the merge even with conflicts, marked in the file for you to edit.",
     },
     CommandDoc {
         topic: "resolved",
