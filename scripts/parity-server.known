@@ -14,19 +14,15 @@ move: filelog
 # Deleted files: wording, old text printed, an edit without a synced copy.
 delete: files -e
 delete: print
-delete: edit gone
-delete: sync old
 delete: edit old
 delete: sync head
 delete: re-add
 disk: revert
 
-# Around merging: wording, and `revert -a` misses a file that took theirs.
+# Around merging: wording.
 merge: outdated submit
 merge: sync
 theirs: back
-theirs: revert -a
-theirs: opened
 
 # Changelists: wording, and pending changes described without their files.
 change: opened -c
@@ -45,7 +41,6 @@ shelf: files
 shelf: print
 shelf: submit refused
 shelf: change -d refused
-shelf: revert
 shelf: unshelve
 shelf: delete all
 shelf: delete none

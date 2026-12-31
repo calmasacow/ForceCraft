@@ -7,16 +7,16 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-12-31** on Linux x86_64 with fork #140 and #142, which added cases that
-write: adding, editing, deleting, moving, merging, changelists, shelves,
+Run on **2026-12-31** on Linux x86_64 with fork #140, #142 and #144, which added cases that
+write: adding, editing, deleting, moving, merging, folders, changelists, shelves,
 branches, labels and undo, comparing the files left on disk too.
 
 | Item | Value |
 |---|---|
 | Reference server and client | version 2026.2, build 3151160 |
-| Compared cases | **279** |
-| Matched | **208** |
-| Known differences | **71**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Compared cases | **305** |
+| Matched | **239** |
+| Known differences | **66**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
 | Script exit status | **0** |
 
 A known difference does not fail the run. A listed case that matches again does,

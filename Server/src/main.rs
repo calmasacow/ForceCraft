@@ -751,6 +751,9 @@ fn prepare_write_files(
         if arg.is_empty() || arg.starts_with('-') || arg.starts_with('@') {
             continue;
         }
+        if is_pattern(&arg) {
+            depots.extend(held_by_operand(&state.read_ok(), client, cwd, &arg));
+        }
         let (path, _) = split_rev(&arg);
         depots.push(depot_for(cwd, path));
     }
@@ -1416,6 +1419,8 @@ struct ViewCtx {
 thread_local! {
     static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
     static CLIENT_HOST: RefCell<String> = RefCell::new(String::new());
+    /// Whether this connection is another program than ours.
+    static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Commit channel for a durable flush before `release`.
     static PERSIST_REQUESTS: RefCell<Option<PersistSender>> = const { RefCell::new(None) };
     static PERSIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -7298,6 +7303,7 @@ struct SyncDelete {
     depot: String,
     rev: u32,
     digest: String,
+    kind: String,
     /// Remove the copy even when it has local changes.
     force: bool,
     /// The row already names a deletion, so a file here is not a synced one.
@@ -7331,13 +7337,19 @@ fn confirm_synced(
 }
 
 /// Ask the client whether its copy still is what the last sync put there.
-fn send_copy_check(stream: &mut impl Write, handle: &str, local: &str, digest: &str) -> std::io::Result<()> {
+fn send_copy_check(
+    stream: &mut impl Write,
+    handle: &str,
+    local: &str,
+    kind: &str,
+    digest: &str,
+) -> std::io::Result<()> {
     let token = new_token();
     let mut check = Message::new();
     check
         .put("func2", token.as_str())
         .put("path", local)
-        .put("type", "000")
+        .put("type", wire_file_type(kind))
         .put("handle", handle)
         .put("digest", digest)
         .put("confirm", "server-ReleaseFile")
@@ -7346,14 +7358,14 @@ fn send_copy_check(stream: &mut impl Write, handle: &str, local: &str, digest: &
 }
 
 /// Asks for the removal of `local`, unless it is writable.
-fn send_guarded_delete(stream: &mut impl Write, handle: &str, local: &str) -> std::io::Result<()> {
+fn send_guarded_delete(stream: &mut impl Write, handle: &str, local: &str, kind: &str) -> std::io::Result<()> {
     let mut delete = Message::new();
     delete
         .put("path", local)
         .put("handle", handle)
         .put("rmdir", "false")
         .put("noclobber", "true")
-        .put("type", "000")
+        .put("type", wire_file_type(kind))
         .put("func", "client-DeleteFile");
     send(stream, &delete)
 }
@@ -15896,6 +15908,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut sync_deletes: HashMap<String, SyncDelete> = HashMap::new(); // by local path
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
+    // Set while `revert -a` asks for the unchanged files; true for a preview.
+    let mut revert_unchanged: Option<bool> = None;
     let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
     // Workspace paths belong to the client. The server may touch them only for
     // a local (loopback) client; a remote client must not turn the server into
@@ -15935,6 +15949,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut reconcile_expected = 0usize;
     let mut reconcile_queue: VecDeque<Message> = VecDeque::new();
     // Add opens whose type was left for the client's local detector to fill.
+    // The folder an add waits for the client to list, and the command.
+    let mut folder_add: Option<(String, Message)> = None;
     let mut auto_adds: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Files of the present add, edit or delete the client still has to answer.
     let mut opening = 0usize;
@@ -16183,6 +16199,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 *slot = v.to_string();
             }
         }
+        FOREIGN.set(is_foreign(&prog));
 
         // A client name is not an identity. Refuse to operate on a workspace
         // owned by another user unless this connection is super.
@@ -19261,7 +19278,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                             let had = have_rev.get(&hk).copied().unwrap_or(0);
                             let digest = synced_digest(state, root, rec, &depot, had, wire_charset);
-                            send_copy_check(&mut stream, "sync", &local, &digest)?;
+                            send_copy_check(&mut stream, "sync", &local, &rec.head_type, &digest)?;
                             let stale = rec.revisions.iter().any(|r| r.rev == had && deletes_file(&r.action))
                                 || (had == rec.head_rev && deletes_file(&rec.head_action));
                             sync_deletes.insert(
@@ -19270,6 +19287,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     depot: depot.clone(),
                                     rev: rv.rev,
                                     digest,
+                                    kind: rec.head_type.clone(),
                                     force: force || clobber,
                                     stale,
                                     asked: false,
@@ -19659,7 +19677,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                             let had = base_rev;
                             let digest = synced_digest(state, root, &rec, &depot, had, wire_charset);
-                            send_copy_check(&mut stream, "sync", &local, &digest)?;
+                            send_copy_check(&mut stream, "sync", &local, &rec.head_type, &digest)?;
                             let stale = rec.revisions.iter().any(|r| r.rev == had && deletes_file(&r.action))
                                 || (had == rec.head_rev && deletes_file(&rec.head_action));
                             sync_deletes.insert(
@@ -19668,6 +19686,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     depot: depot.clone(),
                                     rev: target_rev,
                                     digest,
+                                    kind: rec.head_type.clone(),
                                     force: force || clobber,
                                     stale,
                                     asked: false,
@@ -19795,6 +19814,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let explicit_type = flag_value(&args, "-t");
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
+                let forced = args.iter().any(|a| *a == b"-f".as_slice());
                 let files = file_operands(&args, &["-t", "-c"]);
                 let change = match open_change(&state.read_ok(), &args, &user, &client) {
                     Ok(change) => change,
@@ -19803,8 +19823,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue 'session;
                     }
                 };
+                // The client lists a folder; the command then runs again with
+                // the files in its place.
+                if let Some(folder) = files.iter().find(|file| {
+                    file.contains("...") && VIEW_CTX.with(|v| v.borrow().allows_local(file, &cwd))
+                }) {
+                    let pattern = local_for(&cwd, folder);
+                    let dir = pattern.split("...").next().unwrap_or_default();
+                    let dir = dir.rsplit_once('/').map_or(cwd.as_str(), |(dir, _)| dir);
+                    send_folder_listing(&mut stream, &mut fseq, dir, &pattern)?;
+                    folder_add = Some((folder.clone(), msg));
+                    continue 'session;
+                }
                 opening = 0;
                 for arg in files {
+                    if is_foreign(&prog) && !forced && depot_for(&cwd, &arg).contains(['@', '#', '%', '*']) {
+                        refuse_wildcards(&mut stream, &arg)?;
+                        continue;
+                    }
                     let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
                     if !in_view {
                         let root = VIEW_CTX.with(|v| v.borrow().root.clone());
@@ -19840,10 +19876,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .map(|opened| opened.action.clone()),
                         )
                     };
-                    if tracked {
+                    // For another program neither is a failure.
+                    let refused = match is_foreign(&prog) {
+                        true => ("301996326", "318773535"),
+                        false => ("805379477", "805379477"),
+                    };
+                    if tracked && !(is_foreign(&prog) && open_action.is_some()) {
                         send_message_line(
                             &mut stream,
-                            "805379477",
+                            refused.0,
                             "%depotFile% - can't add existing file",
                             &[("depotFile", &depot)],
                         )?;
@@ -19852,7 +19893,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if let Some(action) = open_action {
                         send_message_line(
                             &mut stream,
-                            "805379477",
+                            refused.1,
                             "%depotFile% - can't add (already opened for %action%)",
                             &[("depotFile", &depot), ("action", &action)],
                         )?;
@@ -19981,6 +20022,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
             }
 
+            "server-OpenAdds" | "server-ReconcileAdds" if folder_add.is_some() => {
+                let Some((folder, mut add)) = folder_add.take() else { continue };
+                let pattern = depot_for(&cwd, &folder);
+                let mut found: Vec<String> = (0..)
+                    .map_while(|i| msg.get_str(&format!("file{i}")).map(str::to_string))
+                    .filter(|file| depot_matches(&pattern, &depot_for(&cwd, file)))
+                    .collect();
+                if found.is_empty() {
+                    let text = "[%argc% - no|No] such file(s).";
+                    send_message_line(&mut stream, "554768759", text, &[("argc", &folder)])?;
+                }
+                // Such a name would be listed again and again.
+                found.retain(|file| !file.contains("..."));
+                let at = add.fields.iter().position(|(key, value)| key.is_empty() && value == folder.as_bytes());
+                if let Some(at) = at {
+                    add.fields.splice(at..=at, found.into_iter().map(|file| (Vec::new(), file.into_bytes())));
+                }
+                deferred.push(add);
+            }
+
             "user-edit" | "user-open" | "user-delete" => {
                 let args = msg.args();
                 let filetype = match flag_value(&args, "-t") {
@@ -20006,7 +20067,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     None => String::new(),
                 };
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
-                let files = file_operands(&args, &["-t", "-c"]);
+                let mut files = Vec::new();
+                for arg in file_operands(&args, &["-t", "-c"]) {
+                    let named = is_foreign(&prog) && !args.iter().any(|a| *a == b"-v".as_slice());
+                    if !is_pattern(&arg) && !named {
+                        files.push(arg);
+                        continue;
+                    }
+                    // Only files the workspace has, or has open.
+                    let held = held_by_operand(&state.read_ok(), &client, &cwd, &arg);
+                    if held.is_empty() && VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) {
+                        let text = "[%argc% - file(s)|File(s)] not on client.";
+                        send_message_line(&mut stream, "554768760", text, &[("argc", &arg)])?;
+                    } else if held.is_empty() {
+                        files.push(arg);
+                    }
+                    files.extend(held);
+                }
                 let change = match open_change(&state.read_ok(), &args, &user, &client) {
                     Ok(change) => change,
                     Err(number) => {
@@ -20068,10 +20145,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // new or moved.
                 let kept = had.as_ref().map(|open| open.action.as_str()).filter(|had| *had != action);
                 if let Some(kept) = kept {
-                    let already = action == "edit" && !matches!(kept, "delete" | "move/delete");
+                    let already = !is_foreign(&prog) && action == "edit" && !matches!(kept, "delete" | "move/delete");
                     let (code, text) = match already {
                         true => ("318773544", "%depotFile% - currently opened for %had%"),
-                        false => ("805379477", "%depotFile% - can't %action% (already opened for %had%)"),
+                        false => (
+                            if is_foreign(&prog) { "318773535" } else { "805379477" },
+                            "%depotFile% - can't %action% (already opened for %had%)",
+                        ),
                     };
                     let args = [("depotFile", depot.as_str()), ("action", action), ("had", kept)];
                     send_message_line(&mut stream, code, text, &args)?;
@@ -20179,7 +20259,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if action == "delete" && is_foreign(&prog) {
                         // It says nothing when it keeps a writable copy.
                         if !keeps && had.is_none() {
-                            send_guarded_delete(&mut stream, "delete", &local)?;
+                            send_guarded_delete(&mut stream, "delete", &local, &effective_type)?;
                         }
                         fseq += 1;
                         let token = new_token();
@@ -20214,7 +20294,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .put("func", "client-DeleteFile");
                     } else {
                         cm.put("path", local.as_str())
-                        .put("type", "000")
+                        .put("type", wire_file_type(&effective_type))
                         .put(
                             "perms",
                             if filetype_parts(&effective_type).1.contains('x') {
@@ -20472,7 +20552,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let Some(source_key) = source_open else {
                     send_message_line(
                         &mut stream,
-                        "805379470",
+                        if is_foreign(&prog) { "554768766" } else { "805379470" },
                         "%path% - file(s) not opened on this client.",
                         &[("path", from)],
                     )?;
@@ -20508,10 +20588,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let source = state.read_ok().opened.get(&source_key).map(|open| open.local_file.clone());
                         let token = new_token();
                         let mut mv = Message::new();
+                        let kind = wire_file_type(&target.file_type);
                         mv.put("path", source.unwrap_or_default())
                             .put("path2", to_local.as_str())
-                            .put("type", "000")
-                            .put("type2", "000")
+                            .put("type", kind)
+                            .put("type2", kind)
                             .put("func2", token.as_str())
                             .put("confirm", "dm-MoveFile")
                             .put("func", if request.keep { "client-Ack" } else { "client-MoveFile" });
@@ -20568,12 +20649,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 for path in &missed {
                     send_message_line(
                         &mut stream,
-                        "805379470",
+                        if is_foreign(&prog) { "554768766" } else { "805379470" },
                         "%path% - file(s) not opened on this client.",
                         &[("path", path)],
                     )?;
                 }
                 let mut touched = false;
+                revert_unchanged = unchanged_only.then_some(preview);
                 for opened_entry in targets {
                     let local = opened_entry.local_file.clone();
                     let depot = opened_entry.depot_file.clone();
@@ -20585,27 +20667,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let action = opened_entry.action.clone();
                     let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
                     if unchanged_only {
-                        // `revert -a` leaves files whose workspace content differs
-                        // from the depot revision open.
-                        let local_path = std::path::Path::new(&local);
-                        let changed = if !allow_local_io || !local_path.is_file() {
-                            true
-                        } else if action == "add" || action == "branch" || action.starts_with("move/") || action == "delete" {
-                            true
-                        } else {
-                            rec.as_ref()
-                                .map(|revision| {
-                                    !local_matches_content(
-                                        local_path,
-                                        &revision.content,
-                                        &revision.content_digest,
-                                    )
-                                })
-                                .unwrap_or(true)
+                        // Only an edit can turn out to be unchanged, and only the
+                        // client knows whether its text is.
+                        let same_type = rec.as_ref().is_some_and(|rec| {
+                            opened_entry.file_type.is_empty() || opened_entry.file_type == rec.head_type
+                        });
+                        let merged = {
+                            let st = state.read_ok();
+                            st.resolves.get(&resolve_key(&client, &depot)).is_some_and(|merge| !merge.resolved)
                         };
-                        if changed {
-                            continue;
+                        if let Some(rec) = rec.filter(|_| action == "edit" && same_type && !merged) {
+                            let digest = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).1;
+                            send_copy_check(&mut stream, "revert", &local, &rec.head_type, &digest)?;
+                            revert_targets.insert(local, (depot, action));
+                            touched = true;
                         }
+                        continue;
                     }
                     if !preview {
                         let mut st = state.write_ok();
@@ -20632,13 +20709,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "318773565",
                             match gone {
                                 true => "%depotFile%%haveRev% - was %action%, deleted",
+                                false if is_foreign(&prog) => "%depotFile%%haveRev% - was %action%, abandoned",
                                 false => "%depotFile%%haveRev% - was %action%, reverted",
                             },
                             &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
                         )?;
                         if gone && !preview {
                             let mut delete = Message::new();
-                            delete.put("path", local.as_str()).put("type", "000").put("func", "client-DeleteFile");
+                            let kind = wire_file_type(&opened_entry.file_type);
+                            delete.put("path", local.as_str()).put("type", kind).put("func", "client-DeleteFile");
                             send(&mut stream, &delete)?;
                         }
                     } else if preview {
@@ -20661,7 +20740,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let mut ck = Message::new();
                             ck.put("func2", token.as_str())
                                 .put("path", local.as_str())
-                                .put("type", "000")
+                                .put("type", wire_file_type(&rec.head_type))
                                 .put("handle", "revert")
                                 .put("digest", digest.as_str())
                                 .put("confirm", "server-ReleaseFile")
@@ -20710,9 +20789,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if !missing && !out_of_reach && ours && !gone.asked {
                         // ponytail: a change made between check and removal is lost.
                         let mut delete = Message::new();
-                        delete.put("path", path.as_str()).put("func", "client-DeleteFile");
+                        delete
+                            .put("path", path.as_str())
+                            .put("type", wire_file_type(&gone.kind))
+                            .put("func", "client-DeleteFile");
                         send(&mut stream, &delete)?;
-                        send_copy_check(&mut stream, "sync", &path, &gone.digest)?;
+                        send_copy_check(&mut stream, "sync", &path, &gone.kind, &gone.digest)?;
                         gone.asked = true;
                         sync_deletes.insert(path, gone);
                         continue;
@@ -20762,6 +20844,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .cloned();
                     key.and_then(|k| revert_targets.remove(&k))
                 };
+                if let (Some(preview), Some((depot, _))) = (revert_unchanged, &target) {
+                    let gone = matches!(msg.get_str("status"), Some("same" | "missing"));
+                    if gone && !preview {
+                        let mut st = state.write_ok();
+                        st.opened.remove(&open_key(&client, &path));
+                        st.resolves.remove(&resolve_key(&client, depot));
+                    } else {
+                        if gone {
+                            let rev = state.read_ok().have_rev.get(&have_key(&client, depot)).copied().unwrap_or(1);
+                            send_message_line(
+                                &mut stream,
+                                "318773565",
+                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &[("depotFile", depot), ("haveRev", &format!("#{rev}")), ("action", "edit")],
+                            )?;
+                        }
+                        revert_pending = revert_pending.saturating_sub(1);
+                        if revert_pending == 0 {
+                            send_release(&mut stream)?;
+                        }
+                        continue;
+                    }
+                }
                 if let Some((depot, action)) = target {
                     let rec = held_record(&mut state.write_ok(), root, &client, &depot);
                     if let Some(rec) = rec {
@@ -20836,7 +20941,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         chmod.put("path", path.as_str())
                             .put("perms", filetype_download_perms(&rec.head_type))
                             .put("fileType", rec.head_type.as_str())
-                            .put("type", "000")
+                            .put("type", wire_file_type(&rec.head_type))
                             .put("func", "client-ChmodFile");
                         send(&mut stream, &chmod)?;
                         let token = new_token();
@@ -21913,7 +22018,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let workrec = make_work_rec(&client, &user, &of.local_file, &of.depot_file);
                     let mut sf = Message::new();
                     sf.put("path", of.local_file.as_str())
-                        .put("type", "000")
+                        .put("type", wire_file_type(&of.file_type))
                         .put("func2", token.as_str())
                         .put("handle", "shelve")
                         .put("depotRec", depotrec)
@@ -22181,7 +22286,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             );
                             // Its submit deletes the local copy; there is no text to send.
                             if deletes_file(&f.action) && is_foreign(&prog) {
-                                send_guarded_delete(&mut stream, "unshelve", &local)?;
+                                send_guarded_delete(&mut stream, "unshelve", &local, &kind)?;
                                 unshelving.push_back((file, f.base_rev, said));
                                 let mut ack = Message::new();
                                 ack.put("func2", new_token())
@@ -22363,7 +22468,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &mut stream,
                         "554768766",
                         "[%argc% - file(s)|File(s)] not opened on this client.",
-                        &[("argc", &depot_for(&cwd, path))],
+                        &[("argc", path)],
                     )?;
                 }
                 for of in targets {
@@ -22572,7 +22677,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     ck.put("message", msg_blob)
                         .put("func2", token.as_str())
                         .put("path", local.as_str())
-                        .put("type", "000")
+                        .put("type", wire_file_type(&rec.head_type))
                         .put("depotRec", make_depot_rec(&depot))
                         .put("digest", digest.as_str())
                         .put("confirm", "server-DiffFile")
@@ -22678,7 +22783,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 let mut of = Message::new();
                 of.put("path", path.as_str())
-                    .put("type", "000")
+                    .put("type", wire_file_type(&rec.head_type))
                     .put("diffFlags", if unified { "u" } else { "" })
                     .put("handle", "diff")
                     .put("func", "client-OpenDiff");
@@ -22931,9 +23036,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                let mut files = Vec::new();
+                if paths.is_empty() {
+                    paths.push("//...".to_string());
+                }
                 for arg in paths {
-                    let local = local_for(&cwd, &arg);
-                    let depot = depot_for(&cwd, &arg);
+                    if !is_pattern(&arg) {
+                        files.push((local_for(&cwd, &arg), depot_for(&cwd, &arg), arg));
+                        continue;
+                    }
+                    let (open, missed) =
+                        opened_by_operands(&state.read_ok(), &client, &cwd, std::slice::from_ref(&arg), None);
+                    files.extend(open.into_iter().map(|o| (o.local_file, o.depot_file, arg.clone())));
+                    for path in missed {
+                        let text = "[%argc% - file(s)|File(s)] not opened on this client.";
+                        let path = if path == "//..." { "" } else { path.as_str() };
+                        send_message_line(&mut stream, "554768766", text, &[("argc", path)])?;
+                    }
+                }
+                for (local, depot, arg) in files {
                     if lock {
                         let allowed = {
                             let st = state.write_ok();
@@ -22999,8 +23120,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         other_client,
                                     ))
                                 } else if let Some(o) = st.opened.get_mut(&key) {
-                                    o.locked = lock;
-                                    Ok(())
+                                    if o.locked == lock {
+                                        Err(("already".to_string(), 0u64, String::new(), String::new()))
+                                    } else {
+                                        o.locked = lock;
+                                        Ok(())
+                                    }
                                 } else {
                                     Err(("not-open".to_string(), 0u64, String::new(), String::new()))
                                 }
@@ -23013,6 +23138,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         Ok(()) => {
                             send_message_line(&mut stream, "285219096", "%depotFile% - unlocking", &[("depotFile", &depot)])?;
+                        }
+                        Err((kind, ..)) if kind == "already" => {
+                            let (code, text) = match lock {
+                                true => ("285219093", "%depotFile% - already locked"),
+                                false => ("285219097", "%depotFile% - already unlocked"),
+                            };
+                            send_message_line(&mut stream, code, text, &[("depotFile", &depot)])?;
                         }
                         Err((kind, open_epoch, _owner, _other_client)) if kind == "stale-epoch" => {
                             send_message_line(
@@ -23276,7 +23408,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("perms", filetype_download_perms(&source.head_type))
                                 .put("fileType", source.head_type.as_str())
                                 .put("mtime", source.head_mod_time.to_string())
-                                .put("type", "000")
+                                .put("type", wire_file_type(&source.head_type))
                                 .put("serverSize", size.as_str())
                                 .put("fileSize", size.as_str())
                                 .put("digest", digest.as_str())
@@ -29465,8 +29597,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // has already decided the type.
                 if let Some(path) = msg.get_str("path") {
                     if auto_adds.remove(path) {
-                        if let Some(kind) = msg.get_str("fileType") {
-                            if let Ok(kind) = validate_filetype(kind) {
+                        // Other programs say it in `type`.
+                        if let Some(kind) = msg.get_str("fileType").or_else(|| msg.get_str("type")) {
+                            let base = kind.split('+').next().unwrap_or_default();
+                            if let Ok(kind) = validate_filetype(kind).or_else(|_| validate_filetype(base)) {
                                 let mut st = state.write_ok();
                                 let key = open_key(&client, path);
                                 if let Some(opened) = st.opened.get_mut(&key) {
@@ -29757,7 +29891,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let had = had.unwrap_or(0);
                             synced_digest(state, root, &rec, &of.depot_file, had, wire_charset)
                         });
-                        send_copy_check(&mut stream, "submit", &of.local_file, &digest)?;
+                        send_copy_check(&mut stream, "submit", &of.local_file, &of.file_type, &digest)?;
                         deleted.insert(of.local_file.clone(), None);
                         files.push((of.depot_file.clone(), of.local_file.clone()));
                         continue;
@@ -29769,7 +29903,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let workrec = make_work_rec(&client, &user, &of.local_file, &of.depot_file);
                     let mut sf = Message::new();
                     sf.put("path", of.local_file.as_str())
-                        .put("type", "000")
+                        .put("type", wire_file_type(&of.file_type))
                         .put("perms", "ro")
                         .put("func2", token.as_str())
                         .put("handle", "submit")
@@ -31190,7 +31324,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         // Transfer framing only advances spools; it does not mutate State.
         "lbr-WriteFile" | "dm-LbrOpen" | "dm-ShelveOpen" | "dm-AbortCommand"
         | "dm-ForsakeFile" | "lbr-ForsakeFile" | "dm-ReleaseFile" | "dm-OpenFile"
-        | "dm-MoveFile"
+        | "dm-MoveFile" | "server-OpenAdds"
         | "dm-TookFile" => true,
         "user-info" | "user-discover" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
         | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
@@ -31463,6 +31597,42 @@ fn start_scan(
 }
 
 /// Ask the client to enumerate untracked files under the workspace.
+/// Ask the client for the files under `dir` that `pattern` names.
+fn send_folder_listing(
+    stream: &mut impl Write,
+    fseq: &mut u32,
+    dir: &str,
+    pattern: &str,
+) -> std::io::Result<()> {
+    let mut ask = Message::new();
+    ask.put("func2", new_token())
+        .put("traverse", "1")
+        .put("sendFileSize", "")
+        .put("dir", dir)
+        .put("handle", "add")
+        .put("confirm", "server-OpenAdds")
+        .put("mapTable0", pattern)
+        .put("func", "client-ReconcileAdd");
+    send(stream, &ask)?;
+    *fseq += 1;
+    let mut flush = Message::new();
+    flush.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+    send(stream, &flush)
+}
+
+/// Refuse to add a file whose name reads as a pattern or a revision.
+fn refuse_wildcards(stream: &mut impl Write, name: &str) -> std::io::Result<()> {
+    let mut refusal = Message::new();
+    refusal
+        .put("code0", "805378130")
+        .put("fmt0", "File names with [@#%*] in them can't be added.")
+        .put("code1", "822156185")
+        .put("fmt1", "The name '%filename%' has one of [@#%*] in it.")
+        .put("filename", name)
+        .put("func", "client-Message");
+    send(stream, &refusal)
+}
+
 fn send_reconcile_adds(
     stream: &mut impl Write,
     fseq: &mut u32,
@@ -34368,6 +34538,26 @@ fn listing_operands(msg: &Message, value_flags: &[&str]) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+fn is_pattern(operand: &str) -> bool {
+    operand.contains("...") || operand.contains('*')
+}
+
+/// The depot files `operand` names that the workspace has or has open.
+fn held_by_operand(st: &State, client: &str, cwd: &str, operand: &str) -> Vec<String> {
+    let pattern = depot_for(cwd, operand);
+    let prefix = have_key(client, "");
+    let synced = st.have.iter().filter_map(|(key, _)| {
+        let depot = key.strip_prefix(&prefix)?;
+        (st.have_rev.get(key) != Some(&0)).then_some(depot)
+    });
+    let open = st.opened.values().filter(|open| open.client == client);
+    let named: BTreeSet<&str> = synced
+        .chain(open.map(|open| open.depot_file.as_str()))
+        .filter(|depot| depot_matches(&pattern, depot) && VIEW_CTX.with(|v| v.borrow().in_view(depot)))
+        .collect();
+    named.into_iter().map(str::to_string).collect()
 }
 
 /// This client's open files named by `operands` (all of them when there are
@@ -37581,10 +37771,23 @@ fn diff_side(
     })
 }
 
-/// Numeric wire filetype used by client-OpenFile: reference p4d sends 001 for
-/// text and 101 for binary. Unknown kinds fall back to text.
-fn wire_file_type(_kind: &str) -> &'static str {
-    "000"
+/// How another program must treat the bytes of a file: the first digit tells
+/// text, binary, executable and link apart. Our clients read `fileType`.
+fn wire_file_type(kind: &str) -> &'static str {
+    if !FOREIGN.get() {
+        return "000";
+    }
+    let (base, modifiers) = filetype_parts(kind);
+    let executable = modifiers.contains('x');
+    match base.as_str() {
+        "symlink" => "400",
+        // ponytail: bodies are kept as sent, so wide text travels as binary.
+        // Convert it to UTF-8 here once the server stores it that way.
+        "text" | "unicode" | "utf8" | "" if executable => "200",
+        "text" | "unicode" | "utf8" | "" => "000",
+        _ if executable => "300",
+        _ => "100",
+    }
 }
 
 const TRANSFER_CHUNK: usize = 64 * 1024;
@@ -44738,6 +44941,9 @@ mod stream_creation_tests {
         let (root, state, ws) = case_workspace("foreign");
         for name in ["a", "b", "c"] {
             seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+            let key = have_key("wsa", &format!("//depot/{name}"));
+            state.write_ok().have.insert(key.clone(), format!("{ws}/{name}"));
+            state.write_ok().have_rev.insert(key, 1);
         }
         // Answers the flushes only: the client did none of what it was told.
         let refuse = |func: &str, args: &[&str]| {
@@ -44794,6 +45000,86 @@ mod stream_creation_tests {
             assert_eq!(st.changes[&change].status, "pending");
             assert_eq!(st.files["//depot/a"].head_rev, 1);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Folders name what the workspace has; types and unchanged files are the
+    /// client's to report.
+    #[test]
+    fn another_program_opens_folders_and_reports_types() {
+        let _env = crate::metadata_read_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, state, ws) = case_workspace("foreign-folders");
+        for name in ["q/a", "q/s/b", "z/c", "q/unsynced"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+        }
+        {
+            let mut st = state.write_ok();
+            for name in ["q/a", "q/s/b", "z/c"] {
+                let key = have_key("wsa", &format!("//depot/{name}"));
+                st.have.insert(key.clone(), format!("{ws}/{name}"));
+                st.have_rev.insert(key, 1);
+            }
+        }
+        let ask = |func: &str, args: &[&str]| {
+            let mut ask = cwd_args(func, &ws, args);
+            ask.put("prog", "p4");
+            ask
+        };
+        let answer = |func: &str, fields: &[(&str, &str)]| {
+            let mut answer = cwd_args(func, &ws, &[]);
+            for (key, value) in fields {
+                answer.put(*key, *value);
+            }
+            answer
+        };
+        let open = || {
+            let st = state.read_ok();
+            let mut open: Vec<_> =
+                st.opened.values().map(|o| format!("{} {} {}", o.action, o.depot_file, o.file_type)).collect();
+            open.sort();
+            open
+        };
+        let ends = |frames: &[Message]| frames.iter().filter(|f| f.func() == Some("release")).count();
+
+        run(&root, &state, &[ask("user-edit", &["q/..."])]);
+        assert_eq!(open(), ["edit //depot/q/a text", "edit //depot/q/s/b text"]);
+        let frames = run(&root, &state, &[ask("user-delete", &["none/..."])]);
+        assert_eq!((open().len(), ends(&frames)), (2, 1));
+
+        // Only the copy the client calls unchanged is reverted; a preview keeps it.
+        let (a, b) = (format!("{ws}/q/a"), format!("{ws}/q/s/b"));
+        let replies = [
+            answer("server-ReleaseFile", &[("path", &a), ("status", "same")]),
+            answer("server-ReleaseFile", &[("path", &b), ("status", "exists")]),
+        ];
+        let revert = |args: &[&str]| {
+            let mut frames = vec![ask("user-revert", args)];
+            frames.extend(replies.iter().cloned());
+            if !args.contains(&"-n") {
+                frames.push(answer("dm-ReleaseFile", &[]));
+            }
+            run(&root, &state, &frames)
+        };
+        let frames = revert(&["-a", "-n"]);
+        assert_eq!((open().len(), ends(&frames)), (2, 1), "{frames:?}");
+        let frames = revert(&["-a"]);
+        assert_eq!((open(), ends(&frames)), (vec!["edit //depot/q/s/b text".to_string()], 1), "{frames:?}");
+        state.write_ok().opened.clear();
+
+        // An added folder is what the client lists there, and nothing beside it.
+        let (new, link) = (format!("{ws}/n/new"), format!("{ws}/n/link"));
+        let frames = run(
+            &root,
+            &state,
+            &[
+                ask("user-add", &["n/..."]),
+                answer("server-OpenAdds", &[("file0", &link), ("file1", &new), ("file2", &format!("{ws}/other"))]),
+                answer("dm-OpenFile", &[("path", &link), ("type", "symlink")]),
+                answer("dm-OpenFile", &[("path", &new), ("type", "binary+x")]),
+            ],
+        );
+        assert_eq!(open(), ["add //depot/n/link symlink", "add //depot/n/new binary+x"]);
+        assert_eq!(ends(&frames), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
