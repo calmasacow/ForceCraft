@@ -11,6 +11,8 @@ pub mod depot;
 pub mod dvcs;
 pub mod dvcs_client;
 pub mod file_status;
+#[path = "../../shared/linediff.rs"]
+pub mod linediff;
 pub mod mangle;
 pub mod net;
 pub mod output;

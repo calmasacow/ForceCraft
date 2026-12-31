@@ -7,6 +7,7 @@ use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::charset::{Charset, CharsetError, Encoder};
 use forcecraft::dvcs_transfer;
+use forcecraft::linediff;
 use forcecraft::merge::{merge, MergeStats};
 use forcecraft::protocol::{decode, encode, Message};
 use rusqlite::Connection;
@@ -22447,85 +22448,78 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-diff2" => {
-                let args = msg.args();
-                let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let (typed_p1, want1) = split_rev(&f1);
-                let (typed_p2, want2) = split_rev(&f2);
-                let p1 = {
-                    let st = state.read_ok();
-                    stored_key(&st.files, typed_p1).unwrap_or_else(|| typed_p1.to_string())
-                };
-                let p2 = {
-                    let st = state.read_ok();
-                    stored_key(&st.files, typed_p2).unwrap_or_else(|| typed_p2.to_string())
-                };
-                let p1 = p1.as_str();
-                let p2 = p2.as_str();
-                let allowed = {
-                    let st = state.read_ok();
-                    has_read_access(&st, &user, p1) && has_read_access(&st, &user, p2)
-                };
-                if !allowed {
-                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &f1)])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let allowed = ["-u", "-du", "-dn", "-q"];
+                if reject_admin_option(&mut stream, "diff2", &args, &allowed, false)? {
                     send_release(&mut stream)?;
                     continue;
                 }
-                let stored = if metadata_store_reads() {
-                    store_exact_file(root, p1).zip(store_exact_file(root, p2))
-                } else {
-                    None
-                };
-                let (rec1, rec2) = match stored {
-                    Some((rec1, rec2)) => (rec1, rec2),
-                    None => {
-                        ensure_snapshot_files(state, root);
-                        if want1.is_some() || want2.is_some() {
-                            hydrate_histories(state, root, &[p1.to_string(), p2.to_string()]);
-                        }
-                        let files = { state.read_ok().files.clone_inner() };
-                        (files.get(p1).cloned(), files.get(p2).cloned())
-                    }
-                };
-                let (c1, r1) = revision_content(rec1.as_ref(), want1, root);
-                let (c2, r2) = revision_content(rec2.as_ref(), want2, root);
-                let (Some(c1), Some(c2)) = (c1, c2) else {
-                    send_output_text(&mut stream, "Binary file - no diff.\n")?;
+                let has = |flag: &str| args.iter().any(|arg| arg == flag);
+                let (unified, quiet) = (has("-u") || has("-du"), has("-q"));
+                let specs: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+                let [left, right] = specs[..] else {
+                    send_message_line(
+                        &mut stream,
+                        "301998053",
+                        "diff2 compares two files; give it exactly two.",
+                        &[],
+                    )?;
                     send_release(&mut stream)?;
                     continue;
                 };
-                let rev1 = format!("#{}", r1);
-                let rev2 = format!("#{}", r2);
-                send_message_line(
-                    &mut stream,
-                    "369105118",
-                    "==== %depotFile%%depotRev% (%type%) - %depotFile2%%depotRev2% (%type2%) ==== content",
-                    &[
-                        ("depotFile", p1),
-                        ("depotRev", &rev1),
-                        ("type", "text"),
-                        ("depotFile2", p2),
-                        ("depotRev2", &rev2),
-                        ("type2", "text"),
-                    ],
-                )?;
-                let diff = simple_diff(&c1, &c2);
-                if wire_charset.is_utf8() {
-                    send_output_text(&mut stream, &diff)?;
-                } else {
-                    match wire_charset.encode_utf8(diff.as_bytes()) {
-                        Ok(encoded) => send_output_text_bytes(&mut stream, &encoded)?,
-                        Err(error) => {
-                            let error = error.to_string();
-                            send_message_line(
-                                &mut stream,
-                                "822220069",
-                                "%message%",
-                                &[("message", &error)],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
+                let left = diff_side(state, root, &user, &client, &cwd, left);
+                let right = diff_side(state, root, &user, &client, &cwd, right);
+                let (left, right) = match (left, right) {
+                    (Ok(left), Ok(right)) => (left, right),
+                    (Err((code, fmt, spec)), _) | (_, Err((code, fmt, spec))) => {
+                        send_message_line(&mut stream, code, fmt, &[("path", &spec)])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                };
+                // Old records may come without a digest.
+                let equal = !left.digest.is_empty() && left.digest == right.digest;
+                let same = equal && left.kind == right.kind;
+                if !(same && quiet) {
+                    send_message_line(
+                        &mut stream,
+                        "369105118",
+                        if same {
+                            "==== %depotFile%%depotRev% (%type%) - %depotFile2%%depotRev2% (%type2%) ==== identical"
+                        } else {
+                            "==== %depotFile%%depotRev% (%type%) - %depotFile2%%depotRev2% (%type2%) ==== content"
+                        },
+                        &[
+                            ("depotFile", &left.path),
+                            ("depotRev", &left.rev),
+                            ("type", &left.kind),
+                            ("depotFile2", &right.path),
+                            ("depotRev2", &right.rev),
+                            ("type2", &right.kind),
+                        ],
+                    )?;
+                }
+                if equal {
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let diff = match (&left.text, &right.text) {
+                    (Some(old), Some(new)) => linediff::diff_text(old, new, unified),
+                    _ => "Binary file - no diff.\n".to_string(),
+                };
+                match wire_charset.encode_utf8(diff.as_bytes()) {
+                    _ if wire_charset.is_utf8() => send_output_text(&mut stream, &diff)?,
+                    Ok(encoded) => send_output_text_bytes(&mut stream, &encoded)?,
+                    Err(error) => {
+                        let error = error.to_string();
+                        let fields = [("message", error.as_str())];
+                        send_message_line(&mut stream, "822220069", "%message%", &fields)?;
+                        send_release(&mut stream)?;
+                        continue 'session;
                     }
                 }
                 send_output_text(&mut stream, "")?;
@@ -33748,7 +33742,7 @@ fn md5_hex(data: &[u8]) -> String {
 fn diff_summary_counts(a: &str, b: &str) -> (usize, usize, usize, usize, usize, usize, usize) {
     let la: Vec<&str> = a.lines().collect();
     let lb: Vec<&str> = b.lines().collect();
-    let ops = diff_ops(&la, &lb);
+    let ops = linediff::script(&la, &lb);
     let (mut add_chunks, mut add_lines) = (0, 0);
     let (mut del_chunks, mut del_lines) = (0, 0);
     let (mut chg_chunks, mut chg_old, mut chg_new) = (0, 0, 0);
@@ -33784,140 +33778,6 @@ fn diff_summary_counts(a: &str, b: &str) -> (usize, usize, usize, usize, usize, 
         }
     }
     (add_chunks, add_lines, del_chunks, del_lines, chg_chunks, chg_old, chg_new)
-}
-
-/// Compute a line-level edit script via LCS (bounded for very large files).
-fn diff_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
-    let n = a.len();
-    let m = b.len();
-    if n.saturating_mul(m) > 4_000_000 {
-        let mut ops = Vec::new();
-        for l in a {
-            ops.push(('-', *l));
-        }
-        for l in b {
-            ops.push(('+', *l));
-        }
-        return ops;
-    }
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            ops.push((' ', a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            ops.push(('-', a[i]));
-            i += 1;
-        } else {
-            ops.push(('+', b[j]));
-            j += 1;
-        }
-    }
-    while i < n {
-        ops.push(('-', a[i]));
-        i += 1;
-    }
-    while j < m {
-        ops.push(('+', b[j]));
-        j += 1;
-    }
-    ops
-}
-
-/// Produce a unified diff with three lines of context.
-fn unified_diff(a: &str, b: &str) -> String {
-    let la: Vec<&str> = a.lines().collect();
-    let lb: Vec<&str> = b.lines().collect();
-    let ops = diff_ops(&la, &lb);
-    if ops.iter().all(|(t, _)| *t == ' ') {
-        return String::new();
-    }
-    let context = 3usize;
-    let mut out = String::new();
-    let mut k = 0;
-    while k < ops.len() {
-        if ops[k].0 == ' ' {
-            k += 1;
-            continue;
-        }
-        let start = k.saturating_sub(context);
-        let mut end = k;
-        // Extend the hunk across nearby changes.
-        while end < ops.len() {
-            if ops[end].0 != ' ' {
-                end += 1;
-            } else {
-                let mut run = 0;
-                while end + run < ops.len() && ops[end + run].0 == ' ' {
-                    run += 1;
-                }
-                if run > context * 2 && end + run < ops.len() {
-                    break;
-                }
-                end += run;
-            }
-        }
-        let stop = (end + context).min(ops.len());
-        // Count old/new lines before the hunk.
-        let old_before = ops[..start].iter().filter(|(t, _)| *t != '+').count();
-        let new_before = ops[..start].iter().filter(|(t, _)| *t != '-').count();
-        let old_count = ops[start..stop].iter().filter(|(t, _)| *t != '+').count();
-        let new_count = ops[start..stop].iter().filter(|(t, _)| *t != '-').count();
-        out.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            old_before + 1,
-            old_count,
-            new_before + 1,
-            new_count
-        ));
-        for (t, line) in &ops[start..stop] {
-            out.push(*t);
-            out.push_str(line);
-            out.push('\n');
-        }
-        k = stop;
-    }
-    out
-}
-
-/// A naive line-by-line diff in the "normal diff" format.
-fn simple_diff(a: &str, b: &str) -> String {
-    let la: Vec<&str> = a.lines().collect();
-    let lb: Vec<&str> = b.lines().collect();
-    let mut out = String::new();
-    let n = la.len().max(lb.len());
-    for i in 0..n {
-        let x = la.get(i).copied();
-        let y = lb.get(i).copied();
-        if x == y {
-            continue;
-        }
-        match (x, y) {
-            (Some(x), Some(y)) => {
-                out.push_str(&format!("{}c{}\n< {}\n---\n> {}\n", i + 1, i + 1, x, y));
-            }
-            (Some(x), None) => {
-                out.push_str(&format!("{}d{}\n< {}\n", i + 1, i, x));
-            }
-            (None, Some(y)) => {
-                out.push_str(&format!("{}a{}\n> {}\n", i, i + 1, y));
-            }
-            (None, None) => {}
-        }
-    }
-    out
 }
 
 /// Current unix timestamp in seconds.
@@ -36629,7 +36489,7 @@ fn send_describe(
                 ),
             )?;
         } else if show_diff {
-            let diff = unified_diff(&old, &new);
+            let diff = linediff::diff_text(&old, &new, true);
             if charset.is_utf8() {
                 send_output_text(stream, &diff)?;
             } else {
@@ -36732,42 +36592,79 @@ fn sync_pattern_matches(pattern: &str, depot: &str, allow_basename: bool) -> boo
         || (allow_basename && basename_eq(pattern, depot))
 }
 
-/// Text and revision number for one `diff2` operand. A requested revision that
-/// is absent from the history keeps the existing head-revision fallback; a
-/// missing file contributes an empty side and revision zero.
-fn revision_content(
-    record: Option<&FileRecord>,
-    want: Option<u32>,
+/// One side of a `diff2`.
+struct DiffSide {
+    path: String,
+    /// Such as `#3`.
+    rev: String,
+    kind: String,
+    digest: String,
+    /// `None` if it is binary or too large to compare.
+    text: Option<String>,
+}
+
+/// Finds the revision that `spec` names. The error is a message code, its text
+/// and the operand.
+fn diff_side(
+    state: &Arc<RwLock<State>>,
     root: &str,
-) -> (Option<String>, u32) {
-    let Some(record) = record else {
-        return (Some(String::new()), 0);
+    user: &str,
+    client: &str,
+    cwd: &str,
+    spec: &str,
+) -> Result<DiffSide, (&'static str, &'static str, String)> {
+    let no_file = || ("822220069", "%path% - no such file(s).", spec.to_string());
+    let no_rev = || ("822220069", "%path% - no file(s) at that revision.", spec.to_string());
+    let (typed, want) = split_sync_rev(spec);
+    if typed.is_empty() {
+        return Err(no_file());
+    }
+    let path = depot_for(cwd, typed);
+    let path = stored_key(&state.read_ok().files, &path).unwrap_or(path);
+    if !has_read_access(&state.read_ok(), user, &path) {
+        return Err(no_file());
+    }
+    let stored = if metadata_store_reads() {
+        store_exact_file(root, &path)
+    } else {
+        None
     };
-    let (content, size, id, rev) =
-        match want.and_then(|w| record.revisions.iter().find(|revision| revision.rev == w)) {
-            Some(revision) => (
-                &revision.content,
-                revision.content_size,
-                &revision.content_id,
-                revision.rev,
-            ),
-            None => (
-                &record.content,
-                record.content_size,
-                &record.content_id,
-                record.head_rev,
-            ),
-        };
-    (
-        load_text_content(
-            root,
-            content,
-            size,
-            id,
-            record.head_type.starts_with("binary"),
-        ),
-        rev,
-    )
+    let record = match stored {
+        Some(record) => record,
+        None => {
+            ensure_snapshot_files(state, root);
+            hydrate_histories(state, root, std::slice::from_ref(&path));
+            state.read_ok().files.get(&path).cloned()
+        }
+    };
+    let record = record.ok_or_else(no_file)?;
+    let number = match want {
+        SyncRev::Head => record.head_rev,
+        SyncRev::Number(number) => number,
+        SyncRev::Have => {
+            let key = have_key(client, &path);
+            let have = state.read_ok().have_rev.get(&key).copied();
+            have.ok_or_else(no_rev)?
+        }
+    };
+    let past = record.revisions.iter().find(|revision| revision.rev == number);
+    let (content, size, id, digest) = match past {
+        Some(past) => (&past.content, past.content_size, &past.content_id, &past.content_digest),
+        None if number == record.head_rev => {
+            (&record.content, record.content_size, &record.content_id, &record.content_digest)
+        }
+        None => return Err(no_rev()),
+    };
+    let binary = record.head_type.starts_with("binary");
+    let text = load_text_content(root, content, size, id, binary)
+        .filter(|text| !binary && !text.contains('\0'));
+    Ok(DiffSide {
+        rev: format!("#{number}"),
+        kind: record.head_type.clone(),
+        digest: stored_size_digest(content, size, digest).1,
+        text,
+        path,
+    })
 }
 
 /// Numeric wire filetype used by client-OpenFile: reference p4d sends 001 for
@@ -38160,7 +38057,7 @@ fn send_annotate(
         if attribution.is_empty() {
             attribution = vec![revision.rev; lines.len()];
         } else {
-            let matched = lcs_line_matches(&previous, &lines);
+            let matched = linediff::matches(&previous, &lines);
             let mut next = vec![revision.rev; lines.len()];
             for (old_index, new_index) in matched {
                 next[new_index] = attribution[old_index];
@@ -38202,46 +38099,6 @@ fn send_annotate(
         }
     }
     Ok(())
-}
-
-/// Longest-common-subsequence alignment used by `annotate` to keep the
-/// last-change revision for unchanged lines.
-fn lcs_line_matches(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
-    let n = old.len();
-    let m = new.len();
-    if n == 0 || m == 0 {
-        return Vec::new();
-    }
-    if n.saturating_mul(m) > 4_000_000 {
-        return (0..n.min(m))
-            .filter(|index| old[*index] == new[*index])
-            .map(|index| (index, index))
-            .collect();
-    }
-    let mut table = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i][j] = if old[i] == new[j] {
-                table[i + 1][j + 1] + 1
-            } else {
-                table[i + 1][j].max(table[i][j + 1])
-            };
-        }
-    }
-    let mut pairs = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if old[i] == new[j] {
-            pairs.push((i, j));
-            i += 1;
-            j += 1;
-        } else if table[i + 1][j] >= table[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    pairs
 }
 
 fn filetype_is_exclusive(kind: &str) -> bool {
@@ -45170,6 +45027,38 @@ mod stream_creation_tests {
     }
 
     #[test]
+    fn diff2_compares_two_revisions_and_refuses_what_it_does_not_know() {
+        let (root, state, _) = case_workspace("diff2");
+        seed_source_file(&root, &state, "//depot/a", b"1\n2\n3\n", "add");
+        seed_source_file(&root, &state, "//depot/b", b"1\n3\n4", "add");
+        seed_source_file(&root, &state, "//depot/same", b"1\n2\n3\n", "add");
+        let ask = |args: &[&str]| run(&root, &state, &[with_args("user-diff2", args)]);
+        let shows = |args: &[&str], text: &str| {
+            let frames = ask(args);
+            assert!(has_field(&frames, "data", text), "{args:?} {frames:#?}");
+        };
+        shows(&["//depot/a", "//depot/b#1"], "2d1\n< 2\n3a3\n> 4");
+        shows(
+            &["-du", "//depot/a", "//depot/b"],
+            "@@ -1,3 +1,3 @@\n 1\n-2\n 3\n+4\n\\ No newline at end of file\n",
+        );
+        let same = ask(&["//depot/a", "//depot/same"]);
+        assert!(has_fmt(&same, "==== identical"), "{same:#?}");
+        let quiet = ask(&["-q", "//depot/a", "//depot/same"]);
+        assert!(!has_fmt(&quiet, "===="), "{quiet:#?}");
+        for (args, said) in [
+            (&["-dw", "//depot/a", "//depot/b"][..], "unknown option"),
+            (&["//depot/a"], "exactly two"),
+            (&["//depot/a#9", "//depot/b"], "at that revision"),
+            (&["//depot/a", "//depot/none"], "no such file"),
+        ] {
+            let frames = ask(args);
+            assert!(has_fmt(&frames, said) && !has_fmt(&frames, "===="), "{args:?} {frames:#?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn case_mode_repo_and_server_specs_resolve_mixed_case_names() {
         let (root, state, _workspace_s) = case_workspace("case-admin-specs");
         let repo_spec = "Repo:\t//depot/Project/Repo\n\nOwner:\talice\n\nDescription:\n\tfixture\n\nDefaultBranch:\tmain\n\nOptions:\tlfs\n";
@@ -50394,7 +50283,7 @@ mod security_tests {
             "c".to_string(),
             "d".to_string(),
         ];
-        assert_eq!(lcs_line_matches(&old, &new), vec![(0, 0), (2, 2)]);
+        assert_eq!(linediff::matches(&old, &new), vec![(0, 0), (2, 2)]);
     }
 
     #[test]
@@ -54075,29 +53964,21 @@ mod metadata_read_tests {
         assert!(annotate_text.contains("2: two"));
         assert!(!annotate_text.contains("1: one"), "changed line keeps its last revision");
 
-        // `diff2` revision operands: the store history selects the same body
-        // and revision number as the snapshot, and a missing revision keeps the
-        // head fallback.
-        let snapshot_record = {
-            let st = state.read_ok();
-            st.files.get("//depot/a.txt").cloned().unwrap()
-        };
-        let stored_record = store_exact_file(&root_s, "//depot/a.txt")
-            .expect("store answers an exact path")
-            .expect("row exists");
-        for want in [Some(1), Some(2), Some(99), None] {
-            let (snapshot_text, snapshot_rev) =
-                revision_content(Some(&snapshot_record), want, &root_s);
-            let (stored_text, stored_rev) = revision_content(Some(&stored_record), want, &root_s);
-            assert_eq!(snapshot_rev, stored_rev);
-            assert_eq!(snapshot_text, stored_text);
+        // `diff2` finds the same revisions in the snapshot; that the store has the
+        // same history is checked above.
+        let side = |spec: &str| diff_side(&state, &root_s, "alice", "ws", "/ws", spec);
+        for (spec, rev, text) in [
+            ("//depot/a.txt#1", "#1", "one\n"),
+            ("//depot/a.txt#2", "#2", "two\n"),
+            ("//depot/a.txt#head", "#2", "two\n"),
+            ("//depot/a.txt", "#2", "two\n"),
+        ] {
+            let found = side(spec).ok().unwrap();
+            assert_eq!((&*found.rev, found.text.as_deref()), (rev, Some(text)), "{spec}");
         }
-        let (text, rev) = revision_content(Some(&stored_record), Some(1), &root_s);
-        assert_eq!(rev, 1);
-        assert_eq!(text.as_deref(), Some("one\n"));
-        let (text, rev) = revision_content(Some(&stored_record), None, &root_s);
-        assert_eq!(rev, 2);
-        assert_eq!(text.as_deref(), Some("two\n"));
+        for spec in ["//depot/a.txt#99", "//depot/a.txt#0", "//depot/a.txt#have", "//depot/none", ""] {
+            assert!(side(spec).is_err(), "{spec}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

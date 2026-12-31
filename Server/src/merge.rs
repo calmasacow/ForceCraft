@@ -11,13 +11,11 @@
 //! - two changes that touch the same base lines conflict and produce standard
 //!   conflict markers rather than guessing,
 //! - adjacent but non-overlapping edits from the two sides both apply,
-//! - very large diffs fall back to a single whole-middle replacement (safe,
-//!   less helpful) instead of allocating an unbounded LCS table.
+//! - parts of a long input in which no equal lines can be found within bounds
+//!   count as one replacement (safe, less helpful).
 
 /// Refuse to diff/merge beyond this many lines per input.
 pub const MAX_MERGE_LINES: usize = 200_000;
-/// Largest LCS table (cells) before falling back to a coarse replacement.
-const MAX_DP_CELLS: usize = 4_000_000;
 
 /// Counts used by the reference `resolve -as` output:
 /// `Diff chunks: N yours + N theirs + N both + N conflicting`.
@@ -313,43 +311,8 @@ fn diff_changes(base: &[Vec<u8>], variant: &[Vec<u8>]) -> Vec<Change> {
             lines: Vec::new(),
         }];
     }
-    if base_mid.len().saturating_mul(variant_mid.len()) > MAX_DP_CELLS {
-        // Too large for an exact LCS table; a whole-middle replacement is
-        // safe (it may conflict more often, but never merges the wrong lines).
-        return vec![Change {
-            start: prefix,
-            end: base.len() - suffix,
-            lines: variant_mid.to_vec(),
-        }];
-    }
-
-    let rows = base_mid.len();
-    let columns = variant_mid.len();
-    let stride = columns + 1;
-    let mut table = vec![0u32; (rows + 1) * stride];
-    for row in (0..rows).rev() {
-        for column in (0..columns).rev() {
-            table[row * stride + column] = if base_mid[row] == variant_mid[column] {
-                table[(row + 1) * stride + column + 1] + 1
-            } else {
-                table[(row + 1) * stride + column].max(table[row * stride + column + 1])
-            };
-        }
-    }
-
-    let mut matches: Vec<(usize, usize)> = Vec::new();
-    let (mut row, mut column) = (0usize, 0usize);
-    while row < rows && column < columns {
-        if base_mid[row] == variant_mid[column] {
-            matches.push((row, column));
-            row += 1;
-            column += 1;
-        } else if table[(row + 1) * stride + column] >= table[row * stride + column + 1] {
-            row += 1;
-        } else {
-            column += 1;
-        }
-    }
+    let (rows, columns) = (base_mid.len(), variant_mid.len());
+    let mut matches = crate::linediff::matches(base_mid, variant_mid);
     matches.push((rows, columns));
 
     let mut changes = Vec::new();
@@ -469,6 +432,32 @@ mod tests {
         assert!(merged.contains("T\n"));
         assert!(merged.contains(">>>>>>> theirs\n"));
         assert_eq!(stats.conflicting, 1);
+    }
+
+    #[test]
+    fn distant_edits_of_a_long_file_do_not_conflict() {
+        let text = |skip: usize, change: usize| -> String {
+            (0..20_000)
+                .filter(|n| *n != skip)
+                .map(|n| if n == change { "new\n".into() } else { format!("{n}\n") })
+                .collect()
+        };
+        let none = usize::MAX;
+        // Each side has two changes far apart, so trimming the ends is not enough.
+        let base = text(none, none);
+        let yours = text(10, 15_000);
+        let theirs = text(100, 19_000);
+        let (merged, stats, conflict) = run(&base, &yours, &theirs);
+        assert!(!conflict);
+        assert_eq!((stats.yours, stats.theirs), (2, 2));
+        let wanted: String = (0..20_000)
+            .filter(|n| *n != 10 && *n != 100)
+            .map(|n| match n {
+                15_000 | 19_000 => "new\n".into(),
+                n => format!("{n}\n"),
+            })
+            .collect();
+        assert!(merged == wanted);
     }
 
     #[test]

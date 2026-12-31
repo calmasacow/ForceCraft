@@ -16,6 +16,8 @@ pub mod dvcs;
 pub mod dvcs_transfer;
 pub mod ldap;
 pub mod limits;
+#[path = "../../shared/linediff.rs"]
+pub mod linediff;
 pub mod merge;
 pub mod protocol;
 pub mod proxy;

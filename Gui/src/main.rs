@@ -16053,47 +16053,6 @@ fn today_days() -> i64 {
         .unwrap_or(0)
 }
 
-/// Same line alignment used by the server's annotate command. The fallback
-/// positional match keeps very large revisions bounded instead of allocating a
-/// quadratic table.
-fn tlv_line_matches(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
-    let n = old.len();
-    let m = new.len();
-    if n == 0 || m == 0 {
-        return Vec::new();
-    }
-    if n.saturating_mul(m) > 4_000_000 {
-        return (0..n.min(m))
-            .filter(|index| old[*index] == new[*index])
-            .map(|index| (index, index))
-            .collect();
-    }
-    let mut table = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i][j] = if old[i] == new[j] {
-                table[i + 1][j + 1] + 1
-            } else {
-                table[i + 1][j].max(table[i][j + 1])
-            };
-        }
-    }
-    let mut pairs = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if old[i] == new[j] {
-            pairs.push((i, j));
-            i += 1;
-            j += 1;
-        } else if table[i + 1][j] >= table[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    pairs
-}
-
 fn tlv_user_palette() -> [Color32; 8] {
     [
         Color32::from_rgb(0x7F, 0xC8, 0xD8),
@@ -62097,7 +62056,7 @@ impl App {
         let attribution = if let Some((_, previous)) =
             self.tlv.contents.range(..rev).next_back()
         {
-            let matches = tlv_line_matches(&previous.lines, &lines);
+            let matches = forcecraft_client::linediff::matches(&previous.lines, &lines);
             let mut attribution = vec![rev; lines.len()];
             for (old_index, new_index) in matches {
                 if let (Some(value), Some(slot)) = (

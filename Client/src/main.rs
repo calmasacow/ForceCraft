@@ -3921,8 +3921,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "diff2",
         summary: "compare two depot revisions",
-        usage: "diff2 FROM[#REV] TO[#REV]",
-        detail: "Compares two depot paths or revisions and prints one text diff. Binary content is reported as not diffable.",
+        usage: "diff2 [-u|-du] [-q] FROM[#REV] TO[#REV]",
+        detail: "Compares two depot paths or revisions and prints one text diff. `-u`/`-du` selects unified output and `-q` says nothing about equal files. Binary content is reported as not diffable.",
     },
     CommandDoc {
         topic: "annotate",
