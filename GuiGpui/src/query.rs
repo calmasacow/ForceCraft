@@ -251,20 +251,34 @@ pub mod tests {
         serve_all(vec![Box::new(reply)])
     }
 
-    /// The same for one session per reply.
+    /// The same for one session per reply. `resolve -n`, asked after a list of
+    /// open files, takes no reply: nothing is to be resolved.
     pub fn serve_all(replies: Vec<Reply>) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let release = |stream: &mut TcpStream| {
+            send(stream, &message(&[("func", "release")]));
+            let _ = decode(stream);
+        };
+        // The next command that is not `resolve -n`.
+        let next = move |listener: &TcpListener| loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            decode(&mut stream).unwrap().unwrap();
+            send(&mut stream, &message(&[("func", "protocol")]));
+            let command = decode(&mut stream).unwrap().unwrap();
+            if command.func() != Some("user-resolve") || command.args() != [b"-n"] {
+                return (command, stream);
+            }
+            release(&mut stream);
+        };
         let server = std::thread::spawn(move || {
             for reply in replies {
-                let (mut stream, _) = listener.accept().unwrap();
-                decode(&mut stream).unwrap().unwrap();
-                send(&mut stream, &message(&[("func", "protocol")]));
-                let command = decode(&mut stream).unwrap().unwrap();
+                let (command, mut stream) = next(&listener);
                 reply(&command, &mut stream);
-                send(&mut stream, &message(&[("func", "release")]));
-                let _ = decode(&mut stream);
+                release(&mut stream);
             }
+            // One can still follow the last reply.
+            std::thread::spawn(move || drop(next(&listener)));
         });
         (port, server)
     }

@@ -2020,13 +2020,13 @@ mod tests {
                 }
             })
         };
-        let shelve = || {
+        let shelve = |args| {
             let said: Said = &[
                 ("285219968", "Shelving files for change 7."),
                 ("285219968", "edit //depot/a#1"),
                 ("285219968", "Change 7 files shelved."),
             ];
-            shelf("user-shelve", &["-c", "7"], said)
+            shelf("user-shelve", args, said)
         };
         let mut replies = open(false, true);
         replies.push(workspace());
@@ -2036,10 +2036,10 @@ mod tests {
         replies.extend(open(false, true));
         replies.push(workspace());
         replies.extend(open(false, true));
-        replies.push(shelve());
+        replies.push(shelve(&["-c", "7"]));
         replies.extend(open(true, true));
         replies.push(workspace());
-        replies.push(shelve());
+        replies.push(shelve(&["-r", "-c", "7"]));
         replies.extend(open(true, true));
         replies.push(workspace());
         replies.push(shelf(
