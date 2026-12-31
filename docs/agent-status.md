@@ -529,8 +529,8 @@ challenge is the token string exactly as sent (ASCII). `daddr` is the `daddr`
 field the client includes in its `crypto` request (the address it connected
 to), not `serverAddress`; the two can differ behind a proxy.
 
-`fcc`'s historical `MD5(ticket + ":" + challenge)` is still accepted. It has no
-address-binding stage because `fcc` does not send `daddr` here.
+`fcc` answers with the bound form since fork #126. Its older
+`MD5(ticket + ":" + challenge)` is still accepted from older clients.
 
 ### Evidence
 

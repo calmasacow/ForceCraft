@@ -815,7 +815,7 @@ fn session_secrets_cross_the_tunnel_and_stay_out_of_the_handshake() {
         crypto.put("token", CHALLENGE).put("func", "client-Crypto");
         send(&mut stream, &crypto)?;
         let answer = recv(&mut stream)?;
-        let expected = ticket_response(TICKET, CHALLENGE);
+        let expected = ticket_response(TICKET, CHALLENGE, &server_key);
         if answer.func() != Some("crypto") || answer.get_str("token") != Some(expected.as_str()) {
             return Err("ticket response did not match the stored ticket".to_string());
         }

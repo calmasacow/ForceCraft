@@ -826,30 +826,19 @@ fn a_dropped_peer_stays_a_transport_failure_with_a_live_token() {
 
 #[test]
 fn a_closed_handshake_stays_a_transport_failure_with_a_live_token() {
+    // The greeting is answered together with the first command, so the command
+    // is what fails.
     let scratch = Scratch::new("handshake");
-    let expected = "server closed the connection during the handshake";
-
-    let report_peer = spawn(scratch.path(), "user-info", &[], Script::DropAfterGreeting);
-    let report_cfg = config(report_peer.port, scratch.path());
-    let report_token = CancelToken::new();
-    let report = within(move || {
+    let peer = spawn(scratch.path(), "user-info", &[], Script::DropAfterGreeting);
+    let cfg = config(peer.port, scratch.path());
+    let result = within(move || {
         let mut ui = Capture::default();
-        Session::open_with_cancel_report(&report_cfg, &mut ui, Some(report_token)).map(|_| ())
+        Session::open_with_cancel_report(&cfg, &mut ui, Some(CancelToken::new()))
+            .and_then(|session| session.run_cancellable("user-info", &[]))
+            .map(|_| ())
     });
-    report_peer.finish();
-    let failure = must_err(report, "a closed handshake fails open");
-    assert_eq!(transport_message(failure), expected);
-
-    let run_peer = spawn(scratch.path(), "user-info", &[], Script::DropAfterGreeting);
-    let run_cfg = config(run_peer.port, scratch.path());
-    let run_token = CancelToken::new();
-    let run = within(move || {
-        let mut ui = Capture::default();
-        Session::open_with_cancel(&run_cfg, &mut ui, Some(run_token)).map(|_| ())
-    });
-    run_peer.finish();
-    let message = must_err(run, "a closed handshake fails open");
-    assert_eq!(message, expected);
+    peer.finish();
+    let message = transport_message(must_err(result, "a closed handshake fails the command"));
     assert_ne!(message, forcecraft_client::net::CANCELLED);
 }
 

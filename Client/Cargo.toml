@@ -16,6 +16,8 @@ path = "src/bin/fccload.rs"
 # Wire framing, TLS (rustls/ring, no native OpenSSL), fingerprint pinning, and
 # password prompting. Nothing here links to the server crate.
 [dependencies]
+# Servers send stored binary files as gzip.
+flate2 = "1"
 libc = "0.2"
 md5 = "0.7"
 rpassword = "7"

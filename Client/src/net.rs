@@ -1445,20 +1445,20 @@ fn tls_handshake_error(
     }
 }
 
-/// Perform the protocol greeting and return the server's capabilities.
-pub fn greet(
+/// Send the protocol greeting. The reference server answers it only once the
+/// first command is there too, so waiting here would wait for ever.
+pub fn send_greeting(
     conn: &mut Conn,
     addr: &ServerAddr,
-    user: &str,
-    client: &str,
-    cwd: &str,
     host: &str,
-) -> Result<Message, String> {
+) -> Result<(), String> {
     let mut hello = Message::new();
     hello
         .put("cmpfile", "")
         .put("altSync", "")
-        .put("client", client)
+        // A protocol level, not the workspace name: the reference server takes a
+        // name for a client from before it knew passwords.
+        .put("client", "84")
         .put("api", "99999")
         .put("enableStreams", "")
         .put("enableGraph", "")
@@ -1476,12 +1476,21 @@ pub fn greet(
         .put("sndbuf", "0")
         .put("rcvbuf", "0")
         .put("autoTune", "1");
-    let _ = (user, cwd);
     hello.put("func", "protocol");
     conn.write_all(&encode(&hello))
         .map_err(|e| format!("send protocol greeting: {e}"))?;
     conn.flush().ok();
+    Ok(())
+}
 
+/// Perform the protocol greeting and return the server's capabilities. Only a
+/// ForceCraft server answers before it has a command.
+pub fn greet(
+    conn: &mut Conn,
+    addr: &ServerAddr,
+    host: &str,
+) -> Result<Message, String> {
+    send_greeting(conn, addr, host)?;
     let reply = decode(conn)
         .map_err(|e| format!("read protocol greeting: {e}"))?
         .ok_or("server closed the connection during the handshake")?;

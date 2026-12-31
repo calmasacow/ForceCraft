@@ -14,6 +14,7 @@ pub mod file_status;
 #[path = "../../shared/linediff.rs"]
 pub mod linediff;
 pub mod mangle;
+mod merge;
 pub mod net;
 pub mod output;
 pub mod protocol;

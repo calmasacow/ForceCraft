@@ -2271,6 +2271,7 @@ dependencies = [
 name = "forcecraft-client"
 version = "0.2.0"
 dependencies = [
+ "flate2",
  "keyring",
  "libc",
  "md5",
