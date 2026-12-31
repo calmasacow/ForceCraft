@@ -22454,7 +22454,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect();
                 let allowed = ["-u", "-du", "-dn", "-q"];
-                if reject_admin_option(&mut stream, "diff2", &args, &allowed, false)? {
+                if let Some(flag) = unknown_admin_option(&args, &allowed, false) {
+                    send_message_line(
+                        &mut stream,
+                        "805379416",
+                        "Option %flag% is not supported here.",
+                        &[("flag", &flag)],
+                    )?;
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -22464,7 +22470,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let [left, right] = specs[..] else {
                     send_message_line(
                         &mut stream,
-                        "301998053",
+                        "805379416",
                         "diff2 compares two files; give it exactly two.",
                         &[],
                     )?;
@@ -45047,7 +45053,7 @@ mod stream_creation_tests {
         let quiet = ask(&["-q", "//depot/a", "//depot/same"]);
         assert!(!has_fmt(&quiet, "===="), "{quiet:#?}");
         for (args, said) in [
-            (&["-dw", "//depot/a", "//depot/b"][..], "unknown option"),
+            (&["-dw", "//depot/a", "//depot/b"][..], "is not supported"),
             (&["//depot/a"], "exactly two"),
             (&["//depot/a#9", "//depot/b"], "at that revision"),
             (&["//depot/a", "//depot/none"], "no such file"),
