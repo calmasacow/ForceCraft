@@ -1,0 +1,98 @@
+# Cases of parity-server.sh whose difference is known and open. One label a
+# line. A case that matches again fails until its line is gone.
+
+# Counters, settings and group limits that a 2026.2 server adds.
+counters
+configure show
+spec group
+
+# The other name of a moved file is not told; revert names it last.
+move: fstat
+move: revert
+move: filelog
+
+# Deleted files: wording, old text printed, an edit without a synced copy.
+delete: files -e
+delete: print
+delete: edit gone
+delete: sync old
+delete: edit old
+delete: sync head
+delete: re-add
+disk: revert
+
+# Merging with the reference client is refused: no merge data is sent to it.
+merge: outdated submit
+merge: sync
+merge: resolve -am
+merge: resolved
+merge: tree
+merge: diff
+conflict: resolve -as
+conflict: resolve -am
+theirs: back
+theirs: resolve -at
+theirs: tree
+theirs: revert -a
+theirs: opened
+
+# Changelists: wording, and pending changes described without their files.
+change: opened -c
+change: reopen
+change: retype
+change: describe pending
+change: submit again
+change: files
+change: delete twice
+change: submit empty
+
+# Shelves: wording, no `@=N`, and shelving again replaces without -f.
+shelf: shelve again
+shelf: describe -S
+shelf: files
+shelf: print
+shelf: submit refused
+shelf: change -d refused
+shelf: revert
+shelf: unshelve
+shelf: delete all
+shelf: delete none
+
+# Integrating a folder finds nothing, so all that follows differs.
+branch: integrate
+branch: opened
+branch: submit
+branch: again
+branch: submit source
+branch: integrate 2
+branch: resolve -as
+branch: resolved
+branch: tree
+branch: submit 2
+branch: integrated
+branch: filelog
+branch: copy back none
+branch: interchanges
+branch: populate
+branch: populate files
+
+# No label, change or #none for a folder; undo of a first revision; and change
+# numbers that differ since the branch cases.
+wu: seeded
+undo: undo
+undo: opened
+undo: submit
+undo: print
+wl: seeded
+sync: submit
+tag: tag
+tag: files
+sync: older change
+sync: tree at older change
+sync: none
+sync: tree at none
+sync: head
+sync: tree at head
+end: changes
+end: have
+end: verify

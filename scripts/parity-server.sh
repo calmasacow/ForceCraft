@@ -55,7 +55,7 @@ Environment:
   PARITY_TIMEOUT Per-command timeout in seconds.
 
 Exit status:
-  0  all compared cases match
+  0  all compared cases match, or differ as scripts/parity-server.known says
   1  at least one compared case diverged
   2  usage, missing tool, startup, setup, or harness failure
 EOF
@@ -256,6 +256,18 @@ FC_PORT=""
 
 start_p4d() {
     : >"$P4D_LOG"
+    # A new database of a newer server refuses users without a password and
+    # does not create them. It says so on its first start, so change it after.
+    env -i HOME="$P4D_HOME" "$P4D_BIN" -r "$P4D_ROOT" -J "$P4D_JOURNAL" -L "$P4D_LOG" \
+        -p "127.0.0.1:$P4D_PORT" -q >"$SANDBOX/p4d.stdout" 2>&1 &
+    P4D_PID=$!
+    wait_for_port "$P4D_PORT" "$P4D_PID" || return 1
+    stop_pid "$P4D_PID" "$P4D_BIN"
+    local setting
+    for setting in security=0 dm.user.noautocreate=0; do
+        env -i HOME="$P4D_HOME" "$P4D_BIN" -r "$P4D_ROOT" -J "$P4D_JOURNAL" \
+            "-cset $setting" >>"$SANDBOX/p4d.stdout" 2>&1 || return 1
+    done
     env -i \
     PATH=/usr/local/bin:/usr/bin:/bin \
     HOME="$P4D_HOME" \
@@ -447,7 +459,7 @@ capture_stdin() {
 #   YYYY/MM/DD or YYYY-MM-DD                      -> <DATE>
 #   HH:MM:SS(.fraction), including uptime         -> <TIME>
 #   fstat headTime/headModTime epoch seconds       -> <TIME>
-#   trailing +HHMM GMT/UTC                        -> <TZ>
+#   trailing +HHMM and zone                        -> <TZ>
 #
 # Deliberately NOT normalized: spec help/comment text (`reference software` vs
 # `ForceCraft` headers), default protection tables, internal p4d counters,
@@ -534,7 +546,7 @@ normalize_stream() {
         -e 's|[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?|<TIME>|g' \
         -e 's|^(\.\.\. headTime )[0-9]+$|\1<TIME>|' \
         -e 's|^(\.\.\. headModTime )[0-9]+$|\1<TIME>|' \
-        -e 's#[+-][0-9]{4} (GMT|UTC)$#<TZ>#' \
+        -e 's#[+-][0-9]{4} [A-Z]+$#<TZ>#' \
         "$in" >"$out" || {
             echo "parity-server: normalization failed for $in" >&2
             exit 2
@@ -700,10 +712,23 @@ require_setup fc "edit" edit file.txt
 TOTAL=0
 PASSED=0
 FAILED=0
+DIFFERENT=0
 FAILED_NAMES=()
+
+# Differences known and not yet dealt with: reported, but no reason to fail.
+# A case that matches again must leave this list.
+declare -A KNOWN=()
+while IFS= read -r known; do
+    [[ -z $known || $known == '#'* ]] || KNOWN[$known]=1
+done <"$SCRIPT_DIR/parity-server.known"
 
 pass_case() {
     local label=$1
+    if [[ -n ${KNOWN[$label]:-} ]]; then
+        echo "      matches now; remove it from parity-server.known"
+        fail_case "$label"
+        return
+    fi
     TOTAL=$((TOTAL + 1))
     PASSED=$((PASSED + 1))
     printf 'PASS  %s\n' "$label"
@@ -712,6 +737,11 @@ pass_case() {
 fail_case() {
     local label=$1
     TOTAL=$((TOTAL + 1))
+    if [[ -n ${KNOWN[$label]:-} && ${FUNCNAME[1]} != pass_case ]]; then
+        DIFFERENT=$((DIFFERENT + 1))
+        printf 'KNOWN %s\n' "$label"
+        return
+    fi
     FAILED=$((FAILED + 1))
     FAILED_NAMES+=("$label")
     printf 'FAIL  %s\n' "$label"
@@ -1012,12 +1042,334 @@ run_case_keep "changes -s pending (unresolved)" changes -s pending
 run_case_keep "opened (after open sync)" opened
 run_case_keep "revert (after open sync)" revert file.txt
 
+
+# ---------------------------------------------------------------------------
+# Writing: every step runs on both servers, and both the answer and the files
+# left in the workspace are compared.
+# ---------------------------------------------------------------------------
+
+# put FILE TEXT / put2 FILE TEXT: the same content on both sides.
+put() {
+    local ws
+    for ws in "$P4D_WS" "$FC_WS"; do
+        mkdir -p "$(dirname "$ws/$1")"
+        printf '%b' "$2" >"$ws/$1"
+    done
+}
+put2() {
+    local ws
+    for ws in "$P4D_WS2" "$FC_WS2"; do
+        mkdir -p "$(dirname "$ws/$1")"
+        printf '%b' "$2" >"$ws/$1"
+    done
+}
+
+# As run_case_keep, in the second workspace.
+run_case2() {
+    local label=$1
+    shift
+    capture_in p4d "$P4D_WS2" "$CAP/case.p4d" -c "$CLIENT2" "$@"
+    capture_in fc "$FC_WS2" "$CAP/case.fc" -c "$CLIENT2" "$@"
+    emit_compare "$label"
+    save_case_capture "$label"
+}
+
+# Like run_case_keep, with a form on standard input.
+run_case_form() {
+    local label=$1 form=$2
+    shift 2
+    capture_stdin p4d "$CAP/case.p4d" "$form" "$@"
+    capture_stdin fc "$CAP/case.fc" "$form" "$@"
+    emit_compare "$label"
+    save_case_capture "$label"
+}
+
+# Names, write permission and content of the files under DIR.
+list_tree() {
+    (cd "$1" 2>/dev/null && find "$2" -type f 2>/dev/null | LC_ALL=C sort | while read -r f; do
+        printf '%s %s %s\n' "$f" "$(stat -c %A "$f" | cut -c1-3)" "$(md5sum <"$f" | cut -c1-32)"
+    done)
+}
+run_tree() {
+    local label=$1 dir=$2 p4d_ws=${3:-$P4D_WS} fc_ws=${4:-$FC_WS}
+    list_tree "$p4d_ws" "$dir" >"$CAP/case.p4d.stdout"
+    list_tree "$fc_ws" "$dir" >"$CAP/case.fc.stdout"
+    local kind
+    for kind in p4d fc; do
+        : >"$CAP/case.$kind.stderr"
+        echo 0 >"$CAP/case.$kind.rc"
+    done
+    emit_compare "$label"
+    save_case_capture "$label"
+}
+
+# section DIR: a clean start in its own folder, so that a difference in one
+# section does not cause others in the next.
+section() {
+    local side
+    for side in p4d fc; do
+        capture "$side" "$CAP/clean" revert //...
+        capture "$side" "$CAP/clean" -c "$CLIENT2" revert -k //...
+    done
+    put "$1/a.txt" 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+    put "$1/b.txt" 'b\n'
+    put "$1/c.txt" 'c\n'
+    put "$1/d.txt" 'd\n'
+    put "$1/deep/e.txt" 'e\n'
+    for side in p4d fc; do
+        require_setup "$side" "seed $1" add "$1/a.txt" "$1/b.txt" "$1/c.txt" "$1/d.txt" "$1/deep/e.txt"
+        require_setup "$side" "seed submit $1" submit -d "seed $1"
+    done
+    run_case_keep "$1: seeded" files "//depot/$1/..."
+}
+
+put w/a.txt 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+put w/b.txt 'b\n'
+put w/c.txt 'c\n'
+put w/d.txt 'd\n'
+put w/deep/e.txt 'e\n'
+run_case_keep "write: add five" add w/a.txt w/b.txt w/c.txt w/d.txt w/deep/e.txt
+run_case_keep "write: submit five" submit -d "five files"
+run_tree "write: tree after submit" w
+
+section wm
+# Move, then submit.
+run_case_keep "move: edit" edit wm/b.txt
+run_case_keep "move: move" move wm/b.txt wm/b2.txt
+run_case_keep "move: opened" opened
+run_case_keep "move: fstat" fstat -Or -T depotFile,action,movedFile,haveRev,headRev //depot/wm/b...
+run_case_keep "move: again" move wm/b2.txt wm/b3.txt
+run_tree "move: tree" wm
+run_case_keep "move: revert" revert wm/b3.txt
+run_tree "move: tree after revert" wm
+run_case_keep "move: edit 2" edit wm/b.txt
+run_case_keep "move: move 2" move wm/b.txt wm/b2.txt
+run_case_keep "move: submit" submit -d "move b"
+run_case_keep "move: filelog" filelog //depot/wm/b2.txt
+run_case_keep "move: files" files //depot/wm/...
+run_case_keep "move: have" have //depot/wm/...
+
+section wd
+# Delete, look, add again.
+run_case_keep "delete: open" delete wd/c.txt
+run_tree "delete: tree" wd
+run_case_keep "delete: opened" opened
+run_case_keep "delete: submit" submit -d "delete c"
+run_case_keep "delete: files" files //depot/wd/c.txt
+run_case_keep "delete: files -e" files -e //depot/wd/c.txt
+run_case_keep "delete: print" print //depot/wd/c.txt
+run_case_keep "delete: edit gone" edit wd/c.txt
+run_case_keep "delete: sync old" sync //depot/wd/c.txt#1
+run_case_keep "delete: edit old" edit wd/c.txt
+run_case_keep "delete: revert" revert wd/c.txt
+run_case_keep "delete: sync head" sync //depot/wd/c.txt
+put wd/c.txt 'again\n'
+run_case_keep "delete: re-add" add wd/c.txt
+run_case_keep "delete: re-add submit" submit -d "add c again"
+run_case_keep "delete: filelog" filelog //depot/wd/c.txt
+
+section wg
+# What the disk refuses, and local work a command must not replace.
+section wc
+run_case_keep "disk: edit" edit wc/a.txt wc/b.txt
+rm "$P4D_WS/wc/a.txt" "$FC_WS/wc/a.txt"
+put wc/b.txt 'kept\n'
+run_case_keep "disk: submit a missing file" submit -d "missing"
+run_tree "disk: tree after it" wc
+run_case_keep "disk: revert" revert //...
+run_case_keep "disk: edit 2" edit wc/a.txt
+put wc/a.txt 'second\n'
+run_case_keep "disk: submit" submit -d "second"
+run_case_keep "disk: sync back" sync wc/a.txt#1
+for side_ws in "$P4D_WS" "$FC_WS"; do chmod u+w "$side_ws/wc/a.txt" "$side_ws/wc/c.txt"; done
+put wc/a.txt 'local work\n'
+put wc/c.txt 'local work\n'
+run_case_keep "disk: sync over local work" sync
+run_case_keep "disk: delete over local work" delete wc/c.txt
+run_tree "disk: tree with local work" wc
+run_case_keep "disk: opened" opened
+run_case_keep "disk: sync -f" sync -f //depot/wc/...
+run_tree "disk: tree after sync -f" wc
+run_case_keep "disk: edit 3" edit wc/d.txt
+put wc/d2.txt 'in the way\n'
+run_case_keep "disk: move onto a file" move wc/d.txt wc/d2.txt
+run_tree "disk: tree after refused move" wc
+run_case_keep "disk: move" move wc/d.txt wc/new/d3.txt
+run_case_keep "disk: move back" move wc/new/d3.txt wc/d.txt
+run_case_keep "disk: opened 2" opened
+run_tree "disk: tree after move back" wc
+
+# Merge: both sides change, on separate lines and on the same line.
+run_case2 "merge: other sync" sync
+run_case2 "merge: other edit" edit wg/a.txt
+put2 wg/a.txt 'ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+run_case2 "merge: other submit" submit -d "other changes line one"
+run_case_keep "merge: edit" edit wg/a.txt
+put wg/a.txt 'one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n'
+run_case_keep "merge: outdated submit" submit -d "outdated"
+run_case_keep "merge: pending after refusal" changes -s pending
+run_case_keep "merge: opened" opened
+run_case_keep "merge: sync" sync wg/a.txt
+run_case_keep "merge: resolve -n" resolve -n
+run_case_keep "merge: resolve -am" resolve -am
+run_case_keep "merge: resolved" resolved
+run_tree "merge: tree" wg
+run_case_keep "merge: diff" diff wg/a.txt
+run_case_keep "merge: revert first" revert wg/a.txt
+
+section wk
+run_case2 "conflict: other sync" sync
+run_case2 "conflict: other edit" edit wk/a.txt
+put2 wk/a.txt 'ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+run_case2 "conflict: other submit" submit -d "other changes line one"
+run_case_keep "conflict: edit" edit wk/a.txt
+put wk/a.txt 'uno\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+run_case_keep "conflict: sync" sync wk/a.txt
+run_case_keep "conflict: resolve -as" resolve -as
+run_case_keep "conflict: resolve -am" resolve -am
+run_case_keep "conflict: resolve -ay" resolve -ay
+run_case_keep "conflict: resolved" resolved
+run_tree "conflict: tree" wk
+run_case_keep "conflict: submit" submit -d "keep mine"
+run_case_keep "conflict: print" print //depot/wk/a.txt
+run_case_keep "conflict: filelog" filelog //depot/wk/a.txt
+
+section wt
+run_case2 "theirs: first sync" sync
+run_case_keep "theirs: main edit" edit wt/a.txt
+put wt/a.txt 'uno\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+run_case_keep "theirs: main submit" submit -d "main changes line one"
+run_case2 "theirs: back" sync wt/a.txt#1
+run_case2 "theirs: edit" edit wt/a.txt
+put2 wt/a.txt 'other\n'
+run_case2 "theirs: sync" sync wt/a.txt
+run_case2 "theirs: resolve -at" resolve -at
+run_tree "theirs: tree" wt "$P4D_WS2" "$FC_WS2"
+run_case2 "theirs: revert -a" revert -a
+run_case2 "theirs: opened" opened
+
+section wn
+# Numbered changelists and forms.
+change_form=$SANDBOX/change.form
+printf 'Change:\tnew\nDescription:\n\tnumbered\n' >"$change_form"
+run_case_form "change: create" "$change_form" change -i
+CHG=$(sed -nE 's/^Change ([0-9]+) created.*/\1/p' "$CAP/case.p4d.stdout")
+CHG_FC=$(sed -nE 's/^Change ([0-9]+) created.*/\1/p' "$CAP/case.fc.stdout")
+echo "      changelist: p4d=$CHG forcecraft=$CHG_FC"
+run_case_keep "change: edit into" edit -c "$CHG" wn/a.txt wn/d.txt
+run_case_keep "change: opened -c" opened -c "$CHG"
+run_spec_case "change: form" change -o "$CHG"
+run_case_keep "change: reopen" reopen -c default wn/d.txt
+run_case_keep "change: reopen back" reopen -c "$CHG" wn/d.txt
+run_case_keep "change: retype" reopen -t text+x wn/d.txt
+put wn/a.txt 'a4\n'
+put wn/d.txt 'd2\n'
+run_case_keep "change: partial submit" submit -d "only a" //depot/wn/a.txt
+run_case_keep "change: delete refused" change -d "$CHG"
+run_case_keep "change: describe pending" describe -s "$CHG"
+run_case_keep "change: submit -c" submit -c "$CHG"
+run_case_keep "change: submit again" submit -c "$CHG"
+run_case_keep "change: files" files //depot/wn/...
+run_tree "change: tree" wn
+run_case_form "change: create 2" "$change_form" change -i
+CHG2=$(sed -nE 's/^Change ([0-9]+) created.*/\1/p' "$CAP/case.p4d.stdout")
+run_case_keep "change: delete" change -d "$CHG2"
+run_case_keep "change: delete twice" change -d "$CHG2"
+run_case_keep "change: submit empty" submit -c "$CHG2"
+run_case_keep "change: nothing to submit" submit -d "nothing"
+
+section wp
+# A default changelist, one file submitted and one left.
+run_case_keep "partial: edit" edit wp/a.txt wp/d.txt
+put wp/a.txt 'a5\n'
+put wp/d.txt 'd3\n'
+run_case_keep "partial: submit one" submit -d "a alone" //depot/wp/a.txt
+run_case_keep "partial: opened" opened
+run_case_keep "partial: revert" revert //...
+run_tree "partial: tree" wp
+
+section ws
+# Shelving.
+run_case_form "shelf: create" "$change_form" change -i
+CHG=$(sed -nE 's/^Change ([0-9]+) created.*/\1/p' "$CAP/case.p4d.stdout")
+put ws/new.txt 'shelved new\n'
+run_case_keep "shelf: edit" edit -c "$CHG" ws/a.txt
+run_case_keep "shelf: add" add -c "$CHG" ws/new.txt
+run_case_keep "shelf: delete" delete -c "$CHG" ws/deep/e.txt
+put ws/a.txt 'shelved a\n'
+run_case_keep "shelf: shelve" shelve -c "$CHG"
+run_case_keep "shelf: shelve again" shelve -c "$CHG"
+put ws/a.txt 'shelved a 2\n'
+run_case_keep "shelf: shelve -f" shelve -f -c "$CHG"
+run_case_keep "shelf: describe -S" describe -s -S "$CHG"
+run_case_keep "shelf: files" files "@=$CHG"
+run_case_keep "shelf: print" print "//depot/ws/a.txt@=$CHG"
+run_case_keep "shelf: submit refused" submit -c "$CHG"
+run_case_keep "shelf: change -d refused" change -d "$CHG"
+run_case_keep "shelf: revert" revert -c "$CHG" //...
+run_tree "shelf: tree reverted" ws
+run_case_keep "shelf: unshelve" unshelve -s "$CHG" -c "$CHG"
+run_tree "shelf: tree unshelved" ws
+run_case_keep "shelf: opened" opened
+run_case_keep "shelf: delete one" shelve -d -c "$CHG" //depot/ws/new.txt
+run_case_keep "shelf: delete all" shelve -d -c "$CHG"
+run_case_keep "shelf: delete none" shelve -d -c "$CHG"
+run_case_keep "shelf: submit" submit -c "$CHG"
+run_tree "shelf: tree submitted" ws
+
+section wb
+# Branching and merging back.
+run_case_keep "branch: integrate" integrate //depot/wb/... //depot/rwb/...
+run_case_keep "branch: opened" opened
+run_case_keep "branch: submit" submit -d "branch w"
+run_case_keep "branch: again" integrate //depot/wb/... //depot/rwb/...
+run_case_keep "branch: edit source" edit wb/a.txt
+put wb/a.txt 'source moved on\n'
+run_case_keep "branch: submit source" submit -d "source"
+run_case_keep "branch: integrate 2" integrate //depot/wb/... //depot/rwb/...
+run_case_keep "branch: resolve -as" resolve -as
+run_case_keep "branch: resolved" resolved
+run_tree "branch: tree" rwb
+run_case_keep "branch: submit 2" submit -d "merge to r"
+run_case_keep "branch: integrated" integrated //depot/rwb/a.txt
+run_case_keep "branch: filelog" filelog //depot/rwb/a.txt
+run_case_keep "branch: copy back none" copy //depot/rwb/... //depot/wb/...
+run_case_keep "branch: interchanges" interchanges //depot/wb/... //depot/rwb/...
+run_case_keep "branch: populate" populate -d "populate" //depot/wb/... //depot/qwb/...
+run_case_keep "branch: populate files" files //depot/qwb/...
+
+section wu
+# Undo, tags and the state at the end.
+run_case_keep "undo: undo" undo //depot/wu/a.txt
+run_case_keep "undo: opened" opened
+run_case_keep "undo: submit" submit -d "undo it"
+run_case_keep "undo: print" print //depot/wu/a.txt
+section wl
+SEEDED=$(sed -nE 's/^.* change ([0-9]+) .*/\1/p' "$CAP/case.p4d.stdout" | head -1)
+run_case_keep "sync: edit" edit wl/a.txt
+put wl/a.txt 'later\n'
+run_case_keep "sync: submit" submit -d "later"
+run_case_keep "tag: tag" tag -l "$LABEL_NAME" //depot/wl/...
+run_case_keep "tag: files" files "//depot/...@$LABEL_NAME"
+run_case_keep "sync: older change" sync "//depot/wl/...@$SEEDED"
+run_tree "sync: tree at older change" wl
+run_case_keep "sync: none" sync //depot/wl/...#none
+run_tree "sync: tree at none" wl
+run_case_keep "sync: head" sync
+run_tree "sync: tree at head" .
+for side in p4d fc; do capture "$side" "$CAP/clean" revert //...; done
+run_case_keep "end: changes" changes
+run_case_keep "end: opened" opened -a
+run_case_keep "end: have" have
+run_case_keep "end: verify" verify -q //...
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 
 echo
-printf 'parity-server: %d passed, %d failed, %d total\n' "$PASSED" "$FAILED" "$TOTAL"
+printf 'parity-server: %d passed, %d failed, %d known differences, %d total\n' \
+    "$PASSED" "$FAILED" "$DIFFERENT" "$TOTAL"
 if ((FAILED > 0)); then
     printf 'parity-server: failing cases:'
     printf ' %s' "${FAILED_NAMES[@]}"

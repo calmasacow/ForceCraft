@@ -3589,6 +3589,15 @@ struct Submit {
     mod_times: HashMap<String, i64>, // depot path -> client-reported modtime
     /// Files this submit deletes, by local path: what the copy on disk is.
     deleted: HashMap<String, Option<String>>,
+    /// The client could not read a file, so nothing may be committed.
+    failed: bool,
+}
+
+/// An open that only counts once the client changed its disk.
+enum Unsettled {
+    Open(OpenedFile),
+    /// The key of the source's open, the target, and whether `-c` was given.
+    Move(String, OpenedFile, bool),
 }
 
 /// An in-progress `p4 shelve` transfer.
@@ -3601,6 +3610,8 @@ struct ShelveState {
     submitted: usize,
     /// File operands were given: replace only those entries on the shelf.
     subset: bool,
+    /// The client could not read a file, so the shelf stays as it was.
+    failed: bool,
 }
 
 /// A finalized content body: bytes (only when small), blob id, size and p4 MD5.
@@ -7332,6 +7343,19 @@ fn send_copy_check(stream: &mut impl Write, handle: &str, local: &str, digest: &
         .put("confirm", "server-ReleaseFile")
         .put("func", "client-CheckFile");
     send(stream, &check)
+}
+
+/// Asks for the removal of `local`, unless it is writable.
+fn send_guarded_delete(stream: &mut impl Write, handle: &str, local: &str) -> std::io::Result<()> {
+    let mut delete = Message::new();
+    delete
+        .put("path", local)
+        .put("handle", handle)
+        .put("rmdir", "false")
+        .put("noclobber", "true")
+        .put("type", "000")
+        .put("func", "client-DeleteFile");
+    send(stream, &delete)
 }
 
 /// Count a deleted file as sent. Its local copy may be gone, so it is never read.
@@ -15220,6 +15244,29 @@ fn program_label(prog: &str) -> &'static str {
     }
 }
 
+/// Whether another program than ours asks. It does not know the fields only our
+/// client understands, and moves and deletes files when told to.
+fn is_foreign(prog: &str) -> bool {
+    !prog.is_empty() && program_label(prog) != "fcc"
+}
+
+/// What a sync to `rev`, such as `#2`, does to a workspace that has `had`.
+fn sync_verb(had: Option<u32>, rev: &str) -> &'static str {
+    match had.unwrap_or(0) {
+        0 => "added as",
+        had if rev[1..].parse() == Ok(had) => "refreshing",
+        _ => "updating",
+    }
+}
+
+/// Tells a client that does not compare digests to keep a writable copy. A type
+/// that is always writable says nothing about local work.
+fn guard_local_copy(open: &mut Message, prog: &str) {
+    if is_foreign(prog) && open.get_str("perms").is_some_and(|perms| !perms.contains('w')) {
+        open.put("noclobber", "true");
+    }
+}
+
 /// Ordinary clients close after `release2`; a broken pipe or reset is not a
 /// server error and should not pollute operational logs.
 /// Decrements the active-connection count exactly once, including on spawn
@@ -15891,6 +15938,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut auto_adds: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Files of the present add, edit or delete the client still has to answer.
     let mut opening = 0usize;
+    // Opens another program must act on first, by the token it returns, and the
+    // flush that comes after its last answer.
+    let mut unsettled: HashMap<String, Unsettled> = HashMap::new();
+    let mut settles_at: Option<u32> = None;
     let mut clean_mode = false;
     let mut passwd_first: Option<String> = None;
     let mut passwd_target: Option<String> = None;
@@ -19225,8 +19276,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_message_line(
                                 &mut stream,
                                 "318773594",
-                                "%depotFile%%depotRev% - refreshing %localPath%",
-                                &[("depotFile", &depot), ("depotRev", &rev_str), ("localPath", &local)],
+                                "%depotFile%%depotRev% - %verb% %localPath%",
+                                &[("depotFile", &depot), ("depotRev", &rev_str), ("verb", sync_verb(have_rev.get(&hk).copied(), &rev_str)), ("localPath", &local)],
                             )?;
                         }
                         if preview {
@@ -19271,6 +19322,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let had =
                                 synced_digest(state, root, &rec, &depot, had_rev, wire_charset);
                             of.put("haveDigest", had);
+                            guard_local_copy(&mut of, &prog);
                         }
                         send_open_file_download(
                             &mut stream,
@@ -19617,8 +19669,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_message_line(
                                 &mut stream,
                                 "318773594",
-                                "%depotFile%%depotRev% - refreshing %localPath%",
-                                &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &local)],
+                                "%depotFile%%depotRev% - %verb% %localPath%",
+                                &[("depotFile", &depot), ("depotRev", &rev), ("verb", sync_verb(have_rev.get(&hk).copied(), &rev)), ("localPath", &local)],
                             )?;
                         }
                         if preview {
@@ -19663,6 +19715,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let had =
                                 synced_digest(state, root, &rec, &depot, had_rev, wire_charset);
                             of.put("haveDigest", had);
+                            guard_local_copy(&mut of, &prog);
                         }
                         send_open_file_download(
                             &mut stream,
@@ -20094,23 +20147,41 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                 }
                 if !preview {
-                    {
-                        let mut st = state.write_ok();
-                        st.opened.insert(
-                            open_key(&client, &local),
-                            OpenedFile {
-                                moved: String::new(),
-                                epoch: server_epoch(root),
-                                depot_file: depot.clone(),
-                                action: action.to_string(),
-                                local_file: local.clone(),
-                                change: had.as_ref().map_or(change.unwrap_or(0), |open| open.change),
-                                locked: exclusive || had.as_ref().is_some_and(|open| open.locked),
-                                client: client.clone(),
-                                file_type: effective_type.clone(),
-                            },
-                        );
+                    let open = OpenedFile {
+                        moved: String::new(),
+                        epoch: server_epoch(root),
+                        depot_file: depot.clone(),
+                        action: action.to_string(),
+                        local_file: local.clone(),
+                        change: had.as_ref().map_or(change.unwrap_or(0), |open| open.change),
+                        locked: exclusive || had.as_ref().is_some_and(|open| open.locked),
+                        client: client.clone(),
+                        file_type: effective_type.clone(),
+                    };
+                    let keeps = args.iter().any(|a| *a == b"-k".as_slice());
+                    if action == "delete" && is_foreign(&prog) {
+                        // It says nothing when it keeps a writable copy.
+                        if !keeps && had.is_none() {
+                            send_guarded_delete(&mut stream, "delete", &local)?;
+                        }
+                        fseq += 1;
+                        let token = new_token();
+                        let mut ack = Message::new();
+                        ack.put("handle", "delete")
+                            .put("func2", token.as_str())
+                            .put("workRec", make_work_rec(&client, &user, &local, &depot))
+                            .put("confirm", "dm-OpenFile")
+                            .put("type", "text")
+                            .put("func", "client-Ack");
+                        send(&mut stream, &ack)?;
+                        unsettled.insert(token, Unsettled::Open(open));
+                        settles_at = Some(fseq);
+                        let mut fl = Message::new();
+                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                        send(&mut stream, &fl)?;
+                        continue;
                     }
+                    state.write_ok().opened.insert(open.key(), open);
                     let mut cm = Message::new();
                     // Older clients would remove a changed copy too; for them the
                     // file goes with the submit.
@@ -20158,9 +20229,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send(&mut stream, &fl)?;
                 }
                 // The last answer to `dm-OpenFile` sends it otherwise.
-                if opening == 0 {
+                if opening == 0 && settles_at.is_none() {
                     send_release(&mut stream)?;
                 }
+            }
+
+            "flush2" if settles_at.is_some_and(|at| msg.get_str("fseq") == Some(&at.to_string())) => {
+                // What is left was refused on the client's disk.
+                unsettled.clear();
+                settles_at = None;
+                send_release(&mut stream)?;
             }
 
             "user-move" | "user-rename" => {
@@ -20318,7 +20396,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .files
                     .get(&to_depot)
                     .is_some_and(|rec| !deletes_file(&rec.head_action));
-                if target_live && !names_equal(&to_depot, &from_depot) {
+                // Moving a moved file back frees its first name.
+                let back = state.read_ok().opened.values().any(|open| {
+                    open.client == client && open.depot_file == to_depot && open.moved == from_depot
+                });
+                if target_live && !back && !names_equal(&to_depot, &from_depot) {
                     send_message_line(
                         &mut stream,
                         "805379477",
@@ -20393,7 +20475,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 )?;
                 if !request.preview {
                     let file_type = move_type;
-                    let mut st = state.write_ok();
                     let target = OpenedFile {
                         epoch: server_epoch(root),
                         depot_file: to_depot.clone(),
@@ -20405,13 +20486,37 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         file_type,
                         moved: String::new(),
                     };
-                    open_move(&mut st, &source_key, target, request.change.is_some());
+                    let own_change = request.change.is_some();
+                    if is_foreign(&prog) {
+                        let source = state.read_ok().opened.get(&source_key).map(|open| open.local_file.clone());
+                        let token = new_token();
+                        let mut mv = Message::new();
+                        mv.put("path", source.unwrap_or_default())
+                            .put("path2", to_local.as_str())
+                            .put("type", "000")
+                            .put("type2", "000")
+                            .put("func2", token.as_str())
+                            .put("confirm", "dm-MoveFile")
+                            .put("func", if request.keep { "client-Ack" } else { "client-MoveFile" });
+                        send(&mut stream, &mv)?;
+                        fseq += 1;
+                        let mut fl = Message::new();
+                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                        send(&mut stream, &fl)?;
+                        unsettled.insert(token, Unsettled::Move(source_key, target, own_change));
+                        settles_at = Some(fseq);
+                        continue 'session;
+                    }
+                    open_move(&mut state.write_ok(), &source_key, target, own_change);
                 }
                 send_release(&mut stream)?;
             }
 
             "dm-MoveFile" => {
-                // The client has moved the workspace file; nothing to send back.
+                let token = msg.get_str("func2").unwrap_or_default();
+                if let Some(Unsettled::Move(source, target, own_change)) = unsettled.remove(token) {
+                    open_move(&mut state.write_ok(), &source, target, own_change);
+                }
             }
 
             "user-revert" => {
@@ -20503,12 +20608,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if action == "add" || action == "branch" || action == "move/add" {
                         // Revert of an add keeps the local file; it becomes an
                         // untracked file. Only Delete Local File removes it.
+                        // A moved file is back under its first name.
+                        let gone = action == "move/add" && is_foreign(&prog);
                         send_message_line(
                             &mut stream,
                             "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
+                            match gone {
+                                true => "%depotFile%%haveRev% - was %action%, deleted",
+                                false => "%depotFile%%haveRev% - was %action%, reverted",
+                            },
                             &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
                         )?;
+                        if gone && !preview {
+                            let mut delete = Message::new();
+                            delete.put("path", local.as_str()).put("type", "000").put("func", "client-DeleteFile");
+                            send(&mut stream, &delete)?;
+                        }
                     } else if preview {
                         send_message_line(
                             &mut stream,
@@ -21499,9 +21614,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     let mut st = state.write_ok();
                     let removed = if let Some(rec) = st.changes.get_mut(&n) {
-                        let had = !rec.shelved.is_empty() || !rec.shelf_specs.is_empty();
-                        rec.shelved.clear();
-                        rec.shelf_specs.clear();
+                        let before = rec.shelved.len() + rec.shelf_specs.len();
+                        if operands.is_empty() {
+                            rec.shelved.clear();
+                            rec.shelf_specs.clear();
+                        } else {
+                            let named = |depot: &str| operands.iter().any(|path| operand_names(&cwd, path, depot));
+                            rec.shelved.retain(|file| !named(&file.depot_file));
+                            rec.files.retain(|depot| !named(depot));
+                        }
+                        let left = rec.shelved.len() + rec.shelf_specs.len();
+                        if left > 0 {
+                            drop(st);
+                            let (left_text, number) = (left.to_string(), n.to_string());
+                            send_message_line(
+                                &mut stream,
+                                "285220253",
+                                match left < before {
+                                    true => "Shelved change %change% partially deleted, still contains %left% file(s).",
+                                    false => "No shelved file in change %change% matches the selected paths.",
+                                },
+                                &[("change", &number), ("left", &left_text)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let had = before > 0;
                         // A deleted shelf is gone; a later private shelf on the
                         // same changelist must not inherit global visibility.
                         rec.global = false;
@@ -21675,7 +21813,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let opened: Vec<OpenedFile> = opened
+                let mut opened: Vec<OpenedFile> = opened
                     .into_iter()
                     .filter(|of| {
                         !subset
@@ -21684,6 +21822,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             })
                     })
                     .collect();
+                opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
                 if subset && opened.is_empty() {
                     send_message_line(
                         &mut stream,
@@ -21727,7 +21866,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let mut sf = Message::new();
                     sf.put("path", of.local_file.as_str())
                         .put("type", "000")
-                        .put("perms", "ro")
                         .put("func2", token.as_str())
                         .put("handle", "shelve")
                         .put("depotRec", depotrec)
@@ -21755,6 +21893,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     file_types,
                     submitted: 0,
                     subset,
+                    failed: false,
                 });
             }
 
@@ -21993,6 +22132,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 f.depot_file, f.action
                             );
                             // Its submit deletes the local copy; there is no text to send.
+                            if deletes_file(&f.action) && is_foreign(&prog) {
+                                send_guarded_delete(&mut stream, "unshelve", &local)?;
+                                unshelving.push_back((file, f.base_rev, said));
+                                let mut ack = Message::new();
+                                ack.put("func2", new_token())
+                                    .put("confirm", "dm-UnshelveFile")
+                                    .put("decline", "dm-UnshelveFileFailed")
+                                    .put("handle", "unshelve")
+                                    .put("func", "client-Ack");
+                                send(&mut stream, &ack)?;
+                                continue;
+                            }
                             if deletes_file(&f.action) {
                                 open_unshelved(&mut state.write_ok(), file, f.base_rev);
                                 send_message_line(&mut stream, "318773759", "%message%", &[("message", &said)])?;
@@ -22038,6 +22189,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     synced_digest(state, root, record, &f.depot_file, had, wire_charset)
                                 });
                                 of.put("haveDigest", digest);
+                                if is_foreign(&prog) {
+                                    of.put("noclobber", "true");
+                                }
                             }
                             prepare_open_for_wire(&mut of, wire_charset, &kind);
                             send(&mut stream, &of)?;
@@ -29245,6 +29399,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
+            "dm-OpenFile" if msg.get_str("func2").is_some_and(|token| unsettled.contains_key(token)) => {
+                let token = msg.get_str("func2").unwrap_or_default();
+                if let Some(Unsettled::Open(open)) = unsettled.remove(token) {
+                    state.write_ok().opened.insert(open.key(), open);
+                }
+            }
+
             "dm-OpenFile" => {
                 // The add detector runs in the client, which knows the local
                 // executable bit and bytes. Apply its report only to an add
@@ -29279,7 +29440,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let reopen = args.iter().any(|a| *a == b"-r".as_slice());
                 let file_args = submit_file_args(&args);
-                let opened: Vec<OpenedFile> = {
+                let mut opened: Vec<OpenedFile> = {
                     let st = state.write_ok();
                     st.opened
                         .values()
@@ -29298,6 +29459,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .cloned()
                         .collect()
                 };
+                opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
                 if opened.is_empty() {
                     let text = match requested_change {
                         Some(_) => "No files to submit.",
@@ -29490,30 +29652,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let trigger_result = run_triggers(state, change, &user, &client, &submitted_files, "change-submit")
                     .and_then(|_| run_triggers(state, change, &user, &client, &submitted_files, "change-content"));
                 if let Err((trigger, result)) = trigger_result {
-                    {
-                        let mut st = state.write_ok();
-                        for key in opened.iter().map(OpenedFile::key) {
-                            if let Some(of) = st.opened.get_mut(&key) {
-                                of.change = change;
-                            }
-                        }
-                        st.changes.insert(
-                            change,
-                            ChangeRecord {
-                                number: change,
-                                user: user.clone(),
-                                client: client.clone(),
-                                time: unix_now(),
-                                description: desc.clone(),
-                                files: submitted_files.clone(),
-                                status: "pending".to_string(),
-                                shelved: Vec::new(),
-                                unsubmitted: false,
-                                shelf_specs: Vec::new(),
-                                global: false,
-                            },
-                        );
-                    }
+                    let files: Vec<_> =
+                        opened.iter().map(|o| (o.depot_file.clone(), o.local_file.clone())).collect();
+                    park_opens(&mut state.write_ok(), change, &desc, &user, &client, &files);
                     send_message_line(
                         &mut stream,
                         "839195694",
@@ -29610,6 +29751,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     reopen,
                     mod_times: HashMap::new(),
                     deleted,
+                    failed: false,
                 });
             }
 
@@ -29827,6 +29969,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         s.submitted >= s.files.len()
                     })
                     .unwrap_or(false);
+                if let Some(s) = shelve.take_if(|s| done && s.failed) {
+                    refuse_unread(&mut stream, "shelve", s.change, s.spools)?;
+                    continue 'session;
+                }
                 if done {
                     if let Some(mut s) = shelve.take() {
                         let mut spools = std::mem::take(&mut s.spools);
@@ -29966,6 +30112,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .unwrap_or_default();
                         commit = Some((s.change, checksum));
                     }
+                }
+                if let Some(s) = submit.take_if(|s| commit.is_some() && s.failed) {
+                    park_opens(&mut state.write_ok(), s.change, &s.desc, &user, &client, &s.files);
+                    refuse_unread(&mut stream, "submit", s.change, s.spools)?;
+                    continue 'session;
                 }
                 // Acknowledge only once, after every file has been received.
                 if let Some((change, checksum)) = commit {
@@ -30435,6 +30586,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 spool.abort();
                             }
                         }
+                        s.failed = true;
+                        s.submitted += 1;
                     }
                 } else if let Some(s) = submit.as_mut() {
                     if let Some(depot) = s.current.clone() {
@@ -30442,6 +30595,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             spool.abort();
                         }
                     }
+                    s.failed = true;
+                    s.submitted += 1;
+                }
+                if shelving {
+                    if let Some(s) = shelve.take_if(|s| s.submitted >= s.files.len()) {
+                        refuse_unread(&mut stream, "shelve", s.change, s.spools)?;
+                    }
+                } else if let Some(s) = submit.take_if(|s| s.submitted >= s.files.len()) {
+                    park_opens(&mut state.write_ok(), s.change, &s.desc, &user, &client, &s.files);
+                    refuse_unread(&mut stream, "submit", s.change, s.spools)?;
                 }
             }
 
@@ -30975,6 +31138,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         // Transfer framing only advances spools; it does not mutate State.
         "lbr-WriteFile" | "dm-LbrOpen" | "dm-ShelveOpen" | "dm-AbortCommand"
         | "dm-ForsakeFile" | "lbr-ForsakeFile" | "dm-ReleaseFile" | "dm-OpenFile"
+        | "dm-MoveFile"
         | "dm-TookFile" => true,
         "user-info" | "user-discover" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
         | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
@@ -32495,6 +32659,12 @@ fn open_move(st: &mut State, from: &str, mut target: OpenedFile, own_change: boo
         if matches!(source.action.as_str(), "add" | "branch") {
             target.action = source.action;
         } else if let Some(first) = other.and_then(|key| st.opened.get_mut(&key)) {
+            if first.depot_file == target.depot_file {
+                first.action = "edit".to_string();
+                first.moved.clear();
+                first.change = target.change;
+                return;
+            }
             target.moved = first.depot_file.clone();
             first.moved = target.depot_file.clone();
             first.change = target.change;
@@ -32529,6 +32699,51 @@ fn open_unshelved(st: &mut State, file: OpenedFile, base: u32) {
         st.have_rev.insert(hk, base);
     }
     st.opened.insert(file.key(), file);
+}
+
+/// Keeps the files of a submit that failed together in pending change `change`.
+fn park_opens(st: &mut State, change: u32, desc: &str, user: &str, client: &str, files: &[(String, String)]) {
+    for (_, local) in files {
+        if let Some(open) = st.opened.get_mut(&open_key(client, local)) {
+            open.change = change;
+        }
+    }
+    if st.changes.contains_key(&change) {
+        return;
+    }
+    let record = ChangeRecord {
+        number: change,
+        user: user.to_string(),
+        client: client.to_string(),
+        time: unix_now(),
+        description: desc.to_string(),
+        files: files.iter().map(|(depot, _)| depot.clone()).collect(),
+        status: "pending".to_string(),
+        shelved: Vec::new(),
+        unsubmitted: false,
+        shelf_specs: Vec::new(),
+        global: false,
+    };
+    st.changes.insert(change, record);
+}
+
+/// Ends a submit or shelve of which the client could not read a file.
+fn refuse_unread(
+    stream: &mut impl Write,
+    command: &str,
+    change: u32,
+    mut spools: HashMap<String, Spool>,
+) -> std::io::Result<()> {
+    abort_spools(&mut spools);
+    let (name, number) = (if command == "submit" { "Submit" } else { "Shelve" }, change.to_string());
+    send_message_line(
+        stream,
+        "839195694",
+        "%name% aborted -- fix problems then use 'p4 %command% -c %change%'.",
+        &[("name", name), ("command", command), ("change", &number)],
+    )?;
+    send_message_line(stream, "839195694", "Some file(s) could not be transferred from client.", &[])?;
+    send_release(stream)
 }
 
 /// Adds the other half of every move in `files`.
@@ -39424,6 +39639,8 @@ struct MoveRequest {
     from: String,
     to: String,
     preview: bool,
+    /// `-k`: the client has moved the file already.
+    keep: bool,
     change: Option<u32>,
     filetype: Option<String>,
 }
@@ -39434,6 +39651,7 @@ fn parse_move_args(args: &[&[u8]]) -> Option<MoveRequest> {
         from: String::new(),
         to: String::new(),
         preview: false,
+        keep: false,
         change: None,
         filetype: None,
     };
@@ -39450,13 +39668,17 @@ fn parse_move_args(args: &[&[u8]]) -> Option<MoveRequest> {
         }
         match arg.as_str() {
             "-n" => request.preview = true,
-            "-f" | "-k" | "-r" | "-M" => {}
+            "-k" => request.keep = true,
+            "-f" | "-r" | "-M" => {}
             "-c" => {
                 i += 1;
                 let value = args.get(i)?;
-                match String::from_utf8_lossy(value).parse::<u32>() {
+                match String::from_utf8_lossy(value).as_ref() {
+                    "default" => request.change = Some(0),
+                    value => match value.parse::<u32>() {
                     Ok(number) if number > 0 => request.change = Some(number),
                     _ => return None,
+                    },
                 }
             }
             "-t" => {
@@ -44122,6 +44344,13 @@ mod stream_creation_tests {
             assert_eq!((old[0].1, old[0].2), (3, 1));
         }
 
+        // Deleting one shelved file keeps the others.
+        let drop_one = cwd_args("user-shelve", &ws, &["-d", "-c", "9", "//depot/new"]);
+        let shelf = state.read_ok().changes[&9].clone();
+        run(&root, &state, &[drop_one]);
+        assert_eq!(state.read_ok().changes[&9].shelved.len(), shelf.shelved.len() - 1);
+        state.write_ok().changes.insert(9, shelf);
+
         // Everything open already: nobody answers, the client still goes on.
         let frames = run(&root, &state, &[ask(&["//depot/a", "//depot/b"])]);
         assert_eq!((sent(&frames).len(), released(&frames)), (0, 1), "{frames:?}");
@@ -44188,6 +44417,72 @@ mod stream_creation_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Another program moves and deletes files when told to, and keeps silent
+    /// about a file it could not touch.
+    #[test]
+    fn another_program_changes_its_disk_before_the_open_counts() {
+        let (root, state, ws) = case_workspace("foreign");
+        for name in ["a", "b", "c"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}"), b"one\n", "add");
+        }
+        // Answers the flushes only: the client did none of what it was told.
+        let refuse = |func: &str, args: &[&str]| {
+            let mut ask = cwd_args(func, &ws, args);
+            ask.put("prog", "p4");
+            let flush = |at: usize| {
+                let mut flush = cwd_args("flush2", &ws, &[]);
+                flush.put("fseq", at.to_string());
+                flush
+            };
+            run(&root, &state, &[ask, flush(1), flush(2)])
+        };
+        let count = |frames: &[Message], func: &str| frames.iter().filter(|f| f.func() == Some(func)).count();
+
+        // It kept a writable copy, so nothing is open, and the command ends.
+        let frames = refuse("user-delete", &["a", "b"]);
+        let gone = frames.iter().filter(|f| f.func() == Some("client-DeleteFile"));
+        assert!(gone.clone().all(|f| f.get_str("noclobber") == Some("true")));
+        assert_eq!((gone.count(), count(&frames, "release")), (2, 1), "{frames:?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        // The same for a move whose target exists on the disk.
+        let edit = cwd_args("user-edit", &ws, &["a"]);
+        run(&root, &state, &[edit]);
+        let frames = refuse("user-move", &["a", "a2"]);
+        assert_eq!((count(&frames, "client-MoveFile"), count(&frames, "release")), (1, 1), "{frames:?}");
+        assert_eq!(state.read_ok().opened.values().next().unwrap().action, "edit");
+
+        // A file it cannot read ends the submit; the files wait in the change.
+        state.write_ok().opened.clear();
+        run(&root, &state, &[cwd_args("user-edit", &ws, &["a", "b"])]);
+        let open = |name: &str| {
+            let mut open = cwd_args("dm-LbrOpen", &ws, &[]);
+            open.put("path", format!("{ws}/{name}"));
+            open
+        };
+        let answer = |func: &str| {
+            let mut answer = cwd_args(func, &ws, &[]);
+            answer.put("handle", "submit");
+            answer
+        };
+        for bad_first in [true, false] {
+            let keys: Vec<String> = state.read_ok().opened.keys().cloned().collect();
+            for key in keys {
+                state.write_ok().opened.get_mut(&key).unwrap().change = 0;
+            }
+            let ends = if bad_first { ["lbr-ForsakeFile", "dm-SubmitFile"] } else { ["dm-SubmitFile", "lbr-ForsakeFile"] };
+            let submit = cwd_args("user-submit", &ws, &["-d", "x"]);
+            let frames = run(&root, &state, &[submit, open("a"), answer(ends[0]), open("b"), answer(ends[1])]);
+            assert_eq!((count(&frames, "release"), count(&frames, "client-Ack")), (1, 0), "{frames:?}");
+            let st = state.read_ok();
+            let change = st.opened.values().next().unwrap().change;
+            assert!(change > 0 && st.opened.values().all(|open| open.change == change));
+            assert_eq!(st.changes[&change].status, "pending");
+            assert_eq!(st.files["//depot/a"].head_rev, 1);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The same folder path on two machines is two workspaces.
     #[test]
     fn two_workspaces_at_one_path_keep_their_own_opens() {
@@ -44234,6 +44529,10 @@ mod stream_creation_tests {
 
     #[test]
     fn an_operand_with_a_folder_never_selects_a_namesake() {
+        // Other tests switch the metadata store on for the whole process.
+        let _env = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let (root, state, ws) = case_workspace("namesake");
         state.write_ok().case_insensitive = false;
         let (a, b) = ("//depot/a/same.txt", "//depot/b/same.txt");
@@ -54442,6 +54741,7 @@ mod metadata_read_tests {
 
     #[test]
     fn flag_off_and_missing_store_keep_the_snapshot_path() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         std::env::remove_var("FORCECRAFT_METADATA_STORE");
         assert!(!metadata_store_reads());

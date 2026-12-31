@@ -871,11 +871,12 @@ run_action "submit on =write-denied path" denied plain submit -d "authz denied s
 run_action "revert denied submit" allowed plain revert //...
 
 # Positive write control: the same operation succeeds where write is granted.
-chmod u+w "$WS_P4/writable/writable-item.txt" "$WS_FCC/writable/writable-item.txt"
-printf 'writable modified\n' >"$WS_P4/writable/writable-item.txt"
-printf 'writable modified\n' >"$WS_FCC/writable/writable-item.txt"
-require_ok_as "$PLAIN" "$CLIENT_P4" "$WS_P4" "p4 edit writable for submit" edit //depot/writable/writable-item.txt
-require_ok_as "$PLAIN" "$CLIENT_FCC" "$WS_FCC" "fcc edit writable for submit" edit //depot/writable/writable-item.txt
+# Each side has its own file: the second submit of one file would be outdated.
+chmod u+w "$WS_P4/writable/lock-p4.txt" "$WS_FCC/writable/lock-fcc.txt"
+printf 'writable modified\n' >"$WS_P4/writable/lock-p4.txt"
+printf 'writable modified\n' >"$WS_FCC/writable/lock-fcc.txt"
+require_ok_as "$PLAIN" "$CLIENT_P4" "$WS_P4" "p4 edit writable for submit" edit //depot/writable/lock-p4.txt
+require_ok_as "$PLAIN" "$CLIENT_FCC" "$WS_FCC" "fcc edit writable for submit" edit //depot/writable/lock-fcc.txt
 run_action "submit on write-granted path allowed" allowed plain submit -d "authz allowed submit"
 
 run_action "integrate =branch denied" denied plain \

@@ -7,6 +7,29 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
+Run on **2026-12-31** on Linux x86_64 with fork #140, which added cases that
+write: adding, editing, deleting, moving, merging, changelists, shelves,
+branches, labels and undo, comparing the files left on disk too.
+
+| Item | Value |
+|---|---|
+| Reference server and client | version 2026.2, build 3151160 |
+| Compared cases | **263** |
+| Matched | **184** |
+| Known differences | **79**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Script exit status | **0** |
+
+A known difference does not fail the run. A listed case that matches again does,
+until its line is removed, so the list cannot go stale. The ones that matter
+most: integrating a folder finds nothing, the reference client cannot merge
+here, and `sync` of a folder ignores a label, a change number or `#none`.
+
+A new 2026.2 database refuses users without a password. The script therefore
+starts it once, stops it, sets `security` and `dm.user.noautocreate` back, and
+starts it again.
+
+## Earlier result: 81 cases, version 2025.2
+
 Run on **2026-11-28** on Linux x86_64 after the SQLite, quota, lazy-body and
 open-file sync work (the 2026-11-25 result was also 73/73; the eight open-file
 sync cases bring the current matrix to 81):
@@ -114,10 +137,11 @@ By default the harness uses `p4d` and `p4` from `PATH`. Set `P4D_BIN`/`P4BIN`
 if the official tools live elsewhere. Missing tools are a hard error: the
 script prints a clear message and exits `2`; it never silently skips.
 
-Exit status is `0` only when every compared case matches, `1` when at least one
-case diverges, and `2` for usage errors, missing binaries, server startup
-failure, or setup failure. If `p4d`, `p4`, or the ForceCraft server is missing,
-the script prints a clear message and exits `2`.
+Exit status is `0` when every case matches or is a listed known difference, `1`
+when another case diverges or a listed one matches again, and `2` for usage
+errors, missing binaries, server startup failure, or setup failure. If `p4d`,
+`p4`, or the ForceCraft server is missing, the script prints a clear message and
+exits `2`.
 
 ### CI
 
@@ -149,6 +173,8 @@ but its output is not part of the pass/fail matrix. The compared matrix is:
 - negative cases: missing change `987654`, missing stream
   `//depot/no-such-stream-<tag>`, missing file
   `//depot/no-such-file-<tag>.txt`
+- since fork #140, the writing cases named above; each group works in its own
+  folder, so one difference does not spoil the next
 - a later write flow: `add -n`, `add`, `submit`, `edit`, `lock`, `unlock`,
   `revert`, and `sync` with a third change
 
@@ -159,9 +185,8 @@ server, not a fully configured site.
 
 ### Not covered
 
-Not exercised by this harness: full file-transfer `sync`, `diff`,
-`integrate`/`merge`/`resolve`, `shelve`/`unshelve`, `labelsync`/`tag`, job
-creation/fixes, created labels/branches/streams/graph repos, installed
+Not exercised by this harness: job creation/fixes, created
+branches/streams/graph repos, installed
 protection tables, login/tickets/TLS/security levels, multiple users or
 clients, restart and durability, checkpoints/journals/admin, proxy/broker
 topologies, multi-server replication,
@@ -436,14 +461,13 @@ comment/formatting divergence.
   on 2026-11-25.** They were spec help/template and default-field differences
   (D5, D6, D7), plus server-internal counters, default protections, typemap
   help, and configure reporting (D1, D2, D3, D4). The D entries are history; the
-  current matrix contains no open divergence.
+  open ones are in `scripts/parity-server.known`.
 - **Keep the fixed cases covered.** `describe` history/`-s`/`-ds`, `annotate`,
   empty `opened`/`opened -a`, binary `print`, `print -a`, `filelog -m`,
   `fstat -T`, `spec stream`, missing change, and missing file now match; do not
   drop those cases from the matrix when editing the harness.
-- **Do not treat 81/81 as overall parity.** This matrix is deliberately narrow:
-  one user, one workspace, fresh defaults, three changes, and a small set of
-  mutations.
+- **Do not treat a green run as overall parity.** It still has one user, one
+  workspace and fresh defaults, and known differences do not fail it.
 - **Keep the reference version pinned** in the run record above. A different
   `p4d`/`p4` release can change help text, defaults, or error wording and must
   be recorded as a new run.
