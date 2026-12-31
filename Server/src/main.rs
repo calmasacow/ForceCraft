@@ -37,6 +37,7 @@ mod hosted_ops;
 #[allow(dead_code)]
 mod hosted_review;
 mod clients;
+mod changes;
 mod grep;
 mod integrate;
 mod jobs;
@@ -17635,7 +17636,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-changes" | "user-changelists" => send_changes(&mut stream, state, &msg, &user)?,
+            "user-changes" | "user-changelists" => {
+                changes::answer(&mut stream, state, root, (&client, &user, &cwd), &msg)?
+            },
 
             "user-users" => send_users(&mut stream, state, &msg)?,
 
@@ -34986,137 +34989,6 @@ fn send_fstat(
         send(stream, &m)?;
     }
     Ok(())
-}
-
-fn send_changes(
-    stream: &mut impl Write,
-    state: &Arc<RwLock<State>>,
-    msg: &Message,
-    user: &str,
-) -> std::io::Result<()> {
-    let mut status_filter: Option<String> = None;
-    let mut client_filter: Option<String> = None;
-    let mut user_filter: Option<String> = None;
-    let mut max = usize::MAX;
-    let long = msg.args().iter().any(|a| *a == b"-l".as_slice());
-    let args = msg.args();
-    let mut file_patterns: Vec<String> = Vec::new();
-    let mut fi = 0;
-    while fi < args.len() {
-        let a = String::from_utf8_lossy(args[fi]).into_owned();
-        if a == "-s" || a == "-c" || a == "-u" || a == "-m" {
-            fi += 2;
-            continue;
-        }
-        if !a.starts_with('-') {
-            file_patterns.push(a);
-        }
-        fi += 1;
-    }
-    let mut i = 0;
-    while i < args.len() {
-        let a = String::from_utf8_lossy(&args[i]).into_owned();
-        let next = args.get(i + 1).map(|v| String::from_utf8_lossy(v).into_owned());
-        match a.as_str() {
-            "-s" => {
-                status_filter = next.clone();
-                i += 2;
-            }
-            "-c" => {
-                client_filter = next.clone();
-                i += 2;
-            }
-            "-u" => {
-                user_filter = next.clone();
-                i += 2;
-            }
-            "-m" => {
-                if let Some(n) = next.as_deref().and_then(|v| v.parse::<usize>().ok()) {
-                    max = n;
-                }
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-
-    let visibility = state.read_ok();
-    let mut list: Vec<&ChangeRecord> = visibility.changes.values().filter(|&c| {
-        let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
-        // Private shelves stay owner-only; global shelves are listed for users
-        // who may read every shelved file. Submitted changes keep their
-        // existing visibility.
-        let is_shelf = status == "shelved" || (status == "pending" && !c.shelved.is_empty());
-        if is_shelf && !shelf_visible_to(&visibility, user, c) {
-            return false;
-        }
-        let ok_status = match status_filter.as_deref() {
-            Some("pending") => status == "pending",
-            Some("shelved") => status == "shelved" || (status == "pending" && !c.shelved.is_empty()),
-            Some("submitted") | None => status == "submitted",
-            Some(other) => status == other,
-        };
-        let ok_client = client_filter.as_deref().map(|v| c.client == v).unwrap_or(true);
-        let ok_user = user_filter.as_deref().map(|v| c.user == v).unwrap_or(true);
-        let ok_files = file_patterns.is_empty()
-            || file_patterns.iter().any(|p| {
-                c.files
-                    .iter()
-                    .any(|f| depot_matches(p, f) || bare_name_eq(p, f))
-            });
-        ok_status && ok_client && ok_user && ok_files
-    }).collect();
-    list.sort_by(|a, b| b.number.cmp(&a.number));
-    list.truncate(max);
-    let list: Vec<ChangeRecord> = list.into_iter().cloned().collect();
-    drop(visibility);
-
-    for c in list {
-        let change = format!("Change {}", c.number);
-        let desc = if long {
-            let body = c
-                .description
-                .lines()
-                .map(|l| format!("\t{}", l))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("\n\n{}\n", body)
-        } else if c.description.is_empty() {
-            String::new()
-        } else {
-            format!(" '{}'", one_line(&c.description))
-        };
-        let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
-        let date = fmt_date(c.time);
-        if status == "submitted" {
-            send_message_line(
-                stream,
-                "352327886",
-                "%change% on %date% by %user%@%client%%description%",
-                &[
-                    ("change", &change),
-                    ("date", &date),
-                    ("user", &c.user),
-                    ("client", &c.client),
-                    ("description", &desc),
-                ],
-            )?;
-        } else {
-            send_message_line(
-                stream,
-                "352327887",
-                "%change% on %date% by %user%@%client% *pending*%description%",
-                &[
-                    ("change", &change),
-                    ("date", &date),
-                    ("user", &c.user),
-                    ("client", &c.client),
-                    ("description", &desc),
-                ],
-            )?;
-        }
-    }
-    send_release(stream)
 }
 
 fn send_change_form(

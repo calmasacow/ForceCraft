@@ -580,12 +580,12 @@ const CHANGES_OPTIONS: &[Opt] = &[
     pass("-m", true),
     pass("-s", true),
     pass("-u", true),
-    refuse("-L", false),
-    refuse("-e", false),
+    pass("-L", false),
+    pass("-e", true),
+    pass("-r", false),
+    pass("-t", false),
     refuse("-f", false),
     refuse("-i", false),
-    refuse("-r", false),
-    refuse("-t", false),
 ];
 
 const DESCRIBE_OPTIONS: &[Opt] = &[
@@ -832,24 +832,11 @@ fn refusal_reason(command: &str, flag: &str) -> String {
             "the submit protocol has no retransfer-suppression field; the client sends the \
              selected file bodies"
         }
-        ("changes", "-L") => {
-            "the changes reply has no second long format; use -l for full descriptions"
-        }
-        ("changes", "-e") => {
-            "the changes reply has no expiry field; remove -e"
-        }
         ("changes", "-f") => {
-            "the changes reply has no force mode; remove -f"
+            "the server has no restricted changelists that it could show; remove -f"
         }
         ("changes", "-i") => {
-            "the server matches change fields case-sensitively and has no case-folding field"
-        }
-        ("changes", "-r") => {
-            "the changes reply is always newest first; the protocol has no reverse-order field"
-        }
-        ("changes", "-t") => {
-            "the changes reply has no time-window filter field; use the date in the output to \
-             select records"
+            "the server does not look up the changes that came in through an integration"
         }
         ("describe", "-O") => {
             "this client has no output-file redirection for describe; redirect standard output"
@@ -3737,13 +3724,16 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
         "changes" | "changelists" => {
             "options:\n\
              \x20 -c CLIENT       list changes recorded for CLIENT\n\
+             \x20 -e CHANGE       leave out the changes before number CHANGE\n\
              \x20 -l              show the full description for each change\n\
+             \x20 -L              show the first 250 bytes of each description\n\
              \x20 -m MAX          stop after MAX changes\n\
+             \x20 -r              oldest change first\n\
              \x20 -s STATUS       select pending, shelved or submitted records\n\
+             \x20 -t              show the time as well as the date\n\
              \x20 -u USER         list changes recorded for USER\n\
-             \x20 -L, -e, -f, -i, -r, -t  refused: the changes reply has no second long form,\n\
-             \x20  expiry, force, case-folding, reverse-order or time-window\n\
-             \x20  field\n"
+             \x20 -f, -i          refused: the server has no restricted changelists and\n\
+             \x20  does not follow integrations here\n"
         }
         "describe" => {
             "options:\n\
@@ -4015,8 +4005,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "changes",
         summary: "list changelists",
-        usage: "changes [-s STATUS] [-l] [-c CLIENT] [-u USER] [-m MAX] [FILE ...]",
-        detail: "Lists changelists, submitted by default. `-s` selects `pending`, `shelved`, `submitted` or another stored status; `-l` prints full descriptions; `-c` and `-u` filter by client and user; `-m` caps the rows. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
+        usage: "changes [-s STATUS] [-l | -L] [-t] [-r] [-e CHANGE] [-c CLIENT] [-u USER] [-m MAX] [FILE[REVISIONS] ...]",
+        detail: "Lists changelists, the newest first; those that touched the files named, if there are any. `-s` selects `pending`, `shelved` or `submitted`; with files the default is `submitted`. A file can have revisions, such as `//depot/a/...@10,@20`. `-l` prints full descriptions and `-L` their start; `-t` adds the time and `-r` turns the order around; `-e`, `-c` and `-u` filter by first number, client and user; `-m` caps the rows for each file named. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
     },
     CommandDoc {
         topic: "describe",
@@ -7607,12 +7597,8 @@ mod tests {
             ("submit", "-So"),
             ("submit", "-Sx"),
             ("submit", "--noretransfer"),
-            ("changes", "-L"),
-            ("changes", "-e"),
             ("changes", "-f"),
             ("changes", "-i"),
-            ("changes", "-r"),
-            ("changes", "-t"),
             ("describe", "-O"),
             ("describe", "-S"),
             ("describe", "-a"),
@@ -7693,7 +7679,7 @@ mod tests {
     fn alias_commands_use_canonical_refusal_text() {
         for (command, flag, needle) in [
             ("update", "-p", "parallel worker pool"),
-            ("changelists", "-e", "expiry field"),
+            ("changelists", "-f", "restricted changelists"),
             ("rec", "-w", "preview-only-adds mode"),
         ] {
             let error = validate_command_options(command, &strings(&[flag]))
@@ -7744,7 +7730,7 @@ mod tests {
             ("fstat", vec!["-T FIELDS", "-F, -L, -c, -e, -m, -r"]),
             ("sync", vec!["-f", "--sync-time"]),
             ("submit", vec!["-c CHANGE", "--noretransfer"]),
-            ("changes", vec!["-c CLIENT", "-L, -e, -f, -i, -r, -t"]),
+            ("changes", vec!["-c CLIENT", "-f, -i"]),
             ("describe", vec!["-d", "-O, -S, -a, -m"]),
             ("passwd", vec!["-O, -P"]),
             ("reconcile", vec!["-c CHANGE", "-w, -l, -m"]),

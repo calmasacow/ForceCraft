@@ -102,9 +102,12 @@ impl Browser {
         };
         let path = row.path.clone();
         match row.kind {
-            Kind::Change | Kind::Past | Kind::Stream | Kind::Label | Kind::Job => {
-                self.refuse("Choose a file first".into(), cx)
-            }
+            Kind::Change
+            | Kind::Past
+            | Kind::Stream
+            | Kind::Label
+            | Kind::Job
+            | Kind::Submitted => self.refuse("Choose a file first".into(), cx),
             Kind::Depot => self.act(Action::Edit, path, cx),
             // The server would revert one half and leave the other open.
             Kind::Open if row.action.starts_with("move/") => {
@@ -400,6 +403,20 @@ impl Browser {
         }
         let scope = format!("{folder}...{rev}");
         self.fill(Some(query::search_path(names, &scope, text)), cx);
+    }
+
+    /// Lists the submitted changelists with files in the depot path, those in
+    /// deeper folders too.
+    pub fn list_changes(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.read(cx).text().trim().to_string();
+        let path = match path.strip_suffix("/*") {
+            Some(folder) => format!("{folder}/..."),
+            None => path,
+        };
+        match query::depot_path(&path) {
+            Ok(path) => self.fill(Some(query::changes_path(&path)), cx),
+            Err(reason) => self.refuse(format!("Depot path: {reason}"), cx),
+        }
     }
 
     /// Lists the jobs that fit the field, for this changelist or none.
@@ -1028,7 +1045,7 @@ fn changelist(browser: &Browser) -> Option<Change> {
 
 /// The changelist new files go to: the chosen one, if a list of them is shown.
 fn target(browser: &Browser) -> u32 {
-    let shown = browser.listed.is_none() && browser.behind.is_none();
+    let shown = browser.listed.is_none() && browser.behind.is_empty();
     let change = changelist(browser).filter(|_| shown);
     change.map_or(0, |change| change.number)
 }
@@ -1074,8 +1091,15 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         .border_t_1()
         .border_color(rgb(BORDER));
     // The file actions mean the newest revision, not the chosen one.
-    if browser.behind.is_some() {
-        let back = button("back", "Back to files", browser.running.is_none());
+    if !browser.behind.is_empty() {
+        let back = format!("Back to {}", browser.back());
+        let back = button("back", back, browser.running.is_none());
+        let history = button("history", "History", browser.running.is_none()).on_click(
+            cx.listener(|this, _, window, cx| {
+                window.focus(&this.files.clone(), cx);
+                this.show_history(cx);
+            }),
+        );
         let compare = button(
             "compare",
             "Compare with previous",
@@ -1087,6 +1111,7 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 .flex()
                 .gap_3()
                 .child(compare)
+                .when(!browser.past(), |s| s.child(history))
                 .child(back.on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.files.clone(), cx);
                     this.close_history(cx);
@@ -1098,6 +1123,17 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     }
     if browser.listed.as_deref() == Some(query::LABELS) {
         return bar.child(labels(browser, cx));
+    }
+    let changes = browser.listed.as_deref().and_then(query::changes_of);
+    if changes.is_some() {
+        let ready = browser.running.is_none() && kind == Some(Kind::Submitted);
+        let files = button("change-files", "Show files", ready).on_click(cx.listener(
+            |this, _, window, cx| {
+                window.focus(&this.files.clone(), cx);
+                this.show_change_files(cx);
+            },
+        ));
+        return bar.child(div().flex().child(files));
     }
     if let Some((change, _)) = browser.listed.as_deref().and_then(query::jobs_of) {
         return bar.child(jobs(browser, change, cx));

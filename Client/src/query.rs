@@ -84,7 +84,7 @@ impl Ui for Sink<'_> {
 }
 
 /// The first line of the description in `record`, without the quotes around it.
-fn description(record: &Value) -> String {
+pub fn description(record: &Value) -> String {
     let text = record["description"].as_str().unwrap_or_default().trim();
     let text = text.strip_prefix('\'').unwrap_or(text);
     let text = text.strip_suffix('\'').unwrap_or(text);
@@ -408,7 +408,7 @@ pub(crate) fn changelists(
         let summary = records(
             cfg,
             "user-changes",
-            &["-s", status, "-c", &cfg.client, "-m", &MAX_CHANGES.to_string()],
+            &["-s", status, "-c", &cfg.client, "-m", &MAX_CHANGES.to_string(), "-L"],
             "change",
             MAX_CHANGES,
             cancel,

@@ -15881,6 +15881,13 @@ fn parse_have_entry_full(line: &str) -> Option<(String, u32, String)> {
     Some((depot.to_string(), rev, local))
 }
 
+/// Submitted changelists with as much of the description as one row can show.
+fn submitted_change_args(most: Option<String>) -> Vec<String> {
+    let most = most.map(|most| ["-m".to_string(), most]);
+    let args = ["-L", "-s", "submitted"].map(str::to_string);
+    args.into_iter().chain(most.into_iter().flatten()).collect()
+}
+
 fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
     let rest = line.trim().strip_prefix("Change ")?;
     let (number, rest) = rest.split_once(' ')?;
@@ -15891,11 +15898,15 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
     } else {
         (String::new(), rest.to_string())
     };
-    let (who, description) = rest
-        .split_once(" '")
-        // Some servers print the line end as a space.
-        .map(|(who, desc)| (who, desc.trim_end_matches('\'').trim_end()))
-        .unwrap_or((rest.as_str(), ""));
+    let (who, description) = match rest.split_once('\n') {
+        // The form with a longer description, on lines of its own.
+        Some((who, text)) => (who, text.split_whitespace().collect::<Vec<_>>().join(" ")),
+        None => rest
+            .split_once(" '")
+            // Some servers print the line end as a space.
+            .map(|(who, desc)| (who, desc.trim_end_matches('\'').trim_end().to_string()))
+            .unwrap_or((rest.as_str(), String::new())),
+    };
     let (user, client) = who.split_once('@').unwrap_or((who, ""));
     let client = client.strip_suffix(" *pending*").unwrap_or(client);
     Some(ChangeEntry {
@@ -15903,7 +15914,7 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
         date,
         user: user.to_string(),
         client: client.to_string(),
-        description: description.to_string(),
+        description,
     })
 }
 
@@ -30625,7 +30636,7 @@ impl App {
             4 => self.start(
                 Job::DashSubmitted,
                 "user-changes",
-                vec!["-m".to_string(), self.dashboard_recent_limit.to_string()],
+                submitted_change_args(Some(self.dashboard_recent_limit.to_string())),
             ),
             5 => self.start(Job::DashJobs, "user-jobs", vec![]),
             6 => self.start(Job::DashFixes, "user-fixes", vec![]),
@@ -32898,7 +32909,7 @@ impl App {
             MainTab::Pending => self.start(Job::Opened, "user-opened", vec![]),
             MainTab::History => self.refresh_history(true),
             MainTab::Submitted => {
-                self.start(Job::Changes, "user-changes", vec![])
+                self.start(Job::Changes, "user-changes", submitted_change_args(None))
             }
             MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec!["-h".to_string()]),
             MainTab::Streams => self.start(Job::Streams, "user-streams", vec!["--meta".to_string()]),
@@ -34669,6 +34680,8 @@ impl App {
         vec![
             "-s".to_string(),
             "pending".to_string(),
+            // Without this only the first few words of a description come.
+            "-L".to_string(),
             "-u".to_string(),
             self.user.clone(),
             "-c".to_string(),
@@ -34680,7 +34693,7 @@ impl App {
         // The server hides other users' private shelves. Do not pin the query
         // to this user/client: that would also hide global shelves created by
         // another user or workspace.
-        vec!["-s".to_string(), "shelved".to_string()]
+        ["-s", "shelved", "-L"].map(str::to_string).to_vec()
     }
 
     /// Refresh the Pending view and restore the given changelist selection once
@@ -69756,7 +69769,7 @@ impl App {
         } else {
             self.submitted_reselect = Some(number);
             if self.changes.is_empty() {
-                self.start(Job::Changes, "user-changes", vec![]);
+                self.start(Job::Changes, "user-changes", submitted_change_args(None));
             } else {
                 self.restore_submitted_reselection();
             }
@@ -91361,9 +91374,16 @@ mod shelf_workflow_tests {
     }
 
     #[test]
+    fn a_change_with_a_longer_description_is_read() {
+        let entry = parse_change_entry("Change 7 on 2026/12/31 by ann@ws *pending*\n\n\tone\n\t\n\t two\n").unwrap();
+        let read = (entry.number, &*entry.user, &*entry.client, &*entry.description);
+        assert_eq!(read, (7, "ann", "ws", "one two"));
+    }
+
+    #[test]
     fn shelf_query_no_longer_pins_the_listing_to_one_user_or_client() {
         let (app, _settings) = test_app("shelf-global-query");
-        assert_eq!(app.shelf_change_args(), vec!["-s".to_string(), "shelved".to_string()]);
+        assert_eq!(app.shelf_change_args(), ["-s", "shelved", "-L"]);
     }
 
     #[test]

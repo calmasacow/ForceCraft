@@ -1,6 +1,6 @@
 //! The text of one revision, read-only, below the file list.
 
-use crate::query::{self, Kind, Row};
+use crate::query::{self, Kind, Listing, Row};
 use crate::shell::button;
 use crate::{
     Bottom, Browser, PageDown, PageUp, Top, ACCENT, ADDED, BORDER, ERROR, MUTED, PANEL, SELECTION,
@@ -102,16 +102,18 @@ impl Browser {
             return;
         }
         self.preview = None;
-        let job = (row.kind == Kind::Job).then(|| row.path.clone());
+        let form = matches!(row.kind, Kind::Job | Kind::Submitted);
+        let form = form.then(|| (row.kind == Kind::Job, row.path.clone()));
         let title = match row.kind {
             Kind::Job => format!("Job {}", row.path),
+            Kind::Submitted => format!("Changelist {}", row.path),
             Kind::Open => format!("{}{} without your edits", row.path, row.rev),
             _ => format!("{}{}", row.path, row.rev),
         };
         let found = row.filetype.parse::<usize>().ok();
         let found = found.filter(|_| row.kind == Kind::Depot && !row.note.is_empty());
         let spec = match text_of(row) {
-            _ if job.is_some() => String::new(),
+            _ if form.is_some() => String::new(),
             Ok(spec) => spec,
             Err(reason) => return self.refuse(reason, cx),
         };
@@ -121,9 +123,12 @@ impl Browser {
         };
         let (cancel, proxy) = (self.occupy("Reading…", cx), self.proxy.clone());
         let work = cx.background_spawn(async move {
-            if let Some(job) = job {
-                let text =
-                    forcecraft_client::workspace::show_job(&cfg, &job, &cancel, proxy.as_ref())?;
+            if let Some((job, name)) = form {
+                let show = match job {
+                    true => forcecraft_client::workspace::show_job,
+                    false => forcecraft_client::workspace::show_change,
+                };
+                let text = show(&cfg, &name, &cancel, proxy.as_ref())?;
                 return Ok(lines(text.as_bytes())?);
             }
             let read = |cancel: &CancelToken| {
@@ -179,28 +184,90 @@ impl Browser {
                     (1, _) => "1 revision".into(),
                     (n, _) => format!("{n} revisions"),
                 };
-                let files = std::mem::replace(&mut this.listing, new);
-                this.behind = Some((files, std::mem::take(&mut this.cursor)));
-                this.preview = None;
-                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                this.say(status, cx);
+                this.cover(new, this.listed.clone(), status, cx);
             });
         })
         .detach();
     }
 
-    /// Compares the current revision of a history with the one before it.
-    pub fn show_revision_changes(&mut self, cx: &mut Context<Self>) {
-        let rows = &self.listing.rows;
-        let Some(new) = rows.get(self.cursor).filter(|row| row.kind == Kind::Past) else {
+    /// Puts `new` in the place of the list until it is closed.
+    fn cover(
+        &mut self,
+        new: Listing,
+        listed: Option<String>,
+        status: String,
+        cx: &mut Context<Self>,
+    ) {
+        let old = std::mem::replace(&mut self.listing, new);
+        let listed = std::mem::replace(&mut self.listed, listed);
+        self.behind
+            .push((listed, old, std::mem::take(&mut self.cursor)));
+        self.preview = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.say(status, cx);
+    }
+
+    /// Puts the files of the current changelist in the place of the list.
+    pub fn show_change_files(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(row) = row.filter(|row| row.kind == Kind::Submitted) else {
             return;
         };
         if self.running.is_some() {
             return;
         }
+        let number = row.path.clone();
+        let cfg = match self.fields.read(cx).config(&self.cfg) {
+            Ok(cfg) => cfg,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        let (cancel, proxy) = (self.occupy("Reading the files…", cx), self.proxy.clone());
+        let path = query::change_path(&number);
+        let asked = path.clone();
+        let work =
+            cx.background_spawn(async move { query::list(&cfg, &asked, &cancel, proxy.as_ref()) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(new) = this.settle(result, cx) else {
+                    return;
+                };
+                let status = match (new.rows.len(), new.truncated) {
+                    (0, _) => {
+                        let reason = "Changelist {} has no files, or none you may see";
+                        return this.refuse(reason.replace("{}", &number), cx);
+                    }
+                    (n, true) => format!("First {n} files of changelist {number}"),
+                    (1, _) => format!("1 file in changelist {number}"),
+                    (n, _) => format!("{n} files in changelist {number}"),
+                };
+                this.cover(new, Some(path), status, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Compares the current revision of a history or of a changelist with the
+    /// one before it.
+    pub fn show_revision_changes(&mut self, cx: &mut Context<Self>) {
+        let rows = &self.listing.rows;
+        let Some(new) = rows.get(self.cursor) else {
+            return;
+        };
+        let past = new.kind == Kind::Past;
+        if !past && (new.kind != Kind::Depot || self.behind.is_empty()) {
+            return;
+        }
+        if self.running.is_some() {
+            return;
+        }
         self.preview = None;
-        let old = rows.get(self.cursor + 1);
-        if old.is_none() && self.listing.truncated {
+        let guess = before(new);
+        let old = match past {
+            true => rows.get(self.cursor + 1),
+            false => guess.as_ref(),
+        };
+        if past && old.is_none() && self.listing.truncated {
             let reason = "The revision before this one is not in the list; use fcc diff2";
             return self.refuse(reason.into(), cx);
         }
@@ -212,7 +279,8 @@ impl Browser {
         };
         let title = match old {
             Some(old) => format!("{}{} against {}", new.path, new.rev, old.rev),
-            None => format!("{}{}, the first revision", new.path, new.rev),
+            None if past => format!("{}{}, the first revision", new.path, new.rev),
+            None => format!("{}{}, a new file", new.path, new.rev),
         };
         let cfg = match self.fields.read(cx).config(&self.cfg) {
             Ok(cfg) => cfg,
@@ -241,17 +309,29 @@ impl Browser {
         }
     }
 
-    /// Goes from a history back to the list it was asked from.
+    /// Goes from a history or the files of a changelist back to the list it was
+    /// asked from.
     pub fn close_history(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
-        if let Some((files, cursor)) = self.behind.take() {
+        if let Some((listed, files, cursor)) = self.behind.pop() {
+            self.listed = listed;
             self.listing = files;
             self.preview = None;
             self.select(cursor, cx);
-            self.say("Back at the files", cx);
+            self.say(format!("Back at the {}", self.back()), cx);
         }
+    }
+
+    /// What is listed below a history or the files of a changelist.
+    pub fn back(&self) -> &'static str {
+        let listed = match self.behind.last() {
+            Some((listed, ..)) => listed,
+            None => &self.listed,
+        };
+        let changes = listed.as_deref().and_then(query::changes_of);
+        changes.map_or("files", |_| "changelists")
     }
 
     fn show_lines(
@@ -330,6 +410,23 @@ impl Browser {
     }
 }
 
+/// The revision before that of `row`, unless the file was new with it.
+fn before(row: &Row) -> Option<Row> {
+    if matches!(
+        row.action.as_str(),
+        "add" | "branch" | "move/add" | "import"
+    ) {
+        return None;
+    }
+    let rev: u32 = row.rev.strip_prefix('#')?.parse().ok()?;
+    let rev = rev.checked_sub(1).filter(|rev| *rev > 0)?;
+    Some(Row {
+        rev: format!("#{rev}"),
+        action: "edit".into(),
+        ..row.clone()
+    })
+}
+
 /// The request for exactly the revision the list showed.
 pub fn text_of(row: &Row) -> Result<String, String> {
     let Row { path, rev, .. } = row;
@@ -338,7 +435,7 @@ pub fn text_of(row: &Row) -> Result<String, String> {
         "add" | "branch" | "move/add" | "import"
     );
     match row.kind {
-        Kind::Change | Kind::Stream | Kind::Label | Kind::Job => {
+        Kind::Change | Kind::Stream | Kind::Label | Kind::Job | Kind::Submitted => {
             return Err("Choose a file to see its text".into())
         }
         Kind::Open if new => {

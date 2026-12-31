@@ -5052,3 +5052,4 @@ ships in both 17-entry release archives.
 | [`1830-labels.txt`](1830-labels.txt) | fork #160 | The native window lists labels, fills them and gets their files; our server honours label locks, views, names and filters. |
 | [`1831-jobs.txt`](1831-jobs.txt) | fork #162 | The native window finds, makes, edits and closes jobs and ties them to a changelist; our server understands job searches and the `Jobs:` field. |
 | [`1832-search.txt`](1832-search.txt) | fork #164 | The native window searches text and file names and opens a found line; our server reads `grep` patterns, options and revisions like the reference server. |
+| [`1833-submitted-changelists.txt`](1833-submitted-changelists.txt) | fork #166 | The native window lists submitted changelists, their files and differences; our server's `changes` takes the options and revisions of the reference server. |

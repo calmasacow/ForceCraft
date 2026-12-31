@@ -91,8 +91,9 @@ struct Browser {
     /// [`query::LABELS`]; the editor may have moved on. `None` for the open files of the workspace.
     listed: Option<String>,
     listing: Listing,
-    /// The files and the chosen one while `listing` is the history of it.
-    behind: Option<(Listing, usize)>,
+    /// What was listed, its rows and the chosen one while `listing` is the history
+    /// of a file or has the files of a changelist.
+    behind: Vec<(Option<String>, Listing, usize)>,
     status: SharedString,
     failed: bool,
     /// Set while the single worker is alive. A cancelled worker keeps the slot
@@ -175,7 +176,7 @@ impl Browser {
             path,
             listed: None,
             listing: Listing::default(),
-            behind: None,
+            behind: Vec::new(),
             status: "Not loaded".into(),
             failed: false,
             running: None,
@@ -284,7 +285,7 @@ impl Browser {
 
     fn clear_rows(&mut self) {
         self.moving = None;
-        self.behind = None;
+        self.behind.clear();
         self.listing = Listing::default();
         self.cursor = 0;
         self.ask = None;
@@ -450,7 +451,12 @@ impl Browser {
         let jobs = path.is_some_and(|path| query::jobs_of(path).is_some());
         let search = path.and_then(query::search_of);
         let lines = search.is_some_and(|(names, ..)| !names);
+        let changes = path.and_then(query::changes_of).is_some();
         self.status = match (files, listing.truncated, &listing.notice) {
+            (n, true, _) if changes => format!("Newest {n} changelists; narrow the path for older"),
+            (0, _, None) if changes => "No submitted changelist has files there".into(),
+            (1, _, None) if changes => "1 changelist".into(),
+            (n, _, None) if changes => format!("{n} changelists"),
             (n, true, _) if lines => format!("First {n} lines; search a smaller folder for all"),
             (0, _, None) if lines => "Not found in the text of any file".into(),
             (0, false, _) if search.is_some() && !lines => {
@@ -509,6 +515,12 @@ impl Browser {
         cx.notify();
     }
 
+    /// Whether the list is the history of a file.
+    fn past(&self) -> bool {
+        let row = self.listing.rows.first();
+        row.is_some_and(|row| row.kind == Kind::Past)
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let cancelling = self.running.as_ref().is_some_and(|t| t.is_cancelled());
         let label = match (&self.running, cancelling) {
@@ -559,6 +571,10 @@ impl Browser {
                     .on_click(cx.listener(|this, _, _, cx| this.fill(None, cx))),
             )
             .child(
+                shell::button("submitted", "Submitted", self.running.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.list_changes(cx))),
+            )
+            .child(
                 shell::button("streams", "Streams", self.running.is_none()).on_click(
                     cx.listener(|this, _, _, cx| this.fill(Some(query::STREAMS.into()), cx)),
                 ),
@@ -583,24 +599,33 @@ impl Browser {
         let labels = self.listed.as_deref() == Some(query::LABELS);
         let jobs = self.listed.as_deref().and_then(query::jobs_of);
         let search = self.listed.as_deref().and_then(query::search_of);
-        let lines = search.is_some_and(|(names, ..)| !names) && self.behind.is_none();
+        let changes = self.listed.as_deref().and_then(query::changes_of);
+        let past = self.past();
+        let lines = search.is_some_and(|(names, ..)| !names) && !past;
         // Rows stay readable while the path is edited, under their own path.
         let file = match (count, &self.listed) {
             _ if streams => "Stream".into(),
             _ if labels => "Label".into(),
             _ if jobs.is_some() => "Job".into(),
+            _ if past => format!("History of {}", self.listing.rows[0].path),
+            _ if changes.is_some() => {
+                format!("Changelists with files in {}", changes.unwrap_or_default())
+            }
             (0, _) => "File".into(),
-            _ if self.behind.is_some() => format!("History of {}", self.listing.rows[0].path),
             (_, Some(path)) => match search {
                 Some((true, place, text)) => format!("Files named {text} in {place}"),
                 Some((_, place, text)) => format!("Lines with {text} in {place}"),
-                None => format!("Files in {path}"),
+                None => match query::change_of(path) {
+                    Some(number) => format!("Files of changelist {number}"),
+                    None => format!("Files in {path}"),
+                },
             },
             (_, None) => format!("Open files in workspace {}", self.source.workspace),
         };
-        let [rev, action, change, last] = match (streams, self.behind.is_some()) {
+        let [rev, action, change, last] = match (streams, past) {
             (true, _) => ["", "Kind", "Workspace", "Parent"],
             _ if labels => ["", "", "", "Date"],
+            _ if changes.is_some() => ["", "", "User", "Date"],
             _ if lines => ["Rev", "", "", "Line"],
             _ if jobs.is_some_and(|(change, _)| change > 0) => ["Fixed", "Status", "User", "Date"],
             _ if jobs.is_some() => ["", "Status", "User", "Date"],
@@ -632,6 +657,7 @@ impl Browser {
                             None if labels => "No labels to show.",
                             None if jobs.is_some() => "No jobs to show.",
                             None if search.is_some() => "Nothing found.",
+                            None if changes.is_some() => "No changelists to show.",
                             None => "No files to show. Press Ctrl+R to load.",
                         }),
                 )
@@ -684,6 +710,7 @@ impl Browser {
                     Kind::Change => format!("{path}, {action}, {filetype}"),
                     Kind::Past => format!("{rev}, {action}, {change}, {filetype}, {note}"),
                     Kind::Label => format!("{path}, {note}, {filetype}"),
+                    Kind::Submitted => format!("{path}, {note}, {change}, {filetype}"),
                     Kind::Job if rev.is_empty() => {
                         format!("{path}, {note}, {action}, {change}, {filetype}")
                     }
@@ -704,7 +731,7 @@ impl Browser {
                 };
                 let (path, action) = match kind {
                     Kind::Past => (note, action),
-                    Kind::Label | Kind::Job if !note.trim().is_empty() => {
+                    Kind::Label | Kind::Job | Kind::Submitted if !note.trim().is_empty() => {
                         (format!("{path}: {note}"), action)
                     }
                     Kind::Depot if !note.is_empty() => {
@@ -1301,7 +1328,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         // Past the button, into the list.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab down down enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab down down enter");
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
@@ -1469,17 +1496,17 @@ mod tests {
         // First the text goes, then the history.
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |this, _| {
-            assert!(this.behind.is_some() && this.preview.is_none());
+            assert!(!this.behind.is_empty() && this.preview.is_none());
         });
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |this, _| {
-            assert!(this.behind.is_none() && this.preview.is_none());
+            assert!(this.behind.is_empty() && this.preview.is_none());
             assert_eq!((this.listing.rows.len(), this.cursor), (9, 2));
         });
         press(cx, "history");
         server.join().unwrap();
         view.read_with(cx, |this, _| {
-            assert!(this.failed && this.behind.is_none(), "{}", this.status);
+            assert!(this.failed && this.behind.is_empty(), "{}", this.status);
             assert_eq!((this.listing.rows.len(), this.cursor), (9, 2));
         });
     }
@@ -1565,7 +1592,7 @@ mod tests {
         assert!(tree.contains("Changelist 7: fix, 1 file"), "{tree}");
 
         // Neither a changelist nor a new file has text on the server.
-        cx.simulate_keystrokes("tab tab tab tab tab enter down enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab enter down enter");
         view.read_with(cx, |this, _| {
             assert!(this.failed && this.running.is_none(), "{}", this.status);
         });
@@ -2318,6 +2345,94 @@ mod tests {
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "1 file");
             assert_eq!(this.listing.rows[0].path, "//depot/7.txt");
+        });
+        server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn a_submitted_changelist_is_opened_down_to_its_differences(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all};
+        let (port, server) = serve_all(vec![
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-changes"));
+                let args = [
+                    &b"-s"[..],
+                    b"submitted",
+                    b"-L",
+                    b"-m",
+                    b"5001",
+                    b"//depot/x/...",
+                ];
+                assert_eq!(command.args(), args);
+                for (number, text) in [("9", "later"), ("7", "one\n\ttwo")] {
+                    let row = [
+                        ("code0", "352327886"),
+                        ("fmt0", "%change% on %date% by %user%@%client%%description%"),
+                        ("change", &format!("Change {number}")),
+                        ("date", "2026/12/31"),
+                        ("user", "ann"),
+                        ("client", "ws"),
+                        ("description", &format!("\n\n\t{text}\n")),
+                        ("func", "client-Message"),
+                    ];
+                    send(out, &message(&row));
+                }
+            }),
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-change"));
+                assert_eq!(command.args(), [&b"-o"[..], b"7"]);
+                let form =
+                    "# help\nChange:\t7\n\nDate:\tnow\n\nClient:\tws\n\nUser:\tann\n\nStatus:\tsubmitted\n\nDescription:\n\tone\n\ttwo\n";
+                let fields = [("data", form), ("func", "client-OutputData")];
+                send(out, &message(&fields));
+            }),
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-files"));
+                assert_eq!(command.args(), [&b"-m"[..], b"5001", b"//...@=7"]);
+                (3..5).for_each(|ix| send(out, &file(ix)));
+            }),
+            Box::new(|command, out| {
+                assert_eq!(command.args().last(), Some(&&b"//depot/4.txt#2"[..]));
+                let text = [("data", "old\n"), ("func", "client-OutputText")];
+                send(out, &message(&text));
+            }),
+            Box::new(|command, out| {
+                assert_eq!(command.args().last(), Some(&&b"//depot/4.txt#3"[..]));
+                let text = [("data", "new\n"), ("func", "client-OutputText")];
+                send(out, &message(&text));
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//depot/x/*".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |cx: &mut gpui::VisualTestContext, status: &str| {
+            view.read_with(cx, |this, _| assert_eq!(this.status, status));
+        };
+        press(cx, "submitted");
+        says(cx, "2 changelists");
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("7, one, ann, 2026/12/31"), "{tree}");
+        press(cx, "row-1");
+        says(cx, "Changelist 7, 4 lines");
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("ann@ws on now"), "{tree}");
+        press(cx, "change-files");
+        says(cx, "2 files in changelist 7");
+        cx.simulate_keystrokes("down");
+        press(cx, "compare");
+        says(cx, "//depot/4.txt#3 against #2: lines added 1, removed 1");
+        cx.simulate_keystrokes("escape escape");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Back at the changelists");
+            assert_eq!((this.cursor, this.listing.rows.len()), (1, 2));
+            assert!(this.behind.is_empty() && this.preview.is_none());
         });
         server.join().unwrap();
     }

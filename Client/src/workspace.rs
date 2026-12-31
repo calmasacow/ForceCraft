@@ -1635,6 +1635,23 @@ pub fn edit(
     }
 }
 
+/// Who made a changelist, when, and its whole description, to be read.
+pub fn show_change(
+    cfg: &Config,
+    number: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let (outcome, _) = run(cfg, "user-change", &["-o", number], false, cancel, proxy)?;
+    let form = without_help(&outcome.spec.ok_or("the server sent no changelist form")?);
+    if values(&form, "Change") != [number] {
+        return Err(format!("Changelist {number} is gone"));
+    }
+    let [user, client, date] = ["User", "Client", "Date"].map(|name| values(&form, name).join(" "));
+    let text = description(&form).join("\n");
+    Ok(format!("{user}@{client} on {date}\n\n{text}\n"))
+}
+
 /// The form of a pending changelist, or of a new one, without the help.
 fn pending_form(
     cfg: &Config,

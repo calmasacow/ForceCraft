@@ -43,6 +43,24 @@ pub fn search_of(path: &str) -> Option<(bool, &str, &str)> {
     Some((what == "names", scope, text))
 }
 
+/// Likewise the submitted changelists that touched the files of `scope`.
+pub fn changes_path(scope: &str) -> String {
+    format!("changes\t{scope}")
+}
+
+pub fn changes_of(path: &str) -> Option<&str> {
+    path.strip_prefix("changes\t")
+}
+
+/// The files of one submitted changelist, as a depot path.
+pub fn change_path(number: &str) -> String {
+    format!("//...@={number}")
+}
+
+pub fn change_of(path: &str) -> Option<&str> {
+    path.strip_prefix("//...@=")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     /// A submitted revision. With a note it is a line that was searched for: the
@@ -67,6 +85,9 @@ pub enum Kind {
     /// user, the file type its date, and the revision says so if the changelist
     /// fixes it.
     Job,
+    /// A submitted changelist. The path is its number, the note starts its
+    /// description, the change is its user and the file type its date.
+    Submitted,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,6 +149,9 @@ pub fn list(
     }
     if let Some((change, find)) = jobs_of(path) {
         return jobs(cfg, change, find, cancel, proxy);
+    }
+    if let Some(scope) = changes_of(path) {
+        return changes(cfg, scope, cancel, proxy);
     }
     let mut name = None;
     let named;
@@ -215,6 +239,41 @@ fn lines(
                 filetype: field("linenumber"),
                 // Never empty, or it would pass for a file.
                 note: format!("{} ", display(&line.replace('\t', " "))),
+                ..Row::default()
+            });
+        },
+    )?;
+    Ok(Listing {
+        rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
+}
+
+fn changes(
+    cfg: &Config,
+    scope: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Listing, String> {
+    let mut rows = Vec::new();
+    let summary = query::records(
+        cfg,
+        "user-changes",
+        &["-s", "submitted", "-L", "-m", MOST, scope],
+        "change",
+        MAX_ROWS,
+        cancel,
+        proxy,
+        &mut |record| {
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            let number = field("change");
+            rows.push(Row {
+                kind: Kind::Submitted,
+                path: number.rsplit(' ').next().unwrap_or_default().into(),
+                note: query::description(record),
+                change: field("user"),
+                filetype: field("date"),
                 ..Row::default()
             });
         },

@@ -175,6 +175,36 @@ impl Pick {
         self.high == Mark::None
     }
 
+    /// The changelist of `@=7`.
+    pub fn one_change(&self) -> Option<u32> {
+        match (&self.low, &self.high) {
+            (Some(Mark::Change(low)), Mark::Change(high)) if low == high => Some(*low),
+            _ => None,
+        }
+    }
+
+    /// Whether changelists alone decide what is meant, see [`Pick::takes`].
+    pub fn by_change(&self) -> bool {
+        matches!(self.high, Mark::Head | Mark::None | Mark::Change(_) | Mark::Time(_))
+            && matches!(self.low, None | Some(Mark::None | Mark::Change(_) | Mark::Time(_)))
+    }
+
+    /// Whether what `change` did to a file is meant.
+    pub fn takes(&self, change: &ChangeRecord) -> bool {
+        let below = match self.high {
+            Mark::None => false,
+            Mark::Change(max) => change.number <= max,
+            Mark::Time(max) => change.time <= max,
+            _ => true,
+        };
+        below
+            && match self.low {
+                Some(Mark::Change(min)) => change.number >= min,
+                Some(Mark::Time(min)) => change.time >= min,
+                _ => true,
+            }
+    }
+
     pub fn matches(&self, depot: &str) -> bool {
         depot_matches(&self.pattern, depot) || (self.anywhere && basename_eq(&self.pattern, depot))
     }
@@ -184,6 +214,14 @@ impl Pick {
         if !is_pattern(&self.pattern) && !self.anywhere {
             let key = stored_key(&st.files, &self.pattern);
             return key.and_then(|key| st.files.get_key_value(&key)).into_iter().collect();
+        }
+        // The files of one changelist are known without looking at all others.
+        let one = self.one_change().and_then(|number| st.changes.get(&number));
+        if let Some(change) = one {
+            let named: BTreeSet<&String> = change.files.iter().filter(|depot| self.matches(depot)).collect();
+            if !named.is_empty() {
+                return named.into_iter().filter_map(|depot| st.files.get_key_value(depot)).collect();
+            }
         }
         let mut found: Vec<_> = st.files.iter().filter(|(depot, _)| self.matches(depot)).collect();
         found.sort_unstable_by_key(|(depot, _)| *depot);

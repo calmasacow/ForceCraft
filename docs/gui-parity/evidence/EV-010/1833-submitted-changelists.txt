@@ -1,0 +1,54 @@
+Fork #166: submitted changelists in the native window
+Date: 2026-12-31
+Linux x86_64
+Reference server 2026.2, build 3151160, observed from the outside only.
+
+Before: the native window had no list of submitted changelists. On our server
+"changes" ignored "-L", "-t", "-r", "-e" and every file revision, so
+"changes //depot/...@=7" found nothing. It left pending changelists out of the
+plain list and said nothing about options it did not know.
+
+Now, in the native window:
+- "Submitted" lists the changelists with files in the depot path, deeper folders
+  included, the newest first and at most 5000;
+- Enter shows who made one, when, and the whole description;
+- "Show files" lists its files. Each can be read, compared with the revision
+  before it, or followed into its history;
+- "Back to changelists" or Escape returns to the same row.
+
+On the server, "changes":
+- takes "-l", "-L", "-t", "-r", "-e", "-E", "--me", joined options such as
+  "-lm1", and all revision forms;
+- lists pending changelists too when no file and no status is given, answers each
+  file named on its own, and shows the first 31 bytes of a description;
+- finds pending changelists by their open or shelved files;
+- names an unknown option, status, depot or changelist that is still pending;
+- with files, leaves out changelists whose files the user may not list.
+
+A plain "fcc changes" therefore shows pending changelists as well, and shorter
+descriptions; "-s submitted" and "-l" give the old list. egui asks for submitted
+ones and for longer descriptions itself. "fcc changes" accepts "-L", "-e", "-r"
+and "-t".
+
+Checked in the running window, with scripted key presses and screenshots, on our
+server and on a local reference server: the list, a description of several lines,
+three files (edited, deleted, added), a comparison, and the way back. Both showed
+the same. About 100 forms of "changes" were compared on the command line. egui was
+not run; a unit test covers how it reads the longer descriptions.
+New automated tests: one on the server, one in the window, one in egui.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1814 passed, 2 ignored. Server 914, client 331, egui 569. The egui
+test was added after the full run; the egui suite then ran again.
+GPUI 54 more. parity-server 320 of 355 matched, 35 known differences;
+parity-client 69/69; parity-authz 70/70; parity 42/42.
+
+Still different or open:
+- "*" crosses folders in listings (#46), so "changes //depot/d/*" lists more;
+- "-i" with files is refused, as are "--stream" and "--nostream"; "@>1" is not
+  understood;
+- a description is stored without its last line end, so its short form has no
+  space at the end; a character is never cut in half at the limit;
+- times are in UTC on our server;
+- no command of our server answers "-ztag" with fields yet;
+- the window cannot list the changelists of one user, nor undo one.
