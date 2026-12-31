@@ -5045,3 +5045,4 @@ ships in both 17-entry release archives.
 | [`1823-reference-client-folders.txt`](1823-reference-client-folders.txt) | fork #144 | The reference client edits, adds, deletes, locks and reverts folders here; file types and unchanged files are read from its answers. |
 | [`1824-integration-history.txt`](1824-integration-history.txt) | fork #143 | Folders and branch views integrate, merge and copy; history is kept, so only missing revisions are offered. |
 | [`1825-sync-revision-marks.txt`](1825-sync-revision-marks.txt) | fork #149 | `sync`, `files`, `print` and `tag` take a label, change, date or `#none` for whole folders. |
+| [`1826-native-long-descriptions.txt`](1826-native-long-descriptions.txt) | fork #151 | The native window edits descriptions with several lines and adds files to a numbered changelist; our server keeps every line. |

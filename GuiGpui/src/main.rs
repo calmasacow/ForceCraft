@@ -106,6 +106,8 @@ struct Browser {
     files: FocusHandle,
     /// Of the next submit.
     description: Entity<PathInput>,
+    /// The changelist whose description was read into the field, and that text.
+    read: Option<(u32, String)>,
     /// What the next press of the button below the list does.
     ask: Option<act::Ask>,
     /// The workspace folder the user let this window change.
@@ -168,7 +170,8 @@ impl Browser {
             scroll: UniformListScrollHandle::new(),
             cursor: 0,
             files: cx.focus_handle().tab_stop(true),
-            description: Self::new_description(cx),
+            description: Self::new_description(String::new(), cx),
+            read: None,
             ask: None,
             allowed: None,
             acting: false,
@@ -1521,14 +1524,14 @@ mod tests {
 
         click("description", cx);
         cx.simulate_input("fix");
-        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("ctrl-enter");
         says("Submit 2 files of Default changelist?", false, cx);
         // A held key does not answer, and an edit takes the question back.
-        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("ctrl-enter");
         says("Submit 2 files", false, cx);
         cx.simulate_input("x");
         says("Not submitted yet", false, cx);
-        cx.simulate_keystrokes("backspace enter");
+        cx.simulate_keystrokes("backspace ctrl-enter");
         click("submit", cx);
         says("The server says this workspace is in", false, cx);
         click("act", cx);
@@ -1636,6 +1639,148 @@ mod tests {
         server.join().unwrap();
         click("change-delete", cx);
         says("This changelist has open files", true, cx);
+    }
+
+    #[gpui::test]
+    fn a_long_description_is_read_before_it_is_changed(cx: &mut TestAppContext) {
+        use forcecraft_client::protocol::decode;
+        use query::tests::{message, serve_all, Reply};
+        let list = || -> Vec<Reply> {
+            vec![
+                Box::new(|_, stream| {
+                    for change in ["Change 7", "Change 8"] {
+                        let fields = [
+                            ("code0", "352327887"),
+                            ("fmt0", "%change%%description%"),
+                            ("change", change),
+                            ("description", "one"),
+                            ("func", "client-Message"),
+                        ];
+                        send(stream, &message(&fields));
+                    }
+                }),
+                Box::new(|_, _| ()),
+                Box::new(|_, _| ()),
+            ]
+        };
+        let form = || -> Reply {
+            Box::new(|command, stream| {
+                assert_eq!(command.args(), [&b"-o"[..], b"7"]);
+                let form = "Change:\t7\n\nStatus:\tpending\n\nDescription:\n\tone\n\t\n\t  two\n";
+                let fields = [("data", form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let mut replies = list();
+        replies.push(form());
+        replies.push(form());
+        replies.push(Box::new(|_, stream| {
+            let ask = [
+                ("confirm", "dm-UpdateChangeSpec"),
+                ("func", "client-InputData"),
+            ];
+            send(stream, &message(&ask));
+            let sent = decode(stream).unwrap().unwrap();
+            let text = sent.get_str("data").unwrap();
+            assert!(text.contains("\tone\n\t\n\t  two\n\tthree\n"), "{text}");
+            let said = [
+                ("code0", "318773448"),
+                ("fmt0", "Change 7 updated."),
+                ("func", "client-Message"),
+            ];
+            send(stream, &message(&said));
+        }));
+        replies.extend(list());
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-into-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("new"), "new").unwrap();
+        let root = format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n", base.display());
+        for _ in 0..2 {
+            let root = root.clone();
+            replies.push(Box::new(move |_, stream| {
+                let fields = [("data", &*root), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            }));
+        }
+        replies.push(Box::new(|command, stream| {
+            assert_eq!(command.args(), [&b"-c"[..], b"7", b"./new"]);
+            let said = [
+                ("code0", "318773544"),
+                ("fmt0", "//depot/new#1 - opened for add"),
+                ("func", "client-Message"),
+            ];
+            send(stream, &message(&said));
+        }));
+        replies.extend(list());
+        let (port, server) = serve_all(replies);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        let row = |change: &str, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |this, cx| {
+                let rows = &this.listing.rows;
+                this.cursor = rows.iter().position(|row| row.change == change).unwrap();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        click("open-files", cx);
+        row("change 7", cx);
+        // What the user wrote is not replaced.
+        click("description", cx);
+        cx.simulate_input("x");
+        click("change-read", cx);
+        says("Save or empty the description field first", true, cx);
+        click("description", cx);
+        cx.simulate_keystrokes("backspace");
+        click("change-read", cx);
+        says("then press Save description", false, cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.description.read(cx).text(), "one\n\n  two");
+        });
+        // It never lands on another changelist.
+        row("change 8", cx);
+        click("change-text", cx);
+        says("the description of changelist 7", true, cx);
+        row("change 7", cx);
+        let field = view.read_with(cx, |this, _| this.description.clone());
+        cx.update(|window, cx| {
+            let focus = field.read(cx).focus().clone();
+            window.focus(&focus, cx)
+        });
+        cx.simulate_keystrokes("ctrl-a right enter");
+        cx.simulate_input("three");
+        click("change-text", cx);
+        says("Description of changelist 7 saved", false, cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.description.read(cx).text(), "");
+            assert!(this.read.is_none());
+        });
+
+        // New files go where the user is.
+        row("change 7", cx);
+        click("add", cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![base.join("new")]));
+        cx.run_until_parked();
+        click("act", cx);
+        says("1 file opened for add", false, cx);
+        std::fs::remove_dir_all(&base).unwrap();
+        server.join().unwrap();
     }
 
     #[gpui::test]

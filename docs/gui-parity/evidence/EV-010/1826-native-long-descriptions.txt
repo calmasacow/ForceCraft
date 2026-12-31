@@ -1,0 +1,50 @@
+Fork #151: descriptions with several lines, and adding into a numbered changelist
+Date: 2026-12-31   Linux x86_64
+Reference server and client 2026.2, build 3151160, observed from outside only.
+
+Before: the native window had one line for a description and refused to change a
+longer one. New files always went to the default changelist.
+
+Our own server also sent the later lines of a description without a leading tab
+in every form (changelist, workspace, label, branch, depot, job, stream, group
+and others). Clients took such a line for the next field, so reading and saving
+a form lost all lines after the first. Indentation and blank lines were dropped.
+
+Now:
+  - the description field takes several lines, two to six of them visible. Enter
+  starts a new line and Ctrl+Enter submits;
+  - "Edit description" reads the whole text of a numbered changelist and "Save
+  description" stores it. The window refuses if the stored text changed in
+  between, if the text was read from another changelist, or if a longer text
+  would be lost;
+  - with a numbered changelist chosen, "Add files here" and "Add folder here" put
+  new files into it;
+  - our server puts a tab before every line and keeps indentation and blank lines;
+  lists with one entry per line show the text on one line;
+  - the shared client code refuses to edit the form of an older ForceCraft server
+  that has such loose lines, instead of cutting the text.
+
+Checked by hand in the window, against our own server and the reference server:
+read a description of four lines (one blank, one indented), added two lines,
+saved. The stored text was complete and identical on both.
+
+One command sequence with a seven-line description ran against both servers. The
+change, label and depot forms carry the same description lines.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1799 passed, 2 ignored. Server 902, client 329, egui 568. GPUI 47
+more. cargo build --release --locked --workspace passed.
+parity-server 320 of 355 matched, 35 known differences; parity-client 69/69;
+parity-authz 70/70; parity 42/42.
+
+Still open:
+  - adding into a changelist from the file dialog is covered by a test with a
+  stand-in server and dialog, not by hand;
+  - long lines scroll sideways, they do not wrap;
+  - on an older ForceCraft server, a loose line that itself looks like a field
+  ("Note: x") is not noticed;
+  - text already lost on an older server does not come back;
+  - changes -l with -s pending still differs from the reference in one heading.
+
+Not tried: Windows by hand, macOS, a screen reader or an input method in the new
+field.

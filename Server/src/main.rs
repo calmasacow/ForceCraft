@@ -9823,7 +9823,7 @@ fn label_spec_text(label: &LabelRecord) -> String {
         fmt_date_time(label.time),
         fmt_date_time(label.time),
         label.owner,
-        label.description,
+        text_block(&label.description),
         if label.options.is_empty() {
             "unlocked noautoreload"
         } else {
@@ -10288,7 +10288,7 @@ fn stream_spec_text(stream: &StreamRecord) -> String {
         } else {
             &stream.kind
         },
-        stream.description,
+        text_block(&stream.description),
         stream.options,
         if stream.parent_view.is_empty() {
             "inherit"
@@ -17521,7 +17521,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n\nType:\t{}\n\nMap:\t{}\n{}",
                             d.name,
                             fmt_date_time(d.time),
-                            d.description,
+                            text_block(&d.description),
                             if d.kind.is_empty() { "local" } else { &d.kind },
                             d.map,
                             if d.kind == "stream" {
@@ -18229,7 +18229,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 fmt_date_time(l.time),
                                 fmt_date_time(l.time),
                                 l.owner,
-                                l.description,
+                                text_block(&l.description),
                                 if l.options.is_empty() { "unlocked noautoreload" } else { &l.options },
                                 l.view.lines().map(|s| format!("\t{}", s.trim())).collect::<Vec<_>>().join("\n")
                             ),
@@ -18361,7 +18361,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let desc = if l.description.is_empty() {
                         String::new()
                     } else {
-                        format!("{} ", l.description)
+                        format!("{} ", one_line(&l.description))
                     };
                     send_message_line(
                         &mut stream,
@@ -18458,7 +18458,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 fmt_date_time(b.time),
                                 fmt_date_time(b.time),
                                 b.owner,
-                                b.description,
+                                text_block(&b.description),
                                 if b.options.is_empty() { "unlocked" } else { &b.options },
                                 b.view.lines().map(|l| format!("\t{}", l.trim())).collect::<Vec<_>>().join("\n")
                             ),
@@ -18547,7 +18547,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let desc = if b.description.is_empty() {
                         String::new()
                     } else {
-                        format!("{} ", b.description)
+                        format!("{} ", one_line(&b.description))
                     };
                     send_message_line(
                         &mut stream,
@@ -18621,7 +18621,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let data = match existing {
                         Some(j) => format!(
                             "# A ForceCraft Job Specification.\n#\n\nJob:\t{}\n\nStatus:\t{}\n\nUser:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n",
-                            j.name, j.status, j.user, fmt_date_time(j.time), j.description
+                            j.name, j.status, j.user, fmt_date_time(j.time), text_block(&j.description)
                         ),
                         None => format!(
                             "# A ForceCraft Job Specification.\n#\n\nJob:\t{}\n\nStatus:\topen\n\nUser:\t{}\n\nDescription:\n\t<enter description here>\n\n",
@@ -18740,9 +18740,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let desc = if j.description.is_empty() {
                         String::new()
                     } else if long {
-                        format!("\n\n\t{}\n", j.description.replace('\n', "\n\t"))
+                        format!("\n\n\t{}\n", text_block(&j.description))
                     } else {
-                        format!(" '{} '", j.description)
+                        format!(" '{} '", one_line(&j.description))
                     };
                     send_message_line(
                         &mut stream,
@@ -24261,7 +24261,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let desc = if c.description.is_empty() {
                             String::new()
                         } else {
-                            format!(" '{}'", c.description)
+                            format!(" '{}'", one_line(&c.description))
                         };
                         send_message_line(
                             &mut stream,
@@ -27153,7 +27153,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             r.name,
                             r.owner,
                             fmt_date_time(r.created),
-                            r.description,
+                            text_block(&r.description),
                             r.default_branch,
                             if r.options.is_empty() { "lfs" } else { &r.options }
                         ),
@@ -27305,7 +27305,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             srv.id,
                             if srv.kind.is_empty() { "server" } else { &srv.kind },
                             if srv.services.is_empty() { "standard" } else { &srv.services },
-                            srv.description
+                            text_block(&srv.description)
                         ),
                         None => format!(
                             "# A ForceCraft Server Specification.\n#\n\nServerID:\t{}\n\nType:\tserver\n\nServices:\tstandard\n\nOptions:\tnomandatory\n\nDescription:\n\tCreated by {}.\n",
@@ -27587,7 +27587,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             s.name.rsplit('/').next().unwrap_or(""),
                             if s.parent.is_empty() { "none" } else { &s.parent },
                             if s.kind.is_empty() { "mainline" } else { &s.kind },
-                            s.description,
+                            text_block(&s.description),
                             s.options,
                             if s.parent_view.is_empty() { "inherit" } else { &s.parent_view },
                             spec_list_block(&s.paths)
@@ -29576,7 +29576,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         break;
                     }
                     let root = spec_field(spec, "Root").unwrap_or_default();
-                    let desc = spec_field(spec, "Description").unwrap_or_default();
+                    let desc = one_line(&spec_field(spec, "Description").unwrap_or_default());
                     let client_host = spec_field(spec, "Host").unwrap_or_default();
                     let format = if with_host {
                         "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%' host=%clientHost%"
@@ -33929,7 +33929,7 @@ fn send_depots(
                 ("updateDate", &update_date),
                 ("location", kind),
                 ("map", &map),
-                ("description", &d.description),
+                ("description", &one_line(&d.description)),
             ],
         )?;
     }
@@ -35399,7 +35399,7 @@ fn send_changes(
         } else if c.description.is_empty() {
             String::new()
         } else {
-            format!(" '{}'", c.description)
+            format!(" '{}'", one_line(&c.description))
         };
         let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
         let date = fmt_date(c.time);
@@ -35442,6 +35442,7 @@ fn send_change_form(
     user: &str,
 ) -> std::io::Result<()> {
     let header = |change: &str, date: &str, client: &str, user: &str, status: &str, desc: &str| {
+        let desc = text_block(desc);
         format!(
             "# A ForceCraft Change Specification.\n\
              #\n\
@@ -35638,7 +35639,18 @@ fn insert_spec_field_after(spec: &str, after: &str, key: &str, value: &str) -> S
     }
 }
 
-/// Read a single-line spec field, e.g. `Description: hello`.
+/// A text of several lines as it stands in a form: a tab before each. Without
+/// it a client takes the second line for the next field.
+fn text_block(text: &str) -> String {
+    text.trim_end_matches('\n').replace('\n', "\n\t")
+}
+
+/// The same text in a list with one entry per line.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\t'], " ")
+}
+
+/// Read a spec field, e.g. `Description: hello`.
 fn spec_field(data: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}:");
     let mut lines = data.lines();
@@ -35649,15 +35661,24 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
                 return Some(first.to_string());
             }
             // Multi-line value: gather indented continuation lines.
+            // A description keeps its indentation and the blank lines in it.
+            let text = key == "Description";
             let mut parts = Vec::new();
             for next in lines.by_ref() {
-                if next.starts_with('\t') || next.starts_with("    ") {
+                if next.trim().is_empty() {
+                    if text && !parts.is_empty() {
+                        parts.push(String::new());
+                    }
+                } else if text && next.starts_with('\t') {
+                    parts.push(next[1..].to_string());
+                } else if next.starts_with('\t') || next.starts_with("    ") {
                     parts.push(next.trim().to_string());
-                } else if next.trim().is_empty() {
-                    continue;
                 } else {
                     break;
                 }
+            }
+            while parts.last().is_some_and(String::is_empty) {
+                parts.pop();
             }
             return Some(parts.join("\n"));
         }
@@ -36197,7 +36218,7 @@ fn send_describe(
         rec.user,
         rec.client,
         fmt_date_time(rec.time),
-        rec.description
+        text_block(&rec.description)
     );
     send_output_text(stream, &header)?;
     let (jobs, fixes) = {
@@ -36225,7 +36246,7 @@ fn send_describe(
                         fmt_date(j.time),
                         j.user,
                         status,
-                        j.description
+                        text_block(&j.description)
                     ),
                 )?;
             }
@@ -37759,7 +37780,7 @@ fn send_filelog(
             let change = format!("change {}", rev.change);
             let date = fmt_date(rev.time);
             let (cu, cc, cdesc) = match changes.get(&rev.change) {
-                Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", c.description)),
+                Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", one_line(&c.description))),
                 None => (String::new(), String::new(), String::new()),
             };
             send_message_line(
@@ -39799,7 +39820,7 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &s
          Owners:\n{owners}\n\n\
          Users:\n{users}\n",
         name = name,
-        desc = desc,
+        desc = text_block(&desc),
         max_results = max_results,
         subgroups = list(&subgroups),
         owners = list(&owners),
@@ -61522,6 +61543,13 @@ mod admin_surface_tests {
         assert_eq!(state.read_ok().next_change, number + 1);
         assert_eq!(state.read_ok().changes[&number].description, "y");
         assert_eq!(holds(number), "b new old");
+        // All lines of a description come back as they were sent.
+        let long = "one\n\n  two\n\tthree";
+        save(&format!("Change:\t{number}\n\nDescription:\n\tone\n\n\t  two\n\t\tthree\n\n"));
+        assert_eq!(state.read_ok().changes[&number].description, long);
+        let read = [with_args("user-change", &["-o", &number.to_string()])];
+        let read = format!("{:?}", text(&run(&root, &state, &read)));
+        assert!(read.contains(r"\n\tone\n\t\n\t  two\n\t\tthree\n"), "{read}");
         save(&form("\nFiles:\n"));
         assert_eq!(holds(number), "");
         // Files an older server left under a submitted number.

@@ -209,12 +209,20 @@ pub fn canonicalize(data: &str) -> Option<String> {
 pub fn normalize_fields(data: &str) -> String {
     let mut out = String::new();
     let mut pending_field = false;
+    // Blank lines inside a description belong to it.
+    let (mut text, mut blank) = (false, 0);
     for raw in data.lines() {
         let line = raw.trim_end();
         if line.trim().is_empty() {
+            blank += 1;
             continue;
         }
         let is_field = !line.starts_with('\t') && !line.starts_with(' ');
+        if text && !is_field && !out.ends_with("Description:\n") {
+            out.push_str(&"\t\n".repeat(blank));
+        }
+        blank = 0;
+        text = if is_field { line.starts_with("Description:") } else { text };
         if is_field {
             if pending_field && !out.ends_with("\n\n") {
                 out.push('\n');
@@ -254,6 +262,13 @@ mod tests {
             assert!(!block.contains("Perforce"), "vendor name in header");
             assert!(!block.contains("p4 help"), "vendor help reference");
         }
+    }
+
+    #[test]
+    fn a_description_keeps_its_blank_lines() {
+        let form = "Client:\tc\nDescription:\n\n\tone\n\t\n\n\t  two\n\n\nView:\n\t//a\n\n\t//b\n";
+        let want = "Client:\tc\n\nDescription:\n\tone\n\t\n\t\n\t  two\n\nView:\n\t//a\n\t//b\n";
+        assert_eq!(normalize_fields(form), want);
     }
 
     #[test]

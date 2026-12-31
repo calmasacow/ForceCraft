@@ -61,6 +61,29 @@ fn values(text: &str, name: &str) -> Vec<String> {
     all
 }
 
+/// The description in a form, with its indentation and blank lines.
+fn description(form: &str) -> Vec<String> {
+    const NAME: &str = "Description";
+    let lines: Vec<&str> = form.lines().collect();
+    let Some(range) = block(&lines, NAME) else {
+        return Vec::new();
+    };
+    let first = lines[range.start][NAME.len() + 1..].trim();
+    let rest = lines[range.start + 1..range.end]
+        .iter()
+        .map(|line| line.strip_prefix('\t').unwrap_or(line.trim_start()));
+    let mut all: Vec<String> = Some(first)
+        .filter(|first| !first.is_empty())
+        .into_iter()
+        .chain(rest)
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    while all.last().is_some_and(String::is_empty) {
+        all.pop();
+    }
+    all
+}
+
 /// Puts `new` into the field, or removes the field when `new` is empty.
 fn replace(text: &str, name: &str, new: &[String], list: bool) -> String {
     let mut lines: Vec<&str> = text.lines().collect();
@@ -823,6 +846,7 @@ pub fn add(
     cfg: &Config,
     root: &str,
     paths: &[PathBuf],
+    change: u32,
     seen: &AtomicUsize,
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
@@ -880,6 +904,9 @@ pub fn add(
     }
     let mut cfg = cfg.clone();
     cfg.cwd = root.to_string();
+    if change > 0 {
+        names.splice(0..0, ["-c".to_string(), change.to_string()]);
+    }
     let mut ui = Synced::new(seen);
     ui.only_new = only_new;
     let result =
@@ -1152,7 +1179,9 @@ pub fn shelf(
 pub enum Edit {
     /// Creates one with this description.
     New(String),
-    Describe(u32, String),
+    /// Refused if the changelist has another description by now than the last
+    /// one, or a long one and none was given.
+    Describe(u32, String, Option<String>),
     /// Refused while it holds open files or a shelf.
     Delete(u32),
     /// Puts an open file, named by its depot path, into this changelist; the
@@ -1173,7 +1202,7 @@ pub fn edit(
         Some(said) if said.contains(word) && !said.contains(" can't be ") => Ok(said),
         said => Err(said.unwrap_or_else(|| "the server gave no answer".into())),
     };
-    let (number, text) = match what {
+    let (number, text, read) = match what {
         Edit::Delete(number) => {
             let (_, said) = ask(&["-d", &number.to_string()], "user-change")?;
             return done(said, " deleted.");
@@ -1189,29 +1218,30 @@ pub fn edit(
             let (_, said) = ask(&["-c", &change, path], "user-reopen")?;
             return done(said, " - reopened");
         }
-        Edit::New(text) => (None, text),
-        Edit::Describe(number, text) => (Some(number.to_string()), text),
+        Edit::New(text) => (None, text, None),
+        Edit::Describe(number, text, read) => (Some(number.to_string()), text, read.as_ref()),
     };
-    let mut args = vec!["-o"];
-    args.extend(number.as_deref());
-    let (outcome, _) = run(cfg, "user-change", &args, false, cancel, proxy)?;
-    let form = outcome.spec.ok_or("the server sent no changelist form")?;
-    let form = without_help(&form);
+    let form = pending_form(cfg, number.as_deref(), cancel, proxy)?;
     if let Some(number) = &number {
-        let status = values(&form, "Status").join(" ");
-        if values(&form, "Change") != [number.clone()] || !matches!(&*status, "pending" | "shelved")
-        {
-            return Err(format!("Changelist {number} is not pending any more"));
-        }
-        if values(&form, "Description").len() > 1 {
-            return Err(format!(
-                "The description of changelist {number} has several lines, which would be lost; \
-                 use fcc change {number}"
-            ));
+        let stored = description(&form);
+        match read {
+            Some(read) if *read != stored.join("\n") => {
+                return Err(format!(
+                    "Changelist {number} has another description by now; read it again"
+                ))
+            }
+            None if stored.len() > 1 => {
+                return Err(format!(
+                    "The description of changelist {number} has several lines, which would be \
+                     lost; read it first"
+                ))
+            }
+            _ => {}
         }
     }
     let mut cfg = cfg.clone();
-    let mut form = replace(&form, "Description", &[text.clone()], true);
+    let text: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut form = replace(&form, "Description", &text, true);
     if number.is_none() {
         // The form lists the files of the default changelist, to be taken along.
         form = replace(&form, "Files", &[], true);
@@ -1222,6 +1252,45 @@ pub fn edit(
         Some(number) => Ok(format!("Description of changelist {number} saved")),
         None => done(said, " created"),
     }
+}
+
+/// The form of a pending changelist, or of a new one, without the help.
+fn pending_form(
+    cfg: &Config,
+    number: Option<&str>,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let mut args = vec!["-o"];
+    args.extend(number);
+    let (outcome, _) = run(cfg, "user-change", &args, false, cancel, proxy)?;
+    let form = outcome.spec.ok_or("the server sent no changelist form")?;
+    let form = without_help(&form);
+    // Older ForceCraft servers put no tab before the later lines of a
+    // description, and saving such a form would lose them.
+    // ponytail: such a line that looks like a field, "Note: x", is not noticed.
+    let loose = |line: &str| !line.is_empty() && !line.starts_with([' ', '\t']);
+    if form.lines().any(|line| loose(line) && key(line).is_none()) {
+        return Err("This server is too old to edit a description of several lines".into());
+    }
+    if let Some(number) = number {
+        let status = values(&form, "Status").join(" ");
+        if values(&form, "Change") != [number] || !matches!(&*status, "pending" | "shelved") {
+            return Err(format!("Changelist {number} is not pending any more"));
+        }
+    }
+    Ok(form)
+}
+
+/// The whole description of a pending changelist, to be edited.
+pub fn read_description(
+    cfg: &Config,
+    change: u32,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let form = pending_form(cfg, Some(&change.to_string()), cancel, proxy)?;
+    Ok(description(&form).join("\n"))
 }
 
 /// The form to save for `edited`, which names a changelist and has its new
@@ -1247,7 +1316,11 @@ pub fn change_form(
     let lines: Vec<&str> = edited.lines().collect();
     for name in ["Description", "Files"] {
         if block(&lines, name).is_some() {
-            form = replace(&form, name, &values(edited, name), true);
+            let new = match name {
+                "Description" => description(edited),
+                _ => values(edited, name),
+            };
+            form = replace(&form, name, &new, true);
         }
     }
     Ok(form)
@@ -1748,7 +1821,7 @@ mod tests {
         );
         assert_eq!(said.unwrap(), "Change 8 created.");
         let said = try_it(
-            Edit::Describe(7, "new text".into()),
+            Edit::Describe(7, "new text\n\n  more".into(), Some("old".into())),
             vec![
                 |command, stream| {
                     assert_eq!(command.args(), [&b"-o"[..], b"7"]);
@@ -1756,7 +1829,7 @@ mod tests {
                 },
                 |command, stream| {
                     let form = saved(command, stream);
-                    assert!(form.contains("\tnew text\n") && !form.contains("old"));
+                    assert!(form.contains("\tnew text\n\t\n\t  more\n") && !form.contains("old"));
                     assert!(form.contains("//depot/a\t# edit"), "{form}");
                     say(stream, "318773448", "Change 7 created.");
                 },
@@ -1764,12 +1837,32 @@ mod tests {
         );
         assert_eq!(said.unwrap(), "Description of changelist 7 saved");
         // Neither a submitted changelist nor a longer text is overwritten.
-        let steps: [(Step, &str); 2] = [
-            (|_, s| form(s, "7", "submitted", "old"), "not pending"),
-            (|_, s| form(s, "7", "pending", "a\n\tb"), "several lines"),
+        let steps: [(Step, Option<&str>, &str); 4] = [
+            (
+                |_, s| form(s, "7", "pending", "a\n\nb"),
+                Some("a"),
+                "too old",
+            ),
+            (|_, s| form(s, "7", "submitted", "old"), None, "not pending"),
+            (
+                |_, s| form(s, "7", "pending", "a\n\tb"),
+                None,
+                "several lines",
+            ),
+            (
+                |_, s| form(s, "7", "pending", "a\n\tb"),
+                Some("a"),
+                "by now",
+            ),
         ];
-        for (step, why) in steps {
-            let said = try_it(Edit::Describe(7, "x".into()), vec![step]);
+        let long = |_: &Message, s: &mut TcpStream| form(s, "7", "pending", "a\n\t\n\t  b");
+        let (port, server) = serve(vec![long]);
+        let read = read_description(&config(port), 7, &CancelToken::new(), None);
+        assert_eq!(read.unwrap(), "a\n\n  b");
+        server.join().unwrap();
+        for (step, read, why) in steps {
+            let edit = Edit::Describe(7, "x".into(), read.map(str::to_string));
+            let said = try_it(edit, vec![step]);
             assert!(said.unwrap_err().contains(why));
         }
         // The server sends this refusal like any other answer.
@@ -1882,7 +1975,7 @@ mod tests {
             let seen = AtomicUsize::new(0);
             let paths: Vec<PathBuf> = names.iter().map(|name| base.join(name)).collect();
             let root = root.to_str().unwrap();
-            super::add(&config(port), root, &paths, &seen, &cancel, None)
+            super::add(&config(port), root, &paths, 7, &seen, &cancel, None)
         };
         // Nobody listens there: these are refused before a request.
         for (bad, why) in [
@@ -1914,7 +2007,7 @@ mod tests {
         let (port, server) = serve(vec![
             |command, stream| {
                 assert_eq!(command.func(), Some("user-add"));
-                assert_eq!(command.args(), [&b"./-n"[..], b"./sub/b c"]);
+                assert_eq!(command.args(), [&b"-c"[..], b"7", b"./-n", b"./sub/b c"]);
                 say(stream, "318773544", "//depot/-n#1 - opened for add");
                 say(stream, "318773544", "//depot/sub/b c#1 - opened for add");
             },
@@ -1944,7 +2037,7 @@ mod tests {
             std::fs::write(base.join(name), "new").unwrap();
         }
         let answer: Step = |command, stream| {
-            let names = [&b"./sub/b c"[..], b"./sub/deep/z", b"./sub/k"];
+            let names = [&b"-c"[..], b"7", b"./sub/b c", b"./sub/deep/z", b"./sub/k"];
             assert_eq!(command.args(), names);
             say(stream, "318773544", "//depot/sub/b c#1 - opened for add");
             let open = "//depot/sub/deep/z - can't add (already opened for edit)";
@@ -1953,7 +2046,7 @@ mod tests {
             say(stream, "805379477", there);
         };
         let (port, server) = serve(vec![answer, |command, stream| {
-            assert_eq!(command.args().len(), 4);
+            assert_eq!(command.args().len(), 6);
             say(stream, "805705769", "You don't have permission.");
         }]);
         assert_eq!(

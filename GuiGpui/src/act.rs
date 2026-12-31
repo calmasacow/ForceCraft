@@ -24,9 +24,12 @@ const SUBMIT: &str = "Submit";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Task {
     File(Action, String),
-    Add(Vec<PathBuf>),
+    /// Into this changelist; 0 is the default one.
+    Add(Vec<PathBuf>, u32),
     Shelf(Shelf, u32),
     Edit(Edit),
+    /// Gets the description of a changelist into the field.
+    Read(u32),
     Resolve(Resolve, String),
     /// Finds an open file on the disk, to ask for its new name.
     Place(String),
@@ -55,6 +58,8 @@ enum Step {
     /// Where the file of a [`Task::Place`] is.
     Place(PathBuf),
     Folder(String),
+    /// The description a [`Task::Read`] asked for.
+    Text(String),
     /// What a [`Task::Changes`] found.
     Changes(String),
     /// What the server said, and the list as it is afterwards. `None` if it is
@@ -121,6 +126,9 @@ impl Browser {
         let description = self.description.read(cx).text().trim().to_string();
         if change == 0 && description.is_empty() {
             return self.refuse("Enter a description first".into(), cx);
+        }
+        if let Some(reason) = self.misplaced(change, &description) {
+            return self.refuse(reason, cx);
         }
         if confirmed {
             let submission = Submission {
@@ -218,9 +226,15 @@ impl Browser {
             return;
         };
         let text = self.description.read(cx).text().trim().to_string();
-        let edit = what(change.number, text);
+        let mut edit = what(change.number, text);
+        if let Edit::Describe(number, text, read) = &mut edit {
+            if let Some(reason) = self.misplaced(*number, text) {
+                return self.refuse(reason, cx);
+            }
+            *read = self.read.as_ref().map(|(_, text)| text.clone());
+        }
         let refused = match &edit {
-            Edit::New(text) | Edit::Describe(_, text) if text.is_empty() => {
+            Edit::New(text) | Edit::Describe(_, text, _) if text.is_empty() => {
                 Some("Enter a description first")
             }
             Edit::New(_) => None,
@@ -235,17 +249,49 @@ impl Browser {
         }
     }
 
-    /// An empty description field.
-    pub fn new_description(cx: &mut Context<Self>) -> Entity<PathInput> {
-        let input = cx.new(|cx| PathInput::new("description", "Description", String::new(), cx));
-        cx.subscribe(&input, |this, _, event: &PathEvent, cx| {
+    /// Why this text cannot go to that changelist: it was read from another.
+    fn misplaced(&self, number: u32, text: &str) -> Option<String> {
+        let (from, _) = self.read.as_ref()?;
+        (*from != number && !text.is_empty())
+            .then(|| format!("This is the description of changelist {from}; choose that one"))
+    }
+
+    /// Gets the description of the chosen changelist, all lines of it.
+    fn press_read(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.listed.is_some() {
+            return;
+        }
+        self.ask = None;
+        let number = changelist(self).map_or(0, |change| change.number);
+        if number == 0 {
+            return self.refuse("Choose a numbered changelist first".into(), cx);
+        }
+        let text = self.description.read(cx).text();
+        let read = self.read.as_ref().map_or("", |(_, text)| text);
+        if !text.trim().is_empty() && text != read {
+            return self.refuse("Save or empty the description field first".into(), cx);
+        }
+        self.start(Task::Read(number), cx);
+    }
+
+    /// The description field, which stands for no changelist yet.
+    pub fn new_description(text: String, cx: &mut Context<Self>) -> Entity<PathInput> {
+        let input = cx.new(|cx| PathInput::new("description", "Description", text, cx).long());
+        cx.subscribe(&input, |this, input, event: &PathEvent, cx| {
+            if input.read(cx).text().is_empty() {
+                this.read = None;
+            }
             if this.running.is_some() {
                 return;
             }
             // What was asked no longer matches the text.
             let asked = this.ask.take().is_some();
             match event {
-                PathEvent::PasteRefused => this.refuse(path_input::paste_refused(), cx),
+                PathEvent::PasteRefused => {
+                    let max = path_input::MAX_TEXT;
+                    let reason = format!("Nothing pasted: plain text of at most {max} bytes only");
+                    this.refuse(reason, cx)
+                }
                 PathEvent::Edited if asked || this.failed => this.say("Not submitted yet", cx),
                 PathEvent::Edited => {}
             }
@@ -265,6 +311,8 @@ impl Browser {
             return;
         }
         self.ask = None;
+        // Chosen now: the list can move on while the dialog is open.
+        let change = target(self);
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: !folders,
             directories: folders,
@@ -275,7 +323,7 @@ impl Browser {
             chosen,
             "The system shows no file dialog; use fcc add",
             |_, _| (),
-            Task::Add,
+            move |paths| Task::Add(paths, change),
             cx,
         );
     }
@@ -382,7 +430,8 @@ impl Browser {
         let (status, counted) = match &task {
             Task::File(Action::Edit, _) => ("Checking out…", false),
             Task::File(Action::Delete, _) => ("Opening for delete…", false),
-            Task::Add(_) => ("Adding…", true),
+            Task::Add(..) => ("Adding…", true),
+            Task::Read(_) => ("Reading the description…", false),
             Task::File(Action::Revert, _) => ("Reverting…", false),
             Task::File(Action::Sync, _) => ("Getting the newest…", true),
             Task::Shelf(Shelf::Restore, _) => ("Unshelving…", true),
@@ -407,10 +456,13 @@ impl Browser {
             let proxy = proxy.as_ref();
             let root = match doing {
                 // Touches no file here.
-                Task::Edit(_) => String::new(),
+                Task::Edit(_) | Task::Read(_) => String::new(),
                 // Read every time: someone may have moved the workspace.
                 _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
             };
+            if let Task::Read(change) = &doing {
+                return workspace::read_description(&cfg, *change, &cancel, proxy).map(Step::Text);
+            }
             // Only reads there, and shows it to the user alone.
             if let Task::Changes(path, rev) = &doing {
                 return workspace::differences(&cfg, &root, path, rev, &cancel, proxy)
@@ -423,12 +475,16 @@ impl Browser {
                 return workspace::locate(&cfg, &root, path, &cancel, proxy).map(Step::Place);
             }
             let said = match &doing {
-                Task::Place(_) | Task::Changes(..) => unreachable!("answered above"),
+                Task::Place(_) | Task::Changes(..) | Task::Read(_) => {
+                    unreachable!("answered above")
+                }
                 Task::Rename(path, to) => workspace::rename(&cfg, &root, path, to, &cancel, proxy),
                 Task::File(action, path) => {
                     workspace::act(&cfg, &root, *action, path, &seen, &cancel, proxy)
                 }
-                Task::Add(paths) => workspace::add(&cfg, &root, paths, &seen, &cancel, proxy),
+                Task::Add(paths, change) => {
+                    workspace::add(&cfg, &root, paths, *change, &seen, &cancel, proxy)
+                }
                 Task::Shelf(what, change) => {
                     workspace::shelf(&cfg, &root, *what, *change, &seen, &cancel, proxy)
                 }
@@ -479,7 +535,12 @@ impl Browser {
                             this.show_changes(format!("Your changes to {path}{rev}"), &text, cx);
                         }
                     }
-                    Some(Step::Folder(_) | Step::Place(_) | Step::Changes(_)) => {
+                    Some(Step::Text(text)) if same => {
+                        if let Task::Read(change) = task {
+                            this.show_description(change, text, cx);
+                        }
+                    }
+                    Some(Step::Folder(_) | Step::Place(_) | Step::Changes(_) | Step::Text(_)) => {
                         this.say(crate::CONNECTION_CHANGED, cx)
                     }
                     Some(Step::Done(said, listing)) => {
@@ -492,7 +553,8 @@ impl Browser {
                                 let used =
                                     matches!(task, Task::Edit(Edit::New(_) | Edit::Describe(..)));
                                 if submit || used {
-                                    this.description = Self::new_description(cx);
+                                    this.read = None;
+                                    this.description = Self::new_description(String::new(), cx);
                                 }
                                 this.say(said, cx)
                             }
@@ -507,6 +569,20 @@ impl Browser {
             });
         })
         .detach();
+    }
+
+    fn show_description(&mut self, change: u32, text: String, cx: &mut Context<Self>) {
+        let odd = |ch: char| ch.is_control() && !matches!(ch, '\n' | '\t');
+        if text.len() > path_input::MAX_TEXT || text.contains(odd) {
+            let reason = "This description is too long or unusual for this window; use fcc change";
+            return self.refuse(reason.into(), cx);
+        }
+        self.description = Self::new_description(text.clone(), cx);
+        self.read = Some((change, text));
+        self.say(
+            format!("Edit the description of changelist {change}, then press Save description"),
+            cx,
+        );
     }
 
     /// Shows how many files the worker has seen, until it is gone.
@@ -608,6 +684,13 @@ fn changelist(browser: &Browser) -> Option<Change> {
         shelved: !filetype.is_empty(),
         files,
     })
+}
+
+/// The changelist new files go to: the chosen one, if a list of them is shown.
+fn target(browser: &Browser) -> u32 {
+    let shown = browser.listed.is_none() && browser.behind.is_none();
+    let change = changelist(browser).filter(|_| shown);
+    change.map_or(0, |change| change.number)
 }
 
 /// Everything below the listed folder, also where the list stops at it.
@@ -736,12 +819,12 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let create = edit("change-new", "New changelist", true, |_, text| {
         Edit::New(text)
     });
-    let describe = edit(
-        "change-text",
-        "Save description",
-        number > 0,
-        Edit::Describe,
-    );
+    let describe = edit("change-text", "Save description", number > 0, |n, text| {
+        Edit::Describe(n, text, None)
+    });
+    let read = button("change-read", "Edit description", idle && number > 0)
+        .on_click(cx.listener(|this, _, _, cx| this.press_read(cx)));
+    let here = target(browser) > 0;
     let line = || div().flex().items_end().gap_3();
     let buttons = line()
         .flex_wrap()
@@ -783,12 +866,28 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             )
         })
         .child(
-            button("add", "Add files…", idle && !browser.choosing)
-                .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
+            button(
+                "add",
+                if here {
+                    "Add files here…"
+                } else {
+                    "Add files…"
+                },
+                idle && !browser.choosing,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
         )
         .child(
-            button("add-folder", "Add folder…", idle && !browser.choosing)
-                .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
+            button(
+                "add-folder",
+                if here {
+                    "Add folder here…"
+                } else {
+                    "Add folder…"
+                },
+                idle && !browser.choosing,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
         )
         .child(
             button("history", "History", ready && !asked && !browser.choosing).on_click(
@@ -820,8 +919,8 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let bar = bar.when(settle, |s| s.child(line().flex_wrap().children(resolves)));
     bar.child(buttons).when(open && !reading, |s| {
         let label = match number {
-            0 => "Description",
-            _ => "Description (empty: keep the present one)",
+            0 => "Description (Ctrl+Enter submits)",
+            _ => "Description (empty: keep the present one; Ctrl+Enter submits)",
         };
         s.child(
             line()
@@ -845,11 +944,11 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     )),
                 ),
         )
-        .child(line().children([place, create, describe, remove]))
+        .child(line().children([place, create, read, describe, remove]))
     })
 }
 
 pub fn bind_keys(cx: &mut App) {
     let context = format!("{SUBMIT} > {}", path_input::CONTEXT);
-    cx.bind_keys([KeyBinding::new("enter", AskSubmit, Some(&context))]);
+    cx.bind_keys([KeyBinding::new("ctrl-enter", AskSubmit, Some(&context))]);
 }

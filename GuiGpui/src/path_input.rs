@@ -1,4 +1,5 @@
-//! Single-line editor for the depot path and the connection fields.
+//! Text editor for the depot path, the connection fields and, with several
+//! lines, the description of a changelist.
 
 use crate::{ACCENT, BACKGROUND, BORDER, MUTED, SELECTION, TEXT};
 use gpui::{
@@ -20,6 +21,11 @@ actions!(
         SelectRight,
         Home,
         End,
+        Up,
+        Down,
+        SelectUp,
+        SelectDown,
+        NewLine,
         SelectHome,
         SelectEnd,
         SelectAll,
@@ -30,9 +36,16 @@ actions!(
 );
 
 pub const CONTEXT: &str = "PathInput";
+/// Also in the context of a field that takes several lines.
+const LINES: &str = "Lines";
+/// How many lines such a field shows; the caret scrolls to the others.
+const SHOWN: std::ops::RangeInclusive<usize> = 2..=6;
 /// Keeps a stray paste from being laid out on every frame.
 pub const MAX_BYTES: usize = 4096;
 const CARET: Pixels = px(2.);
+const LINE: Pixels = px(24.);
+/// Of a field with several lines.
+pub const MAX_TEXT: usize = 16 * 1024;
 
 pub fn paste_refused() -> String {
     format!("Nothing pasted: a field holds one line of at most {MAX_BYTES} bytes")
@@ -53,10 +66,14 @@ pub struct PathInput {
     head: usize,
     /// Text an input method is still composing.
     marked: Option<Range<usize>>,
-    /// The line as last painted, and the window position of its first glyph.
-    line: Option<ShapedLine>,
+    /// Takes several lines.
+    long: bool,
+    /// The lines as last painted, each with the offset of its first byte, and
+    /// the window position of the first glyph. Empty once the text has changed.
+    // ponytail: long lines scroll instead of wrapping.
+    lines: Vec<(usize, ShapedLine)>,
     origin: Point<Pixels>,
-    scroll: Pixels,
+    scroll: Point<Pixels>,
     focus: FocusHandle,
 }
 
@@ -76,11 +93,18 @@ impl PathInput {
             head: text.len(),
             text,
             marked: None,
-            line: None,
+            long: false,
+            lines: Vec::new(),
             origin: Point::default(),
-            scroll: px(0.),
+            scroll: Point::default(),
             focus: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    /// Lets the field take several lines.
+    pub fn long(mut self) -> Self {
+        self.long = true;
+        self
     }
 
     pub fn focus(&self) -> &FocusHandle {
@@ -124,7 +148,7 @@ impl PathInput {
     }
 
     /// The only place that changes the text. Returns the inserted range, or
-    /// `None` when `new` does not fit on one bounded line.
+    /// `None` when `new` does not fit.
     fn edit(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -136,12 +160,15 @@ impl PathInput {
             .map(|range| self.byte_range(range))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        let too_long = self.text.len() - old.len() + new.len() > MAX_BYTES;
-        if new.contains(char::is_control) || (too_long && !new.is_empty()) {
+        let max = if self.long { MAX_TEXT } else { MAX_BYTES };
+        let too_long = self.text.len() - old.len() + new.len() > max;
+        let odd = |ch: char| ch.is_control() && !(self.long && matches!(ch, '\n' | '\t'));
+        if new.contains(odd) || (too_long && !new.is_empty()) {
             return None;
         }
         let changed = self.text[old.clone()] != *new;
         self.text.replace_range(old.clone(), new);
+        self.lines.clear();
         self.marked = None;
         let inserted = old.start..old.start + new.len();
         (self.anchor, self.head) = (inserted.end, inserted.end);
@@ -169,13 +196,44 @@ impl PathInput {
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
-        // The text may have changed since it was painted.
-        self.line
-            .as_ref()
-            .filter(|line| *line.text == *self.text)
-            .map_or(self.text.len(), |line| {
-                line.closest_index_for_x(position.x - self.origin.x)
+        let row = ((position.y - self.origin.y) / LINE).max(0.) as usize;
+        let last = self.lines.len().saturating_sub(1);
+        self.lines
+            .get(row.min(last))
+            .map_or(self.text.len(), |(start, line)| {
+                start + line.closest_index_for_x(position.x - self.origin.x)
             })
+    }
+
+    /// Where the caret is painted before the byte `ix`: its top left corner.
+    fn spot(&self, ix: usize) -> Option<Point<Pixels>> {
+        let row = self.lines.iter().rposition(|(start, _)| *start <= ix)?;
+        let (start, line) = &self.lines[row];
+        Some(self.origin + point(line.x_for_index(ix - start), LINE * row as f32))
+    }
+
+    /// The place of the caret `rows` lines further down, or at the end there.
+    fn beside(&self, rows: f32) -> usize {
+        let Some(at) = self.spot(self.head) else {
+            return self.head;
+        };
+        let to = at.y + LINE * (rows + 0.5);
+        if to < self.origin.y {
+            0
+        } else if to > self.origin.y + LINE * self.lines.len() as f32 {
+            self.text.len()
+        } else {
+            self.index_at(point(at.x, to))
+        }
+    }
+
+    fn line_start(&self) -> usize {
+        self.text[..self.head].rfind('\n').map_or(0, |ix| ix + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        let end = self.text[self.head..].find('\n');
+        end.map_or(self.text.len(), |ix| self.head + ix)
     }
 
     fn to_utf16(&self, range: Range<usize>) -> Range<usize> {
@@ -214,48 +272,69 @@ impl PathInput {
             }),
             strikethrough: None,
         };
-        let mut runs = vec![
-            run(marked.start, false),
-            run(marked.len(), true),
-            run(self.text.len() - marked.end, false),
-        ];
-        runs.retain(|run| run.len > 0);
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line =
-            window
-                .text_system()
-                .shape_line(self.text.clone().into(), font_size, &runs, None);
-        let caret = line.x_for_index(self.head);
-        let room = bounds.size.width - CARET;
-        self.scroll = self
-            .scroll
-            .min(line.width - room)
-            .max(caret - room)
-            .min(caret)
-            .max(px(0.));
-        self.origin = point(bounds.left() - self.scroll, bounds.top());
-        self.line = Some(line);
+        let mut start = 0;
+        let mut lines = Vec::new();
+        for text in self.text.split('\n') {
+            let inside = |ix: usize| ix.clamp(start, start + text.len()) - start;
+            let (from, to) = (inside(marked.start), inside(marked.end));
+            let mut runs = vec![
+                run(from, false),
+                run(to - from, true),
+                run(text.len() - to, false),
+            ];
+            runs.retain(|run| run.len > 0);
+            // A tab has no width of its own; the offsets stay the same.
+            let shown = text.replace('\t', " ").into();
+            let system = window.text_system();
+            lines.push((start, system.shape_line(shown, font_size, &runs, None)));
+            start += text.len() + 1;
+        }
+        self.lines = lines;
+        self.origin = Point::default();
+        let caret = self.spot(self.head).unwrap_or_default();
+        let width = self.lines.iter().map(|(_, line)| line.width);
+        let width = width.fold(px(0.), Pixels::max);
+        let fit = |scroll: Pixels, all: Pixels, caret: Pixels, room: Pixels| {
+            scroll
+                .min(all - room)
+                .max(caret - room)
+                .min(caret)
+                .max(px(0.))
+        };
+        let height = LINE * self.lines.len() as f32;
+        self.scroll = point(
+            fit(self.scroll.x, width, caret.x, bounds.size.width - CARET),
+            fit(self.scroll.y, height, caret.y + LINE, bounds.size.height).min(caret.y),
+        );
+        self.origin = bounds.origin - self.scroll;
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let Some(line) = &self.line else { return };
-        let x = |ix| self.origin.x + line.x_for_index(ix);
-        let bar =
-            |left, width| Bounds::new(point(left, bounds.top()), size(width, bounds.size.height));
+    fn paint(&self, window: &mut Window, cx: &mut App) {
+        let bar = |at, width| fill(Bounds::new(at, size(width, LINE)), rgb(SELECTION));
         let selection = self.selection();
-        if !selection.is_empty() {
-            let (left, right) = (x(selection.start), x(selection.end));
-            window.paint_quad(fill(bar(left, right - left), rgb(SELECTION)));
+        for (row, (start, line)) in self.lines.iter().enumerate() {
+            let at = self.origin + point(px(0.), LINE * row as f32);
+            let end = start + line.text.len();
+            if !selection.is_empty() && selection.start <= end && selection.end >= *start {
+                let x = |ix: usize| line.x_for_index(ix.clamp(*start, end) - start);
+                let (left, right) = (x(selection.start), x(selection.end));
+                // Shows that the line ending is selected too.
+                let more = if selection.end > end { px(6.) } else { px(0.) };
+                window.paint_quad(bar(at + point(left, px(0.)), right - left + more));
+            }
+            if let Err(error) = line.paint(at, LINE, TextAlign::Left, None, window, cx) {
+                eprintln!(
+                    "forcecraft-gpui: cannot draw the {} field: {error}",
+                    self.id
+                );
+            }
         }
-        let height = bounds.size.height;
-        if let Err(error) = line.paint(self.origin, height, TextAlign::Left, None, window, cx) {
-            eprintln!(
-                "forcecraft-gpui: cannot draw the {} field: {error}",
-                self.id
-            );
-        }
-        if self.focus.is_focused(window) {
-            window.paint_quad(fill(bar(x(self.head), CARET), rgb(TEXT)));
+        if let Some(at) = self
+            .spot(self.head)
+            .filter(|_| self.focus.is_focused(window))
+        {
+            window.paint_quad(fill(Bounds::new(at, size(CARET, LINE)), rgb(TEXT)));
         }
     }
 }
@@ -297,8 +376,11 @@ impl EntityInputHandler for PathInput {
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = item.text() else { return };
         // Copying a whole line usually brings its line ending along.
-        let text = text.trim_end_matches(['\r', '\n']);
-        if self.edit(None, text, window, cx).is_none() {
+        let mut text = text.trim_end_matches(['\r', '\n']).to_string();
+        if self.long {
+            text = text.replace("\r\n", "\n");
+        }
+        if self.edit(None, &text, window, cx).is_none() {
             cx.emit(PathEvent::PasteRefused);
         }
     }
@@ -337,17 +419,13 @@ impl EntityInputHandler for PathInput {
     fn bounds_for_range(
         &mut self,
         range: Range<usize>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.byte_range(range);
-        let line = self.line.as_ref()?;
-        let x = |ix| self.origin.x + line.x_for_index(ix);
-        Some(Bounds::from_corners(
-            point(x(range.start), bounds.top()),
-            point(x(range.end), bounds.bottom()),
-        ))
+        let (from, to) = (self.spot(range.start)?, self.spot(range.end)?);
+        Some(Bounds::from_corners(from, to + point(px(0.), LINE)))
     }
 
     fn character_index_for_point(
@@ -363,15 +441,25 @@ impl EntityInputHandler for PathInput {
 impl Render for PathInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (layout, input) = (cx.entity(), cx.entity());
+        let rows = self.text.split('\n').count();
+        let (role, context, keys, rows) = match self.long {
+            true => (
+                Role::MultilineTextInput,
+                format!("{CONTEXT} {LINES}"),
+                "Control+Enter",
+                rows.clamp(*SHOWN.start(), *SHOWN.end()),
+            ),
+            false => (Role::TextInput, CONTEXT.to_string(), "Enter", 1),
+        };
         div()
             .id(self.id.clone())
             .debug_selector(|| self.id.to_string())
-            .key_context(CONTEXT)
+            .key_context(context.as_str())
             .track_focus(&self.focus)
-            .role(Role::TextInput)
+            .role(role)
             .aria_label(self.label.clone())
             .aria_value(self.text.clone())
-            .aria_keyshortcuts("Enter")
+            .aria_keyshortcuts(keys)
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {
                 this.erase(this.previous(), window, cx)
             }))
@@ -402,15 +490,32 @@ impl Render for PathInput {
             .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
                 this.move_to(this.next(), true, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &Home, window, cx| this.move_to(0, false, window, cx)))
-            .on_action(cx.listener(|this, _: &End, window, cx| {
-                this.move_to(this.text.len(), false, window, cx)
+            .on_action(cx.listener(|this, _: &Home, window, cx| {
+                this.move_to(this.line_start(), false, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &SelectHome, window, cx| this.move_to(0, true, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &End, window, cx| {
+                this.move_to(this.line_end(), false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectHome, window, cx| {
+                this.move_to(this.line_start(), true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &SelectEnd, window, cx| {
-                this.move_to(this.text.len(), true, window, cx)
+                this.move_to(this.line_end(), true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Up, window, cx| {
+                this.move_to(this.beside(-1.), false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Down, window, cx| {
+                this.move_to(this.beside(1.), false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
+                this.move_to(this.beside(-1.), true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
+                this.move_to(this.beside(1.), true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewLine, window, cx| {
+                this.edit(None, "\n", window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
                 this.anchor = 0;
@@ -458,11 +563,11 @@ impl Render for PathInput {
                             let focus = input.read(cx).focus.clone();
                             let handler = ElementInputHandler::new(bounds, input.clone());
                             window.handle_input(&focus, handler, cx);
-                            input.update(cx, |this, cx| this.paint(bounds, window, cx));
+                            input.update(cx, |this, cx| this.paint(window, cx));
                         },
                     )
                     .w_full()
-                    .h(px(24.)),
+                    .h(LINE * rows as f32),
                 ),
             )
     }
@@ -486,6 +591,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, context),
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-v", Paste, context),
+        KeyBinding::new("enter", NewLine, Some(LINES)),
+        KeyBinding::new("up", Up, Some(LINES)),
+        KeyBinding::new("down", Down, Some(LINES)),
+        KeyBinding::new("shift-up", SelectUp, Some(LINES)),
+        KeyBinding::new("shift-down", SelectDown, Some(LINES)),
     ]);
 }
 
@@ -577,10 +687,7 @@ mod tests {
     fn the_mouse_places_the_caret_and_selects(cx: &mut TestAppContext) {
         let (input, cx) = open("//depot/main", cx);
         let at = |cx: &VisualTestContext, ix| {
-            input.read_with(cx, |this, _| {
-                let x = this.line.as_ref().unwrap().x_for_index(ix);
-                point(this.origin.x + x, this.origin.y + px(5.))
-            })
+            input.read_with(cx, |this, _| this.spot(ix).unwrap() + point(px(0.), px(5.)))
         };
         let (from, to) = (at(cx, 2), at(cx, 7));
         assert!(from.x < to.x);
@@ -593,10 +700,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_long_field_takes_lines(cx: &mut TestAppContext) {
+        let (input, cx) = open("one", cx);
+        input.update(cx, |this, cx| {
+            this.long = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("three");
+        cx.simulate_keystrokes("home enter up");
+        cx.simulate_input("two");
+        check(&input, cx, "one\ntwo\nthree", "");
+        cx.simulate_keystrokes("shift-home");
+        check(&input, cx, "one\ntwo\nthree", "two");
+        cx.simulate_keystrokes("down up up up shift-down");
+        check(&input, cx, "one\ntwo\nthree", "one\n");
+        cx.simulate_keystrokes("down down down end backspace");
+        check(&input, cx, "one\ntwo\nthre", "");
+        cx.write_to_clipboard(ClipboardItem::new_string("a\r\n\tb\r\n".into()));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        check(&input, cx, "a\n\tb", "");
+
+        // A click lands on the line under it, and the caret stays in view.
+        let at = input.read_with(cx, |this, _| this.spot(1).unwrap());
+        cx.simulate_click(at + point(px(40.), px(5.)), Modifiers::default());
+        cx.simulate_input("x");
+        check(&input, cx, "ax\n\tb", "");
+        for _ in 0..9 {
+            cx.simulate_keystrokes("enter");
+        }
+        cx.run_until_parked();
+        let down = |cx: &VisualTestContext| input.read_with(cx, |this, _| this.scroll.y);
+        assert_eq!(down(cx), LINE * 4.);
+        cx.simulate_keystrokes("ctrl-a left");
+        assert_eq!(down(cx), px(0.));
+    }
+
+    #[gpui::test]
     fn a_long_path_scrolls_to_the_caret(cx: &mut TestAppContext) {
         let (input, cx) = open(&format!("//{}", "long/".repeat(200)), cx);
         cx.run_until_parked();
-        let scroll = |cx: &VisualTestContext| input.read_with(cx, |this, _| this.scroll);
+        let scroll = |cx: &VisualTestContext| input.read_with(cx, |this, _| this.scroll.x);
         assert!(scroll(cx) > px(0.));
         cx.simulate_keystrokes("home");
         assert_eq!(scroll(cx), px(0.));
