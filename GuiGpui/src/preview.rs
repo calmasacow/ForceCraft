@@ -2,7 +2,7 @@
 
 use crate::query::{self, Kind, Row};
 use crate::shell::button;
-use crate::{Bottom, Browser, PageDown, PageUp, Top, ACCENT, BORDER, MUTED, PANEL};
+use crate::{Bottom, Browser, PageDown, PageUp, Top, ACCENT, ADDED, BORDER, ERROR, MUTED, PANEL};
 use forcecraft_client::net::CancelToken;
 use forcecraft_client::query::Body;
 use gpui::{
@@ -40,6 +40,8 @@ pub struct Preview {
     /// Falls back to the window font when none of [`FONTS`] is installed.
     font: Option<&'static str>,
     lines: Vec<SharedString>,
+    /// The lines start with a sign that says what happened to them.
+    changes: bool,
     /// The longest line decides how far the text scrolls sideways.
     widest: usize,
     visible: Range<usize>,
@@ -121,7 +123,7 @@ impl Browser {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some((lines, cut)) = this.settle(result, cx) {
-                    this.show_lines(title, lines, cut, cx);
+                    this.show_lines(title, lines, cut, false, cx);
                 }
             });
         })
@@ -172,6 +174,58 @@ impl Browser {
         .detach();
     }
 
+    /// Compares the current revision of a history with the one before it.
+    pub fn show_revision_changes(&mut self, cx: &mut Context<Self>) {
+        let rows = &self.listing.rows;
+        let Some(new) = rows.get(self.cursor).filter(|row| row.kind == Kind::Past) else {
+            return;
+        };
+        if self.running.is_some() {
+            return;
+        }
+        let old = rows.get(self.cursor + 1);
+        if old.is_none() && self.listing.truncated {
+            let reason = "The revision before this one is not in the list; use fcc diff2";
+            return self.refuse(reason.into(), cx);
+        }
+        let there = |row: &Row| !row.action.ends_with("delete");
+        let spec = |row: Option<&Row>| row.filter(|row| there(row)).map(text_of).transpose();
+        let (before, after) = match (spec(old), spec(Some(new))) {
+            (Ok(before), Ok(after)) => (before, after),
+            (Err(reason), _) | (_, Err(reason)) => return self.refuse(reason, cx),
+        };
+        let title = match old {
+            Some(old) => format!("{}{} against {}", new.path, new.rev, old.rev),
+            None => format!("{}{}, the first revision", new.path, new.rev),
+        };
+        let cfg = match self.fields.read(cx).config(&self.cfg) {
+            Ok(cfg) => cfg,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        let (cancel, proxy) = (self.occupy("Comparing…", cx), self.proxy.clone());
+        self.preview = None;
+        let work = cx.background_spawn(async move {
+            let (before, after) = (before.as_deref(), after.as_deref());
+            forcecraft_client::query::differences(&cfg, before, after, &cancel, proxy.as_ref())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(text) = this.settle(result, cx) {
+                    this.show_changes(title, &text, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn show_changes(&mut self, title: String, text: &str, cx: &mut Context<Self>) {
+        match lines(text.as_bytes()) {
+            Ok((lines, cut)) => self.show_lines(title, lines, cut, true, cx),
+            Err(reason) => self.refuse(reason.into(), cx),
+        }
+    }
+
     /// Goes from a history back to the list it was asked from.
     pub fn close_history(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() {
@@ -190,9 +244,18 @@ impl Browser {
         title: String,
         lines: Vec<SharedString>,
         cut: bool,
+        changes: bool,
         cx: &mut Context<Self>,
     ) {
+        let signs = |sign| lines.iter().filter(|line| line.starts_with(sign)).count();
         let status = match (lines.len(), cut) {
+            (0, _) if changes => format!("{title}: no differences in the text"),
+            (_, true) if changes => format!("Part of {title}; use fcc for all of it"),
+            _ if changes => format!(
+                "{title}: lines added {}, removed {}",
+                signs('+'),
+                signs('-')
+            ),
             (0, _) => format!("{title} is empty"),
             (n, true) => format!("Part of {title}, {n} lines; use fcc print for all of it"),
             (1, _) => format!("{title}, 1 line"),
@@ -206,6 +269,7 @@ impl Browser {
             title: title.into(),
             widest: widest.unwrap_or(0),
             lines,
+            changes,
             visible: 0..0,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle().tab_stop(true),
@@ -232,7 +296,7 @@ impl Browser {
 }
 
 /// The request for exactly the revision the list showed.
-fn text_of(row: &Row) -> Result<String, String> {
+pub fn text_of(row: &Row) -> Result<String, String> {
     let Row { path, rev, .. } = row;
     let new = matches!(
         row.action.as_str(),
@@ -398,13 +462,22 @@ fn text_rows(
                 .text_sm()
                 .when_some(preview.font, |s, font| s.font_family(font))
                 .whitespace_nowrap()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(48.))
-                        .text_color(rgb(MUTED))
-                        .child((ix + 1).to_string()),
-                )
+                .when(preview.changes, |s| match line.as_bytes().first() {
+                    Some(b'+') => s.text_color(rgb(ADDED)),
+                    Some(b'-') => s.text_color(rgb(ERROR)),
+                    Some(b'@') => s.text_color(rgb(ACCENT)),
+                    _ => s,
+                })
+                // The heads of the changed parts have the numbers there.
+                .when(!preview.changes, |s| {
+                    s.child(
+                        div()
+                            .flex_none()
+                            .w(px(48.))
+                            .text_color(rgb(MUTED))
+                            .child((ix + 1).to_string()),
+                    )
+                })
                 .child(div().flex_none().child(line))
         })
         .collect()

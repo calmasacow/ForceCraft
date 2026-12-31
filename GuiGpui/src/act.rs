@@ -2,6 +2,7 @@
 //! adds new files, shelves and unshelves, edits or submits a changelist.
 
 use crate::path_input::{self, PathEvent, PathInput};
+use crate::preview::text_of;
 use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
@@ -29,6 +30,8 @@ pub enum Task {
     /// Finds an open file on the disk, to ask for its new name.
     Place(String),
     Rename(String, PathBuf),
+    /// Shows what the user did to an open file since this revision of it.
+    Changes(String, String),
     Submit(Submission),
 }
 
@@ -49,6 +52,8 @@ enum Step {
     /// Where the file of a [`Task::Place`] is.
     Place(PathBuf),
     Folder(String),
+    /// What a [`Task::Changes`] found.
+    Changes(String),
     /// What the server said, and the list as it is afterwards. `None` if it is
     /// still the same.
     Done(Result<String, String>, Option<Result<Listing, String>>),
@@ -313,6 +318,27 @@ impl Browser {
         }
     }
 
+    fn press_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.rows.get(self.cursor) else {
+            return;
+        };
+        if self.running.is_some() || row.kind != Kind::Open {
+            return;
+        }
+        if row.action.ends_with("delete") {
+            let reason = format!("{} is open for delete, so there are no edits", row.path);
+            return self.refuse(reason, cx);
+        }
+        match text_of(row) {
+            Ok(_) => {
+                let task = Task::Changes(row.path.clone(), row.rev.clone());
+                self.preview = None;
+                self.start(task, cx);
+            }
+            Err(reason) => self.refuse(reason, cx),
+        }
+    }
+
     fn start(&mut self, task: Task, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
@@ -338,6 +364,7 @@ impl Browser {
             Task::Edit(_) => ("Changing the changelist…", false),
             Task::Place(_) => ("Looking for the file…", false),
             Task::Rename(..) => ("Moving…", false),
+            Task::Changes(..) => ("Comparing…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
@@ -356,6 +383,11 @@ impl Browser {
                 // Read every time: someone may have moved the workspace.
                 _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
             };
+            // Only reads there, and shows it to the user alone.
+            if let Task::Changes(path, rev) = &doing {
+                return workspace::differences(&cfg, &root, path, rev, &cancel, proxy)
+                    .map(Step::Changes);
+            }
             if !root.is_empty() && allowed.as_ref() != Some(&root) {
                 return Ok(Step::Folder(root));
             }
@@ -363,7 +395,7 @@ impl Browser {
                 return workspace::locate(&cfg, &root, path, &cancel, proxy).map(Step::Place);
             }
             let said = match &doing {
-                Task::Place(_) => unreachable!("answered above"),
+                Task::Place(_) | Task::Changes(..) => unreachable!("answered above"),
                 Task::Rename(path, to) => workspace::rename(&cfg, &root, path, to, &cancel, proxy),
                 Task::File(action, path) => {
                     workspace::act(&cfg, &root, *action, path, &seen, &cancel, proxy)
@@ -411,7 +443,12 @@ impl Browser {
                             this.choose_name(path, local, cx);
                         }
                     }
-                    Some(Step::Folder(_) | Step::Place(_)) => {
+                    Some(Step::Changes(text)) if same => {
+                        if let Task::Changes(path, rev) = task {
+                            this.show_changes(format!("Your changes to {path}{rev}"), &text, cx);
+                        }
+                    }
+                    Some(Step::Folder(_) | Step::Place(_) | Step::Changes(_)) => {
                         this.say(crate::CONNECTION_CHANGED, cx)
                     }
                     Some(Step::Done(said, listing)) => {
@@ -559,9 +596,17 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     // The file actions mean the newest revision, not the chosen one.
     if browser.behind.is_some() {
         let back = button("back", "Back to files", browser.running.is_none());
+        let compare = button(
+            "compare",
+            "Compare with previous",
+            browser.running.is_none(),
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.show_revision_changes(cx)));
         return bar.child(
             div()
                 .flex()
+                .gap_3()
+                .child(compare)
                 .child(back.on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.files.clone(), cx);
                     this.close_history(cx);
@@ -697,7 +742,16 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         )
         .when(open, |s| {
             let ready = idle && !browser.choosing && named(browser).is_some();
-            s.children(shelves).child(
+            s.child(
+                button(
+                    "changes",
+                    "Show my changes",
+                    idle && kind == Some(Kind::Open),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.press_changes(cx))),
+            )
+            .children(shelves)
+            .child(
                 button("rename", "Rename or move…", ready)
                     .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
             )

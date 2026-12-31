@@ -232,6 +232,45 @@ pub fn file(
     }
 }
 
+/// Longest file that is compared.
+pub const MAX_COMPARE: usize = 1024 * 1024;
+
+/// What changed from `old` to `new`, both as in [`file`], in unified form without
+/// file names. `None` stands for a file that is not there. Give it a read-only
+/// config.
+pub fn differences(
+    cfg: &Config,
+    old: Option<&str>,
+    new: Option<&str>,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let read = |spec: Option<&str>| match spec {
+        Some(spec) => file(cfg, spec, MAX_COMPARE, cancel, proxy),
+        None => Ok(Body::default()),
+    };
+    let old = read(old)?;
+    // Reading less than all of it has cancelled the token.
+    if old.truncated {
+        return Err(TOO_LONG.into());
+    }
+    compare(&old, &read(new)?)
+}
+
+const TOO_LONG: &str = "Only files up to 1 MiB are compared here; use fcc diff or fcc diff2";
+
+/// Line ends do not count: a workspace may keep them in another form.
+pub(crate) fn compare(old: &Body, new: &Body) -> Result<String, String> {
+    if old.truncated || new.truncated {
+        return Err(TOO_LONG.into());
+    }
+    let text = |body: &Body| match std::str::from_utf8(&body.bytes) {
+        Ok(text) if !text.contains('\0') => Ok(text.replace("\r\n", "\n")),
+        _ => Err("This file is not text, so it cannot be compared here"),
+    };
+    Ok(crate::linediff::diff_text(&text(old)?, &text(new)?, true))
+}
+
 /// Names of the workspaces `cfg.user` owns, at most [`MAX_WORKSPACES`].
 pub fn workspaces(
     cfg: &Config,
@@ -587,6 +626,28 @@ mod tests {
         server.join().unwrap();
         assert!(summary.truncated);
         assert_eq!(names.len(), MAX_FOLDERS);
+    }
+
+    #[test]
+    fn only_whole_texts_are_compared() {
+        let body = |text: &str| Body {
+            bytes: text.into(),
+            truncated: false,
+        };
+        let said = compare(&body("a\r\nb\r\n"), &body("a\nc\n")).unwrap();
+        assert_eq!(said, "@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
+        assert_eq!(compare(&body("a\r\n"), &body("a\n")).unwrap(), "");
+        let part = Body {
+            truncated: true,
+            ..body("a\n")
+        };
+        assert!(compare(&part, &body("")).is_err() && compare(&body(""), &part).is_err());
+        assert!(compare(&body("a\0"), &body("")).is_err());
+        let latin = Body {
+            bytes: vec![0xe9],
+            truncated: false,
+        };
+        assert!(compare(&body(""), &latin).is_err());
     }
 
     #[test]

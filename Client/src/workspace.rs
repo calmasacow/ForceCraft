@@ -684,6 +684,37 @@ pub fn locate(
     Ok(local)
 }
 
+/// What the user changed in the open file `path`, a depot path, since the
+/// revision `rev` such as `#3`. Only reads. `root` came from [`local_root`].
+pub fn differences(
+    cfg: &Config,
+    root: &str,
+    path: &str,
+    rev: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    use crate::query::{compare, file, Body, MAX_COMPARE};
+    use std::{fs, io::Read};
+    let local = locate(cfg, root, path, cancel, proxy)?;
+    let failed = |error: std::io::Error| format!("{}: {error}", shown(&local));
+    // Opening a pipe would wait for ever, and a link is not its target.
+    if !fs::symlink_metadata(&local).map_err(failed)?.is_file() {
+        return Err(format!("{} is not a plain file", shown(&local)));
+    }
+    let mut bytes = Vec::new();
+    let mut source = fs::File::open(&local)
+        .map_err(failed)?
+        .take(MAX_COMPARE as u64 + 1);
+    source.read_to_end(&mut bytes).map_err(failed)?;
+    let new = Body {
+        truncated: bytes.len() > MAX_COMPARE,
+        bytes,
+    };
+    let old = file(cfg, &format!("{path}{rev}"), MAX_COMPARE, cancel, proxy)?;
+    compare(&old, &new)
+}
+
 /// Where this workspace keeps `path`, a depot or client path, whether or not a
 /// file is there. The server names the place, so it counts only below the
 /// folder `cfg.cwd`, as in a sync.

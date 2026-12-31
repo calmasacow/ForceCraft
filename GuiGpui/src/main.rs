@@ -50,6 +50,7 @@ const BORDER: u32 = 0x2e3540;
 const TEXT: u32 = 0xe4e8ee;
 const MUTED: u32 = 0x9aa5b4;
 const ACCENT: u32 = 0x7cc4ff;
+const ADDED: u32 = 0x8fdc9a;
 const ERROR: u32 = 0xff9b8f;
 const SELECTION: u32 = 0x2f5578;
 
@@ -379,6 +380,8 @@ impl Browser {
             cx.notify();
         } else if self.moving.take().is_some() {
             self.say("Not moved", cx);
+        } else if self.preview.take().is_some() {
+            cx.notify();
         } else {
             self.close_history(cx);
         }
@@ -1205,7 +1208,14 @@ mod tests {
 
     #[gpui::test]
     fn a_history_takes_the_place_of_the_files_until_it_is_closed(cx: &mut TestAppContext) {
-        use query::tests::{message, serve_all};
+        use query::tests::{message, serve_all, Reply};
+        let print = |spec: &'static str, data: &'static str| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.args()[1], spec.as_bytes());
+                let text = [("data", data), ("func", "client-OutputText")];
+                send(stream, &message(&text));
+            })
+        };
         let (port, server) = serve_all(vec![
             Box::new(|_, stream| (0..9).for_each(|ix| send(stream, &file(ix)))),
             Box::new(|command, stream| {
@@ -1236,6 +1246,10 @@ mod tests {
                 let text = [("data", "old\n"), ("func", "client-OutputText")];
                 send(stream, &message(&text));
             }),
+            print("//depot/2.txt#1", "old\n"),
+            print("//depot/2.txt#2", "new\n"),
+            print("//depot/2.txt#2", "new\n"),
+            print("//depot/2.txt#1", "old\n"),
             // A refused history leaves the files alone.
             Box::new(|_, stream| {
                 let row = [
@@ -1286,6 +1300,32 @@ mod tests {
             assert_eq!(this.status, "//depot/2.txt#2, 1 line")
         });
 
+        // A revision against the one before it; a deleted one is empty.
+        press(cx, "compare");
+        view.read_with(cx, |this, _| {
+            let said = "//depot/2.txt#2 against #1: lines added 1, removed 1";
+            assert_eq!(this.status, said);
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("-old") && tree.contains("+new"), "{tree}");
+        view.update(cx, |this, _| this.cursor = 0);
+        press(cx, "compare");
+        view.read_with(cx, |this, _| {
+            let said = "//depot/2.txt#3 against #2: lines added 0, removed 1";
+            assert_eq!(this.status, said);
+        });
+        view.update(cx, |this, _| this.cursor = 2);
+        press(cx, "compare");
+        view.read_with(cx, |this, _| {
+            let said = "//depot/2.txt#1, the first revision: lines added 1, removed 0";
+            assert_eq!(this.status, said);
+        });
+
+        // First the text goes, then the history.
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |this, _| {
+            assert!(this.behind.is_some() && this.preview.is_none());
+        });
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |this, _| {
             assert!(this.behind.is_none() && this.preview.is_none());
@@ -1691,6 +1731,90 @@ mod tests {
         server.join().unwrap();
         assert_eq!(std::fs::read(base.join("b")).unwrap(), b"work");
         assert!(!source.join("a").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn changes_to_an_open_file_are_shown_without_a_question(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-changes-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a"), "one\r\nmine\r\n").unwrap();
+        let root = base.to_str().unwrap().to_string();
+        let workspace = || -> Reply {
+            let form = format!("Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{root}\n");
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let place = |local: String| -> Reply {
+            Box::new(move |_, stream| {
+                let fields = [
+                    ("depotFile", "//depot/a"),
+                    ("clientFile", &*local),
+                    ("func", "client-FstatInfo"),
+                ];
+                send(stream, &message(&fields));
+            })
+        };
+        let (port, server) = serve_all(vec![
+            Box::new(|_, _| ()),
+            Box::new(|_, _| ()),
+            Box::new(|_, stream| {
+                for (path, action) in [("//depot/a", "edit"), ("//depot/n", "add")] {
+                    let fields = [
+                        ("depotFile", path),
+                        ("workRev", "#4"),
+                        ("action", action),
+                        ("change", "default"),
+                        ("func", "client-FstatInfo"),
+                    ];
+                    send(stream, &message(&fields));
+                }
+            }),
+            workspace(),
+            place(format!("{root}/a")),
+            Box::new(|command, stream| {
+                assert_eq!(command.args()[1], b"//depot/a#4");
+                let text = [("data", "one\ntwo\n"), ("func", "client-OutputText")];
+                send(stream, &message(&text));
+            }),
+            // The server names a file outside; it is not even read.
+            workspace(),
+            place("/etc/hostname".into()),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click("open-files", cx);
+        // A new file has nothing to compare with.
+        view.update(cx, |this, _| this.cursor = 2);
+        click("changes", cx);
+        view.read_with(cx, |this, _| assert!(this.failed && this.running.is_none()));
+        view.update(cx, |this, _| this.cursor = 1);
+        click("changes", cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.status,
+                "Your changes to //depot/a#4: lines added 1, removed 1"
+            );
+            assert!(this.ask.is_none() && this.preview.is_some() && this.cursor == 1);
+        });
+        click("changes", cx);
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.preview.is_none(), "{}", this.status);
+        });
         std::fs::remove_dir_all(&base).unwrap();
     }
 
