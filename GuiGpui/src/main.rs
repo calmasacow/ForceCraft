@@ -129,6 +129,8 @@ struct Browser {
     label: Entity<PathInput>,
     /// Which jobs to list, as `jobs -e` takes it.
     find: Entity<PathInput>,
+    /// Whose submitted changelists are listed; empty for all.
+    whose: Entity<PathInput>,
     /// What to search for in files and their names, and whether the field shows.
     search: Entity<PathInput>,
     searching: bool,
@@ -199,6 +201,7 @@ impl Browser {
             labelling: None,
             label: Self::new_label(cx),
             find: cx.new(|cx| PathInput::new("find", "Find jobs", String::new(), cx)),
+            whose: cx.new(|cx| PathInput::new("whose", "User", String::new(), cx)),
             search: cx.new(|cx| PathInput::new("search", "Search", String::new(), cx)),
             searching: false,
             job: Self::new_job_text(String::new(), cx),
@@ -611,9 +614,10 @@ impl Browser {
             _ if labels => "Label".into(),
             _ if jobs.is_some() => "Job".into(),
             _ if past => format!("History of {}", self.listing.rows[0].path),
-            _ if changes.is_some() => {
-                format!("Changelists with files in {}", changes.unwrap_or_default())
-            }
+            _ if changes.is_some() => match changes.unwrap_or_default() {
+                ("", place) => format!("Changelists with files in {place}"),
+                (user, place) => format!("Changelists of {user} with files in {place}"),
+            },
             (0, _) => "File".into(),
             (_, Some(path)) => match search {
                 Some((true, place, text)) => format!("Files named {text} in {place}"),
@@ -799,6 +803,9 @@ impl Render for Browser {
             .aria_label("ForceCraft depot browser")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Load, window, cx| {
+                if this.whose.read(cx).focus().is_focused(window) {
+                    return this.list_changes(cx);
+                }
                 if this.find.read(cx).focus().is_focused(window) {
                     this.find_jobs(cx)
                 } else if this.search.read(cx).focus().is_focused(window) {
@@ -2066,6 +2073,107 @@ mod tests {
         view.read_with(cx, |this, _| {
             assert!(this.listed.is_none() && this.from.is_none() && this.preview.is_none());
         });
+        server.join().unwrap();
+        std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_changelist_of_one_user_is_undone_after_a_look(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n", base.display());
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let undo = |args: Vec<&'static str>| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-undo"));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", "//depot/7.txt#3 - opened for integrate"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let changes = |whose: &'static [&'static str]| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-changes"));
+                let args = command.args();
+                let whose: Vec<_> = whose.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(args[5..args.len() - 1], whose);
+                for number in ["Change 9", "Change 7"] {
+                    let row = [
+                        ("code0", "352327886"),
+                        ("fmt0", "%change% by %user%"),
+                        ("change", number),
+                        ("user", "bob"),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            })
+        };
+        let (port, server) = serve_all(vec![
+            changes(&[]),
+            changes(&["-u", "bob"]),
+            workspace(),
+            workspace(),
+            undo(vec!["-n", "//...@=9"]),
+            workspace(),
+            undo(vec!["-n", "//...@=7"]),
+            workspace(),
+            undo(vec!["//...@=7"]),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+            Box::new(|_, _| ()),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert!(!this.failed && !this.acting);
+            });
+        };
+        click("submitted", cx);
+        view.update_in(cx, |this, window, cx| {
+            this.whose
+                .update(cx, |field, cx| field.set_text("bob", window, cx));
+            let focus = this.whose.read(cx).focus().clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        says("2 changelists", cx);
+        click("undo", cx);
+        says("The server says this workspace is in", cx);
+        click("undo", cx);
+        says("1 file changed back. Undo changelist 9 here?", cx);
+        // Another one gets a look of its own.
+        view.update(cx, |this, _| this.cursor = 1);
+        click("undo", cx);
+        says("1 file changed back. Undo changelist 7 here?", cx);
+        assert!(cx.debug_bounds("line-0").is_some());
+        click("undo", cx);
+        says("Changelist 7 undone here: 1 file changed back", cx);
+        view.read_with(cx, |this, _| assert!(this.listed.is_none()));
         server.join().unwrap();
         std::fs::remove_dir(&base).unwrap();
     }

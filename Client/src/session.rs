@@ -2172,12 +2172,13 @@ impl<'a> Session<'a> {
             "dm-TookFile" => "dm-TookFile",
             "dm-ReleaseFile" => "dm-ReleaseFile",
             "dm-OpenFile" => "dm-OpenFile",
-            other if other.starts_with("dm-") => other,
+            // The reference server asks with `server-UndoFile` after an undo.
+            other if other.starts_with("dm-") || other.starts_with("server-") => other,
             _ => return Ok(()),
         };
         // A reference server takes silence to mean that it was not done. One that
         // counts the answers names a `decline` or is a ForceCraft server.
-        let done = matches!(func, "dm-TookFile" | "dm-OpenFile" | "dm-ResolvedFile");
+        let done = matches!(func, "dm-TookFile" | "dm-OpenFile" | "dm-ResolvedFile" | "server-UndoFile");
         if done
             && !self.download_resume
             && msg.get_str("decline").is_none()

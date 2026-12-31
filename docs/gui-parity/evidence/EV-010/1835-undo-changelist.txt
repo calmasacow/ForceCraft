@@ -1,0 +1,53 @@
+Fork #171: one user's changelists, and undoing a changelist
+Date: 2026-12-31
+Linux x86_64. Reference server 2026.2, build 3151160, observed from the outside only.
+
+Before: the native window listed everyone's submitted changelists and could not
+undo one. On our server "undo" took one revision number of one file. It named no
+file by changelist, pattern or date, ignored its options, never changed the
+workspace, and could not take back a deletion or a move. "fcc undo" against the
+reference server printed what would be opened, but opened nothing: our client
+left the server's last question unanswered.
+
+Now, in the native window, for the submitted changelists:
+- "User" limits the list to one user;
+- "Undo changelist" first shows what would be opened, then asks. Confirmed, it
+  opens the files in the default changelist and shows them. Nothing is submitted.
+
+On the server, "undo":
+- takes "-n", "-c", "-K", patterns and all revision forms; "//...@=7" is all of
+  changelist 7;
+- gives back the text from before an edit, a deleted file, and the old name of a
+  moved one, and deletes what was added; the history says what was undone;
+- writes the text to the workspace, but never over a file changed there without
+  being opened;
+- opens all the named files or none;
+- counts the workspace as having the undone revision, so what others submitted
+  since is merged in with "sync" and "resolve" and is not lost.
+Undoing is now an open file like any other. An undo left open on the server from
+before this change must be reverted and started again.
+
+Checked in the running window, with scripted key presses and screenshots, on our
+server and on a local reference server: a changelist with an edit, a deletion, an
+addition and a move, and a line another user added later. Both windows showed the
+same, both workspaces held the same files, and after resolving and submitting
+both kept the later line. About 90 forms of "undo" were compared on the command
+line. egui was not run.
+
+Tests, in separate processes, the large server suite in six shards: 1822 passed,
+2 ignored. Server 919, client 334, egui 569. GPUI 55 more.
+parity-server 325 of 355 matched, 30 known differences: five entries about undo
+match now and left the list. parity-client 69/69; parity-authz 70/70;
+parity 42/42.
+
+Different on purpose, refused with the reason and nothing opened:
+- a file deleted since it was edited, or added again since it was deleted. The
+  reference server opens these, and refuses the submit later;
+- a move whose new name was edited since; undo that changelist first.
+
+Still different or open:
+- an addition that is already gone again counts as up-to-date;
+- "@>1" is not understood;
+- one half of a move, named alone after a later move back, may be answered as
+  up-to-date instead of naming the other half;
+- reverting an undone move lists its two names in another order.

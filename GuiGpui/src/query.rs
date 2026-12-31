@@ -43,13 +43,14 @@ pub fn search_of(path: &str) -> Option<(bool, &str, &str)> {
     Some((what == "names", scope, text))
 }
 
-/// Likewise the submitted changelists that touched the files of `scope`.
-pub fn changes_path(scope: &str) -> String {
-    format!("changes\t{scope}")
+/// Likewise the submitted changelists that touched the files of `scope`, of one
+/// user or, if that is empty, of all.
+pub fn changes_path(user: &str, scope: &str) -> String {
+    format!("changes\t{user}\t{scope}")
 }
 
-pub fn changes_of(path: &str) -> Option<&str> {
-    path.strip_prefix("changes\t")
+pub fn changes_of(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix("changes\t")?.split_once('\t')
 }
 
 /// The files of one submitted changelist, as a depot path.
@@ -150,8 +151,8 @@ pub fn list(
     if let Some((change, find)) = jobs_of(path) {
         return jobs(cfg, change, find, cancel, proxy);
     }
-    if let Some(scope) = changes_of(path) {
-        return changes(cfg, scope, cancel, proxy);
+    if let Some((user, scope)) = changes_of(path) {
+        return changes(cfg, user, scope, cancel, proxy);
     }
     let mut name = None;
     let named;
@@ -252,15 +253,21 @@ fn lines(
 
 fn changes(
     cfg: &Config,
+    user: &str,
     scope: &str,
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Listing, String> {
     let mut rows = Vec::new();
+    let mut args = vec!["-s", "submitted", "-L", "-m", MOST];
+    if !user.is_empty() {
+        args.extend(["-u", user]);
+    }
+    args.push(scope);
     let summary = query::records(
         cfg,
         "user-changes",
-        &["-s", "submitted", "-L", "-m", MOST, scope],
+        &args,
         "change",
         MAX_ROWS,
         cancel,

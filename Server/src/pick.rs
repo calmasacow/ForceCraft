@@ -166,6 +166,14 @@ impl Pick {
         self
     }
 
+    /// Makes a changelist or date alone mean only what was submitted with it,
+    /// not the newest up to it.
+    pub fn exactly(&mut self) {
+        if self.low.is_none() && matches!(self.high, Mark::Change(_) | Mark::Time(_)) {
+            self.low = Some(self.high.clone());
+        }
+    }
+
     pub fn ranged(&self) -> bool {
         self.low.is_some()
     }

@@ -40,6 +40,8 @@ pub enum Task {
     Changes(String, String),
     /// From one file or folder into another. Only a trial if `true`.
     Integrate(String, String, bool),
+    /// Takes back this submitted changelist. Only a trial if `true`.
+    Undo(String, bool),
     /// Moves the workspace to this stream.
     Switch(String),
     /// Makes the workspace what this label holds.
@@ -64,6 +66,8 @@ pub enum Ask {
     Resolve(Resolve),
     /// From and into; what would happen is on show.
     Integrate(String, String),
+    /// The changelist to take back; what would happen is on show.
+    Undo(String),
     Switch,
     GetLabel,
     Tag,
@@ -80,7 +84,7 @@ enum Step {
     Text(String),
     /// What a [`Task::Changes`] found.
     Changes(String),
-    /// What a trial [`Task::Integrate`] would do.
+    /// What a trial [`Task::Integrate`] or [`Task::Undo`] would do.
     Plan(Integrated),
     /// What the server said, and the list as it is afterwards. `None` if it is
     /// still the same.
@@ -414,9 +418,26 @@ impl Browser {
             None => path,
         };
         match query::depot_path(&path) {
-            Ok(path) => self.fill(Some(query::changes_path(&path)), cx),
+            Ok(path) => {
+                let user = self.whose.read(cx).text().trim().to_string();
+                if user.contains(char::is_control) {
+                    return self.refuse("User: not a name".into(), cx);
+                }
+                self.fill(Some(query::changes_path(&user, &path)), cx)
+            }
             Err(reason) => self.refuse(format!("Depot path: {reason}"), cx),
         }
+    }
+
+    /// Shows what would be opened, then opens it when pressed again.
+    fn press_undo(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(row) = row.filter(|row| row.kind == Kind::Submitted) else {
+            return;
+        };
+        let number = row.path.clone();
+        let trial = self.ask != Some(Ask::Undo(number.clone()));
+        self.start(Task::Undo(number, trial), cx);
     }
 
     /// Lists the jobs that fit the field, for this changelist or none.
@@ -717,6 +738,8 @@ impl Browser {
             Task::Changes(..) => ("Comparing…", false),
             Task::Integrate(_, _, true) => ("Looking what is new there…", false),
             Task::Integrate(..) => ("Integrating…", false),
+            Task::Undo(_, true) => ("Looking what that changes…", false),
+            Task::Undo(..) => ("Undoing…", false),
             Task::Switch(_) => ("Switching…", false),
             Task::GetLabel(_) => ("Getting the files…", true),
             Task::Tag(..) => ("Labelling…", false),
@@ -729,7 +752,7 @@ impl Browser {
         self.moving = None;
         let (doing, listed) = (task.clone(), self.listed.clone());
         // Its files are shown where they can be resolved and submitted.
-        let integrated = matches!(task, Task::Integrate(_, _, false));
+        let integrated = matches!(task, Task::Integrate(_, _, false) | Task::Undo(_, false));
         let seen = Arc::new(AtomicUsize::new(0));
         if counted {
             self.count(status, Arc::downgrade(&seen), cx);
@@ -770,7 +793,17 @@ impl Browser {
             if let Task::Integrate(from, to, true) = &doing {
                 return integrate(from, to, true).map(Step::Plan);
             }
+            let undo = |number: &str, trial| {
+                workspace::undo(&cfg, &root, number, trial, &cancel, proxy)
+            };
+            if let Task::Undo(number, true) = &doing {
+                return undo(number, true).map(Step::Plan);
+            }
             let said = match &doing {
+                Task::Undo(number, _) => undo(number, false).map(|done| {
+                    let done = done.count();
+                    format!("Changelist {number} undone here: {done}. Look at the open files, then submit")
+                }),
                 Task::Integrate(from, to, _) => integrate(from, to, false)
                     .map(|done| format!("{}. Look at the open files, then submit", done.count())),
                 Task::Place(_) | Task::Changes(..) | Task::Read(_) | Task::ReadJob(_) => {
@@ -846,11 +879,11 @@ impl Browser {
                         Task::ReadJob(name) => this.show_job_text(name, text, cx),
                         _ => {}
                     },
-                    Some(Step::Plan(plan)) if same => {
-                        if let Task::Integrate(from, to, _) = task {
-                            this.show_plan(from, to, plan, cx);
-                        }
-                    }
+                    Some(Step::Plan(plan)) if same => match task {
+                        Task::Integrate(from, to, _) => this.show_plan(from, to, plan, cx),
+                        Task::Undo(number, _) => this.show_undo(number, plan, cx),
+                        _ => {}
+                    },
                     Some(
                         Step::Folder(_)
                         | Step::Place(_)
@@ -933,6 +966,16 @@ impl Browser {
         if self.preview.is_some() {
             self.say(format!("{}. Integrate into {to}?", plan.count()), cx);
             self.ask = Some(Ask::Integrate(from, to));
+        }
+    }
+
+    fn show_undo(&mut self, number: String, plan: Integrated, cx: &mut Context<Self>) {
+        self.show_changes(format!("Undoing changelist {number}"), &plan.lines, cx);
+        // Without the list there is nothing to agree to.
+        if self.preview.is_some() {
+            let question = format!("{}. Undo changelist {number} here?", plan.count());
+            self.say(question, cx);
+            self.ask = Some(Ask::Undo(number));
         }
     }
 
@@ -1151,7 +1194,23 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 this.show_change_files(cx);
             },
         ));
-        return bar.child(div().flex().child(files));
+        let undo = match browser.ask {
+            Some(Ask::Folder(..)) => "Allow this folder",
+            Some(Ask::Undo(_)) => "Confirm undo",
+            _ => "Undo changelist",
+        };
+        let undo = button("undo", undo, ready).on_click(cx.listener(
+            |this, event: &gpui::ClickEvent, _, cx| match this.ask {
+                Some(_) if event.click_count() > 1 => {}
+                Some(Ask::Folder(..)) => this.press(cx),
+                _ => this.press_undo(cx),
+            },
+        ));
+        let list = button("list-user", "List", browser.running.is_none())
+            .on_click(cx.listener(|this, _, _, cx| this.list_changes(cx)));
+        let whose = labelled("User (empty: everyone)", &browser.whose);
+        let line = div().flex().items_end().gap_3();
+        return bar.child(line.child(files).child(undo).child(whose).child(list));
     }
     if let Some((change, _)) = browser.listed.as_deref().and_then(query::jobs_of) {
         return bar.child(jobs(browser, change, cx));

@@ -4137,8 +4137,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "undo",
         summary: "undo a range of revisions",
-        usage: "undo FILE[#REV,#REV] ...",
-        detail: "Creates a new revision that reverses the selected history range. No preview or changelist option is implemented.",
+        usage: "undo [-n] [-c CHANGE] FILE[REVISIONS]",
+        detail: "Opens files with the text from before the named revisions; a submit then takes them back. `//...@=7` names all files of changelist 7, a file alone all its revisions. Either all named files are opened or none. `-n` only shows what would be opened. What was submitted later is merged in with `sync` and `resolve`.",
     },
     CommandDoc {
         topic: "fix",

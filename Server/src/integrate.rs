@@ -9,7 +9,8 @@ use super::*;
 /// One recorded integration, seen from the file it is stored under.
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
 pub(super) struct Credit {
-    /// `branch`, `copy`, `merge`, `edit`, `delete`, `ignored` or `moved`.
+    /// `branch`, `copy`, `merge`, `edit`, `delete`, `ignored`, `moved` or
+    /// `undid`.
     pub how: String,
     /// The stored file is the source; otherwise it is the target.
     #[serde(default)]
@@ -33,6 +34,8 @@ impl Credit {
         match (self.how.as_str(), self.into) {
             ("ignored", true) => "ignored by".to_string(),
             ("ignored", false) => "ignored".to_string(),
+            ("undid", true) => "undone by".to_string(),
+            ("undid", false) => "undid".to_string(),
             (how, true) => format!("{how} into"),
             (how, false) => format!("{how} from"),
         }
@@ -588,36 +591,58 @@ pub(super) fn target_is_base(st: &State, rec: &ResolveRecord) -> bool {
 // ---------------------------------------------------------------------------
 
 /// What happens once the client has the file it needs.
-struct Opening {
-    open: OpenedFile,
-    merge: ResolveRecord,
-    /// The target revision the client was sent.
-    have: Option<u32>,
+pub(super) struct Opening {
+    /// Each with the revision the client has from now on, if that changes.
+    pub opens: Vec<(OpenedFile, Option<u32>)>,
+    pub merge: Option<ResolveRecord>,
+}
+
+/// The text of one revision, or where it is kept.
+pub(super) struct Body {
+    content: Vec<u8>,
+    content_id: String,
+    size: u64,
+    digest: String,
+    mod_time: i64,
+}
+
+impl Body {
+    pub fn of(file: &FileRecord, rev: u32) -> Option<Self> {
+        let digest = content_digest_at_revision(file, rev).unwrap_or_default().to_string();
+        let body = content_ref_at_revision(file, rev)?;
+        let (content, content_id) = (body.content.to_vec(), body.content_id.to_string());
+        Some(Self { content, content_id, size: body.content_size, digest, mod_time: file.head_mod_time })
+    }
 }
 
 impl Opening {
     fn settle(self, st: &mut State) {
-        if let Some(rev) = self.have {
-            let key = have_key(&self.open.client, &self.open.depot_file);
-            st.have.insert(key.clone(), self.open.local_file.clone());
-            st.have_rev.insert(key, rev);
+        for (open, have) in self.opens {
+            if let Some(rev) = have {
+                let key = have_key(&open.client, &open.depot_file);
+                st.have.insert(key.clone(), open.local_file.clone());
+                st.have_rev.insert(key, rev);
+            }
+            if !st.opened.contains_key(&open.key()) {
+                st.opened.insert(open.key(), open);
+            }
         }
-        if !st.opened.contains_key(&self.open.key()) {
-            st.opened.insert(self.open.key(), self.open);
+        if let Some(merge) = self.merge {
+            upsert_resolve(st, merge);
         }
-        upsert_resolve(st, self.merge);
     }
 }
 
-/// An integrate, merge or copy under way.
+/// An integrate, merge, copy or undo under way.
 #[derive(Default)]
 pub(super) struct Job {
     plans: VecDeque<Plan>,
+    pub undos: VecDeque<undo::Plan>,
     /// Sent to the client, which answers in the same order.
     sent: VecDeque<Opening>,
     merge: bool,
-    client: String,
-    change: u32,
+    pub client: String,
+    pub change: u32,
     /// What the workspace had open before.
     open: HashSet<String>,
 }
@@ -814,6 +839,10 @@ fn load_histories(state: &RwLock<State>, root: &str, pairs: &[(String, String)])
 }
 
 impl Job {
+    pub fn for_undo(client: &str, change: u32) -> Self {
+        Self { client: client.to_string(), change, ..Default::default() }
+    }
+
     /// Whether the workspace copy of the target is not its newest revision.
     fn needs_target(&self, st: &State, plan: &Plan) -> bool {
         let head = st.files.get(&plan.to).map(|file| file.head_rev);
@@ -883,6 +912,10 @@ impl Job {
             return Ok(());
         }
         while self.sent.len() < BATCH {
+            if let Some(plan) = self.undos.pop_front() {
+                undo::deliver(self, stream, state, root, charset, &plan)?;
+                continue;
+            }
             let Some(plan) = self.plans.pop_front() else { break };
             self.send(stream, state, root, charset, &plan)?;
         }
@@ -916,7 +949,7 @@ impl Job {
         let head = target.map_or(0, |file| file.head_rev);
         let held = st.have_rev.contains_key(&have_key(&self.client, &plan.to));
         // A file that is open already was the user's before this.
-        let open = st.opened.contains_key(&open_key(&self.client, &local));
+        let was_open = st.opened.contains_key(&open_key(&self.client, &local));
         // A new file has the source's type; an existing one keeps its own.
         let kind = target.filter(|_| plan.action != "branch").or(source).map(|file| file.head_type.clone());
         let kind = kind.filter(|kind| !kind.is_empty()).unwrap_or_else(|| "text".to_string());
@@ -926,25 +959,24 @@ impl Job {
             _ if needs_target => target.map(|file| (file, head)),
             _ => None,
         };
-        let body = body.and_then(|(file, rev)| {
-            let digest = content_digest_at_revision(file, rev).unwrap_or_default().to_string();
-            let body = content_ref_at_revision(file, rev)?;
-            Some((body.content.to_vec(), body.content_id.to_string(), body.content_size, digest, file.head_mod_time))
-        });
+        let body = body.and_then(|(file, rev)| Body::of(file, rev));
         let (base_depot, base_rev) = plan.base.clone().unwrap_or_default();
+        let open = OpenedFile {
+            depot_file: plan.to.clone(),
+            action: plan.action.to_string(),
+            local_file: local.clone(),
+            change: self.change,
+            locked: filetype_is_exclusive(&kind),
+            client: self.client.clone(),
+            file_type: kind.clone(),
+            epoch: server_epoch(root),
+            moved: String::new(),
+        };
+        // The target revision the client is sent.
+        let have = (plan.action == "integrate" && head > 0 && (needs_target || plan.how == "copy")).then_some(head);
         let opening = Opening {
-            open: OpenedFile {
-                depot_file: plan.to.clone(),
-                action: plan.action.to_string(),
-                local_file: local.clone(),
-                change: self.change,
-                locked: filetype_is_exclusive(&kind),
-                client: self.client.clone(),
-                file_type: kind.clone(),
-                epoch: server_epoch(root),
-                moved: String::new(),
-            },
-            merge: ResolveRecord {
+            opens: vec![(open, have)],
+            merge: Some(ResolveRecord {
                 depot: plan.to.clone(),
                 client: self.client.clone(),
                 local: local.clone(),
@@ -958,18 +990,54 @@ impl Job {
                 kind: plan.kind.to_string(),
                 resolved: !plan.how.is_empty(),
                 accepted: plan.how.to_string(),
-                lacked: !held && !open,
+                lacked: !held && !was_open,
                 created: unix_now(),
                 ..Default::default()
-            },
-            have: (plan.action == "integrate" && head > 0 && (needs_target || plan.how == "copy")).then_some(head),
+            }),
         };
-        if let Some((content, content_id, size, digest, mod_time)) = body {
-            drop(st);
-            let binary = wire_binary_type(&kind);
-            if let Err(error) = if binary { Ok(()) } else { check_text_body_encodable(charset, root, &content, &content_id) } {
-                return send_message_line(stream, "822220069", "%message%", &[("message", &error)]);
+        drop(st);
+        let erases = plan.action == "delete" && plan.kind.is_empty() && held;
+        if body.is_none() && !erases {
+            self.tell(stream, &state.read_ok(), plan)?;
+            opening.settle(&mut state.write_ok());
+            return Ok(());
+        }
+        let erase = if body.is_none() { vec![(local, kind)] } else { Vec::new() };
+        match self.send_files(stream, state, root, charset, opening, body, erase)? {
+            true => self.tell(stream, &state.read_ok(), plan),
+            false => Ok(()),
+        }
+    }
+
+    /// Removes the files in `erase` and writes `body` to the first one opened.
+    /// Whether that was possible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_files(
+        &mut self,
+        stream: &mut impl Write,
+        state: &RwLock<State>,
+        root: &str,
+        charset: Charset,
+        opening: Opening,
+        body: Option<Body>,
+        erase: Vec<(String, String)>,
+    ) -> std::io::Result<bool> {
+        if body.is_none() && erase.is_empty() {
+            opening.settle(&mut state.write_ok());
+            return Ok(true);
+        }
+        let OpenedFile { local_file: local, file_type: kind, depot_file: depot, .. } = opening.opens[0].0.clone();
+        let binary = wire_binary_type(&kind);
+        if let Some(body) = body.as_ref().filter(|_| !binary) {
+            if let Err(error) = check_text_body_encodable(charset, root, &body.content, &body.content_id) {
+                send_message_line(stream, "822220069", "%message%", &[("message", &error)])?;
+                return Ok(false);
             }
+        }
+        for (local, kind) in &erase {
+            send_guarded_delete(stream, "integ", local, kind, true)?;
+        }
+        if let Some(Body { content, content_id, size, digest, mod_time }) = body {
             let (size, digest) = stored_size_digest(&content, size, &digest);
             let mut file = Message::new();
             file.put("path", local.as_str())
@@ -989,25 +1057,17 @@ impl Job {
             let mut close = Message::new();
             close.put("data", "").put("commit", "").put("handle", "integ").put("func", "client-CloseFile");
             send(stream, &close)?;
-        } else {
-            drop(st);
-            if plan.action != "delete" || !plan.kind.is_empty() || !held {
-                self.tell(stream, &state.read_ok(), plan)?;
-                opening.settle(&mut state.write_ok());
-                return Ok(());
-            }
-            send_guarded_delete(stream, "integ", &local, &kind, true)?;
         }
         let mut ack = Message::new();
         ack.put("func2", new_token())
             .put("handle", "integ")
-            .put("integRec", plan.to.as_str())
+            .put("integRec", depot.as_str())
             .put("confirm", "dm-IntegFile")
             .put("decline", "dm-IntegFileFailed")
             .put("func", "client-Ack");
         send(stream, &ack)?;
         self.sent.push_back(opening);
-        self.tell(stream, &state.read_ok(), plan)
+        Ok(true)
     }
 }
 

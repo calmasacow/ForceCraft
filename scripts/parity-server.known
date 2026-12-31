@@ -42,10 +42,5 @@ shelf: delete all
 shelf: delete none
 
 # Undo of a first revision, and what differs at the end because of it.
-undo: undo
-undo: opened
-undo: submit
-undo: print
 end: changes
-end: have
 end: verify

@@ -1375,6 +1375,7 @@ impl Ui for Lines {
 #[derive(Debug, Default)]
 pub struct Integrated {
     pub new: usize,
+    pub changed: usize,
     pub deleted: usize,
     pub resolve: usize,
     /// The first refusal, or why there is nothing to do.
@@ -1390,6 +1391,7 @@ impl Integrated {
     pub fn count(&self) -> String {
         let parts = [
             files(self.new, "new"),
+            files(self.changed, "changed back"),
             files(self.deleted, "deleted"),
             files(self.resolve, "to be resolved"),
             files(self.failed, "refused"),
@@ -1402,14 +1404,22 @@ impl Ui for Integrated {
     fn line(&mut self, text: &str, error: bool) {
         let text = crate::query::display(text.strip_prefix("fcc: ").unwrap_or(text));
         let what = text.split_once(" - ").map_or("", |(_, what)| what);
+        let refused = error || what.contains("can't");
         match what.split_once(" from //") {
-            Some((how, _)) if !error && !how.contains("can't") => match how {
+            // More about the file before, from undo.
+            _ if !error && text.starts_with("... ") => {}
+            _ if !refused && what.starts_with("opened for ") => match &what[11..] {
+                "integrate" => self.changed += 1,
+                "delete" => self.deleted += 1,
+                _ => self.new += 1,
+            },
+            Some((how, _)) if !refused => match how {
                 how if how.starts_with("delete") => self.deleted += 1,
                 how if how.starts_with("branch") => self.new += 1,
                 _ => self.resolve += 1,
             },
             _ => {
-                self.failed += usize::from(error || what.contains("can't"));
+                self.failed += usize::from(refused);
                 self.note.get_or_insert_with(|| text.clone());
             }
         }
@@ -1454,13 +1464,45 @@ pub fn integrate(
     if try_only {
         args.insert(0, "-n".into());
     }
+    open_many(cfg, root, "user-integrate", &args, try_only, cancel, proxy)
+}
+
+/// Opens the files of the submitted changelist `number` with what they were
+/// before it. Otherwise like [`integrate`].
+pub fn undo(
+    cfg: &Config,
+    root: &str,
+    number: &str,
+    try_only: bool,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Integrated, String> {
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("This is no changelist number".into());
+    }
+    let mut args = vec![format!("//...@={number}")];
+    if try_only {
+        args.insert(0, "-n".into());
+    }
+    open_many(cfg, root, "user-undo", &args, try_only, cancel, proxy)
+}
+
+fn open_many(
+    cfg: &Config,
+    root: &str,
+    func: &str,
+    args: &[String],
+    try_only: bool,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Integrated, String> {
     let mut cfg = cfg.clone();
     cfg.cwd = root.to_string();
     let mut ui = Integrated::default();
     let outcome =
         Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
             .map_err(RunFailure::message)?
-            .run_cancellable("user-integrate", &args)
+            .run_cancellable(func, args)
             .map_err(|failure| match try_only {
                 true => failure.message(),
                 false => format!(
@@ -1468,12 +1510,13 @@ pub fn integrate(
                     failure.message()
                 ),
             })?;
-    if ui.new + ui.deleted + ui.resolve == 0 || outcome.error || ui.failed > 0 {
+    let opened = ui.new + ui.changed + ui.deleted + ui.resolve;
+    if opened == 0 || outcome.error || ui.failed > 0 {
         let done = ui.count();
         let note = ui.note.take();
         let note = note.unwrap_or_else(|| "the server gave no answer".into());
         // A trial still shows the rest.
-        if !try_only || ui.new + ui.deleted + ui.resolve == 0 {
+        if !try_only || opened == 0 {
             return Err(match done.is_empty() {
                 true => note,
                 false => format!("{note} · {done}"),
@@ -2338,6 +2381,55 @@ mod tests {
         ] {
             assert!(try_it(from, to, false, vec![]).is_err(), "{from} {to}");
         }
+    }
+
+    /// Unanswered, the server opens nothing, although it said so before.
+    #[test]
+    fn an_undo_is_confirmed_to_the_server() {
+        let (port, server) = serve(vec![|_, stream| {
+            say(stream, "318773544", "//depot/a#2 - opened for integrate");
+            let ask = [
+                ("handle", "undo"),
+                ("confirm", "server-UndoFile"),
+                ("func", "client-Ack"),
+            ];
+            send(stream, &ask);
+            assert_eq!(
+                decode(stream).unwrap().unwrap().func(),
+                Some("server-UndoFile")
+            );
+        }]);
+        let said = undo(&config(port), "/w", "7", false, &CancelToken::new(), None);
+        server.join().unwrap();
+        assert_eq!(said.unwrap().changed, 1);
+    }
+
+    #[test]
+    fn an_undo_counts_what_goes_back() {
+        let (port, server) = serve(vec![|command, stream| {
+            assert_eq!(command.func(), Some("user-undo"));
+            assert_eq!(command.args(), [&b"-n"[..], b"//...@=7"]);
+            for text in [
+                "//depot/a#2 - opened for integrate",
+                "... undid //depot/a#2",
+                "//depot/b#2 - opened for branch",
+                "... branch from //depot/b#1",
+                "//depot/m#2 - opened for move/add",
+                "... moved from/undid //depot/n#1",
+                "//depot/x#1 - opened for delete",
+            ] {
+                say(stream, "318773544", text);
+            }
+        }]);
+        let cancel = CancelToken::new();
+        let said = undo(&config(port), "/w", "7", true, &cancel, None).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            said.count(),
+            "2 files new, 1 file changed back, 1 file deleted"
+        );
+        assert_eq!((said.lines.lines().count(), said.note), (7, None));
+        assert!(undo(&config(port), "/w", "7,9", true, &cancel, None).is_err());
     }
 
     #[test]

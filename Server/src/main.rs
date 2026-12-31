@@ -50,6 +50,7 @@ mod pick;
 mod spec_help;
 mod store;
 mod sync;
+mod undo;
 
 const SERVER_VERSION: &str = concat!("ForceCraft/LINUX26X86_64/", env!("CARGO_PKG_VERSION"));
 const SERVER_VERSION_DATE: &str = "2026/11/22";
@@ -1246,7 +1247,7 @@ struct ResolveRecord {
 impl ResolveRecord {
     /// Whether nobody was or will be asked about it again.
     fn settled(&self) -> bool {
-        let alone = matches!(self.accepted.as_str(), "branch" | "copy" | "delete");
+        let alone = matches!(self.accepted.as_str(), "branch" | "copy" | "delete" | "undid");
         self.resolved && (alone || !self.kind.is_empty())
     }
 
@@ -3464,6 +3465,8 @@ struct State {
     repos: DirtyMap<String, RepoRecord>,
     #[serde(default)]
     keys: DirtyMap<String, String>,
+    /// The three `undo_` fields are only read from older states and no longer
+    /// used: an undo is an open file like any other now.
     #[serde(default)]
     undo_content: HashMap<String, Vec<u8>>,
     #[serde(default)]
@@ -3633,15 +3636,6 @@ impl ContentSnapshot {
         })
     }
 
-    fn from_blob(root: &str, blob: BlobRef) -> Self {
-        let mut size = blob.content_size;
-        let mut digest = blob.content_digest;
-        if !blob.content_id.is_empty() {
-            fill_blob_metadata(root, &blob.content_id, &mut size, &mut digest);
-        }
-        let _ = root;
-        Self::from_parts(Vec::new(), blob.content_id, size, digest)
-    }
 }
 
 static UPLOAD_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -4477,7 +4471,7 @@ fn submitted_sizes_from(
                 .get(&open_key(client, local))
                 .map(|opened| opened.action.as_str())
                 .unwrap_or("add");
-            let size = if deletes_file(action) || st.undo_delete.contains(depot) {
+            let size = if deletes_file(action) {
                 0
             } else if let Some(size) = sizes.get(depot) {
                 *size
@@ -4543,7 +4537,7 @@ fn quota_sizes_with_expansion(
             .get(&open_key(client, local))
             .map(|opened| opened.action.as_str())
             .unwrap_or("add");
-        if deletes_file(action) || st.undo_delete.contains(depot) || entry.1 == 0 {
+        if deletes_file(action) || entry.1 == 0 {
             continue;
         }
         let kind = submit_effective_type(st, client, local, depot);
@@ -16315,6 +16309,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     | "user-reopen"
                     | "user-shelve"
                     | "user-unshelve"
+                    | "user-undo"
             );
             let (ensure_user, ensure_client) = {
                 let st = state.read_ok();
@@ -22673,104 +22668,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-undo" => {
-                let args: Vec<String> = msg
-                    .args()
-                    .iter()
-                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .filter(|a| !a.starts_with('-'))
-                    .collect();
-                if args.is_empty() {
-                    send_message_line(&mut stream, "805379416", "Usage: undo file[revRange] ...", &[])?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
-                for spec in args {
-                    let (path, want) = split_rev(&spec);
-                    let depot = depot_for(&cwd, path);
-                    let local = local_for(&cwd, path);
-                    {
-                        let mut st = state.write_ok();
-                        ensure_history_for_write(&mut st, root, &depot);
-                    }
-                    let rec = { state.write_ok().files.get(&depot).cloned() };
-                    let Some(rec) = rec else {
-                        send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
-                        continue;
-                    };
-                    let writable = {
-                        let st = state.write_ok();
-                        has_open_access(&st, &user, &depot)
-                    };
-                    if !writable {
-                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                        continue;
-                    }
-                    let Some(rev) = want.filter(|r| rec.revisions.iter().any(|x| x.rev == *r)) else {
-                        send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
-                        continue;
-                    };
-                    {
-                        let mut st = state.write_ok();
-                        if rev > 1 {
-                            if let Some(prev) = rec.revisions.iter().find(|r| r.rev + 1 == rev) {
-                                let reference = if !prev.content.is_empty() {
-                                    let id = write_blob(root, &prev.content)?;
-                                    BlobRef {
-                                        content_id: id,
-                                        content_size: prev.content.len() as u64,
-                                        content_digest: md5_hex(&prev.content),
-                                    }
-                                } else {
-                                    BlobRef {
-                                        content_id: prev.content_id.clone(),
-                                        content_size: prev.content_size,
-                                        content_digest: prev.content_digest.clone(),
-                                    }
-                                };
-                                st.undo_blobs.insert(depot.clone(), reference);
-                                if st.undo_content.remove(&depot).is_some() {
-                                    note_state_mutation();
-                                }
-                            }
-                            st.undo_delete.retain(|d| d != &depot);
-                        } else {
-                            if st.undo_content.remove(&depot).is_some() {
-                                note_state_mutation();
-                            }
-                            st.undo_blobs.remove(&depot);
-                            if !st.undo_delete.contains(&depot) {
-                                st.undo_delete.insert(depot.clone());
-                            }
-                        }
-                        st.opened.insert(
-                            open_key(&client, &local),
-                            OpenedFile {
-                                moved: String::new(),
-                                epoch: server_epoch(root),
-                                depot_file: depot.clone(),
-                                action: "integrate".to_string(),
-                                local_file: local.clone(),
-                                change: 0,
-                                locked: false,
-                                client: client.clone(),
-                                file_type: rec.head_type.clone(),
-                            },
-                        );
-                    }
-                    send_message_line(
-                        &mut stream,
-                        "318773544",
-                        "%depotFile%%workRev% - opened for %action%",
-                        &[("depotFile", &depot), ("workRev", &format!("#{}", rev)), ("action", "integrate")],
-                    )?;
-                    send_message_line(
-                        &mut stream,
-                        "318839552",
-                        "%how% %fromFile%%fromRev%",
-                        &[("how", "undid"), ("fromFile", &depot), ("fromRev", &format!("#{}", rev))],
-                    )?;
-                }
-                send_release(&mut stream)?;
+                integrating = undo::start(
+                    &mut stream, state, root, (&client, &user, &cwd), &msg, wire_charset, &mut fseq,
+                )?;
             }
 
             "user-review" => {
@@ -28299,8 +28199,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "%action% %depotFile%%depotRev%",
                         &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", &depot_rev)],
                     )?;
-                    let undo_delete = state.read_ok().undo_delete.contains(&of.depot_file);
-                    if deletes_file(&of.action) || undo_delete {
+                    if deletes_file(&of.action) {
                         let (rec, had) = {
                             let st = state.read_ok();
                             let hk = have_key(&client, &of.depot_file);
@@ -28793,19 +28692,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         // between the final ACK and this commit. The spools are
                         // already published; an orphaned blob is acceptable
                         // (garbage collection reclaims it).
-                        let mut expected_sizes: HashMap<String, u64> = committed_spools
+                        let expected_sizes: HashMap<String, u64> = committed_spools
                             .iter()
                             .map(|(depot, snapshot)| (depot.clone(), snapshot.content_size))
                             .collect();
-                        for (depot, _) in &files {
-                            if st.undo_delete.contains(depot) {
-                                expected_sizes.insert(depot.clone(), 0);
-                            } else if let Some(data) = st.undo_content.get(depot) {
-                                expected_sizes.insert(depot.clone(), data.len() as u64);
-                            } else if let Some(blob) = st.undo_blobs.get(depot) {
-                                expected_sizes.insert(depot.clone(), blob.content_size);
-                            }
-                        }
                         let sizes = quota_sizes_with_expansion(
                             &st,
                             &user,
@@ -28884,31 +28774,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         for (depot, local) in &files {
                             let opened = st.opened.get(&open_key(&client, local)).cloned();
-                            let mut action = opened
+                            let action = opened
                                 .as_ref()
                                 .map(|o| o.action.clone())
                                 .unwrap_or_else(|| "add".to_string());
-                            let undo_delete = st.undo_delete.contains(depot);
-                            let mut restored_memory = None;
-                            let mut restored_blob = None;
-                            if undo_delete {
-                                action = "delete".to_string();
-                                st.undo_delete.retain(|d| d != depot);
-                            } else if let Some(restored) = st.undo_content.remove(depot) {
-                                note_state_mutation();
-                                restored_memory = Some(restored);
-                                action = "edit".to_string();
-                            } else if let Some(restored) = st.undo_blobs.remove(depot) {
-                                restored_blob = Some(restored);
-                                action = "edit".to_string();
-                            }
-                            let snapshot = if undo_delete {
-                                ContentSnapshot::empty()
-                            } else if let Some(data) = restored_memory {
-                                ContentSnapshot::from_memory(root, data)?
-                            } else if let Some(blob) = restored_blob {
-                                ContentSnapshot::from_blob(root, blob)
-                            } else if let Some(snapshot) = committed_spools.remove(depot) {
+                            let snapshot = if let Some(snapshot) = committed_spools.remove(depot) {
                                 snapshot
                             } else if deletes_file(&action) {
                                 ContentSnapshot::of_head(&st, depot)
@@ -30821,6 +30691,10 @@ fn upsert_resolve(st: &mut State, rec: ResolveRecord) -> bool {
     let key = resolve_key(&rec.client, &rec.depot);
     let created = !st.resolves.contains_key(&key);
     if let Some(existing) = st.resolves.get_mut(&key) {
+        // What was decided before stays part of the open file.
+        if existing.resolved {
+            existing.earlier = existing.credits();
+        }
         existing.local = rec.local;
         existing.action = rec.action;
         existing.source_depot = rec.source_depot;
@@ -30829,10 +30703,6 @@ fn upsert_resolve(st: &mut State, rec: ResolveRecord) -> bool {
         existing.target_rev = rec.target_rev;
         existing.base_rev = rec.base_rev;
         existing.note = rec.note;
-        // What was decided before stays part of the open file.
-        if existing.resolved {
-            existing.earlier = existing.credits();
-        }
         existing.source_start = rec.source_start;
         existing.base_depot = rec.base_depot;
         existing.kind = rec.kind;
@@ -31158,13 +31028,6 @@ fn outdated_for_submit(
         .iter()
         .filter_map(|file| {
             let depot = &file.depot_file;
-            // An undo brings its own content and is meant for the head.
-            if st.undo_delete.contains(depot)
-                || st.undo_content.contains_key(depot)
-                || st.undo_blobs.contains_key(depot)
-            {
-                return None;
-            }
             let head = stored_get(&st.files, depot)?;
             let had = st.have_rev.get(&have_key(client, depot)).copied();
             let adds = matches!(file.action.as_str(), "add" | "branch" | "move/add");
@@ -47383,13 +47246,10 @@ mod quota_tests {
         let mut st = default_state();
         st.files.insert("//depot/edit.txt".to_string(), head(5, 1));
         st.files.insert("//depot/delete.txt".to_string(), head(9, 1));
-        st.files.insert("//depot/undo.txt".to_string(), head(4, 1));
-        st.undo_delete.insert("//depot/undo.txt".to_string());
         st.opened.open(opened("//depot/edit.txt", "/ws/edit.txt", "edit"));
         st.opened.open(opened("//depot/add.txt", "/ws/add.txt", "add"));
         st.opened.open(opened("//depot/add2.txt", "/ws/add2.txt", "add"));
         st.opened.open(opened("//depot/delete.txt", "/ws/delete.txt", "delete"));
-        st.opened.open(opened("//depot/undo.txt", "/ws/undo.txt", "edit"));
 
         let mut spools = HashMap::new();
         let mut add_spool = Spool::create(&root_s).unwrap();
@@ -47407,7 +47267,6 @@ mod quota_tests {
                 "//depot/delete.txt".to_string(),
                 "/ws/delete.txt".to_string(),
             ),
-            ("//depot/undo.txt".to_string(), "/ws/undo.txt".to_string()),
         ];
         assert_eq!(
             submitted_sizes(&st, "ws", &files, &spools),
@@ -47416,7 +47275,6 @@ mod quota_tests {
                 ("//depot/add.txt".to_string(), 7),
                 ("//depot/add2.txt".to_string(), 0),
                 ("//depot/delete.txt".to_string(), 0),
-                ("//depot/undo.txt".to_string(), 0),
             ]
         );
 
@@ -56870,13 +56728,17 @@ mod lazy_write_tests {
             let root = scratch(&format!("undo-{lazy}"));
             let root_s = root.to_string_lossy().into_owned();
             let depot = "//depot/a.txt";
+            let workspace = root.join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let workspace = workspace.to_string_lossy().into_owned();
             let state = loaded_for_write(&root_s, lazy, |state| {
                 state.files.insert(
                     depot.to_string(),
                     file_with_blob(&root_s, "one", "add", 1),
                 );
+                state.clients.insert("ws1".to_string(), client_spec("ws1", "alice", &workspace));
             });
-            let mut undo = message("user-undo", "alice", "ws1", "/ws");
+            let mut undo = message("user-undo", "alice", "ws1", &workspace);
             undo.put("", "//depot/a.txt#1");
 
             run(&root_s, &state, &[undo]);
@@ -56885,13 +56747,12 @@ mod lazy_write_tests {
             let record = loaded.files.get(depot).unwrap();
             assert_eq!(revs(record), vec![1], "lazy={lazy}");
             assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
-            assert!(loaded.undo_delete.contains(depot));
             let opened = loaded
                 .opened
                 .values()
                 .find(|o| o.depot_file == depot)
                 .expect("undo opens the file");
-            assert_eq!(opened.action, "integrate");
+            assert_eq!(opened.action, "delete");
             let _ = std::fs::remove_dir_all(&root);
         }
     }
