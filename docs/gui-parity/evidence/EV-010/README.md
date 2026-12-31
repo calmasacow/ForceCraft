@@ -5041,3 +5041,4 @@ ships in both 17-entry release archives.
 | [`1819-egui-against-reference.txt`](1819-egui-against-reference.txt) | fork #134 | The egui client works with the reference server; hand-merged files and changed files are kept. |
 | [`1820-submitted-numbers.txt`](1820-submitted-numbers.txt) | fork #136 | A second submit no longer replaces a submitted change; `change -i` moves the files its form lists. |
 | [`1821-reference-client-writes.txt`](1821-reference-client-writes.txt) | fork #140 | The reference client no longer loses local work or hangs here; the server comparison covers writing. |
+| [`1822-reference-client-merges.txt`](1822-reference-client-merges.txt) | fork #142 | The reference client can merge here: automatic, chosen, forced, binary and by answering its questions. |

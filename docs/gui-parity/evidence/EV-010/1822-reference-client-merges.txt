@@ -1,0 +1,37 @@
+EV-010 1822 — Fork #142 at 4f173db
+
+The reference client (version 2026.2) resolving on this server, compared with
+the same commands on the reference server. Before is c18d12c.
+
+  reference client on this server         before          now
+  resolve -am, -as, -at, -af              refused         as on the reference server
+  resolve, answering its questions        only a preview  asks, and records the answer
+  resolve -f of a resolved file           refused         resolves again
+  binary files                            refused         compared, theirs taken or skipped
+  several revisions at once               "#3"            "#2,#3"
+
+Compared by hand on both servers, with the files left on disk: both sides alike,
+separate changes, conflicts, no newline at the end, a missing file, a file
+emptied on one side, 60,000 lines against 9, a binary changed on one side and on
+both. Texts, counts, questions and accepted results were the same. One extra line
+remains: after the client says it cannot read a file, this server says it too.
+
+The client merges by itself. This server sends it the three texts in pieces, or
+the bytes of a binary, and counts a file as resolved only after the client says
+what it accepted. A skipped, failed or unanswered file stays unresolved (unit
+test). Our own clients keep the way they had.
+
+scripts/parity-server.sh: 208 of 279 matched, 71 known differences
+  (before: 184 of 263, 79 known)
+parity-client 69/69, parity-authz 70/70, parity 42/42.
+
+Gate at 4f173db: cargo test --locked, suites in separate processes, large server
+suite in six shards: 1794 passed, 2 ignored. Server 897, client 329, egui 568.
+GPUI 45 more. cargo build --release --locked --workspace passed.
+
+Found, not fixed here: with the reference client folders are not understood by
+edit, add, delete, lock and revert, its answer about a file's type is not read,
+and revert -a reverts nothing (fork #144). Integrating folders is fork #143.
+
+Not tried: merging across branches with the reference client, clients using
+another character set than UTF-8, proxy, broker, replicas, Windows and macOS.
