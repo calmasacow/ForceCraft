@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 
 pub const MAX_ROWS: usize = 5_000;
 
+/// In the place of a depot path, which always starts with `//`: the streams.
+pub const STREAMS: &str = "streams";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     /// A submitted revision.
@@ -22,6 +25,9 @@ pub enum Kind {
     /// One revision in the history of a file. The note says who made it and why,
     /// the file type is the date.
     Past,
+    /// A stream. The action is its kind, the file type its parent, and the change
+    /// says so if the workspace uses it.
+    Stream,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -75,6 +81,9 @@ pub fn list(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Listing, String> {
+    if path == STREAMS {
+        return streams(cfg, cancel, proxy);
+    }
     let mut rows = Vec::new();
     // In a `files` pattern the server lets `*` run on into deeper folders. Those
     // rows still count towards the limit, so a big folder may come out cut.
@@ -102,6 +111,41 @@ pub fn list(
                 change: field("change"),
                 filetype: field("type"),
                 note: String::new(),
+            });
+        },
+    )?;
+    Ok(Listing {
+        rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
+}
+
+fn streams(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Listing, String> {
+    let used = forcecraft_client::workspace::read(cfg, cancel, proxy)?.stream;
+    let mut rows = Vec::new();
+    let summary = query::records(
+        cfg,
+        "user-streams",
+        &["-m", &(MAX_ROWS + 1).to_string()],
+        "stream",
+        MAX_ROWS,
+        cancel,
+        proxy,
+        &mut |record| {
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            let path = field("stream");
+            rows.push(Row {
+                kind: Kind::Stream,
+                change: if path == used { "in use" } else { "" }.into(),
+                path,
+                action: field("type"),
+                filetype: field("parent"),
+                ..Row::default()
             });
         },
     )?;

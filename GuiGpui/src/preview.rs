@@ -94,7 +94,7 @@ impl Browser {
         let Some(row) = self.listing.rows.get(self.cursor) else {
             return;
         };
-        if self.running.is_some() {
+        if self.running.is_some() || row.kind == Kind::Stream {
             return;
         }
         self.preview = None;
@@ -303,7 +303,7 @@ pub fn text_of(row: &Row) -> Result<String, String> {
         "add" | "branch" | "move/add" | "import"
     );
     match row.kind {
-        Kind::Change => return Err("Choose a file to see its text".into()),
+        Kind::Change | Kind::Stream => return Err("Choose a file to see its text".into()),
         Kind::Open if new => {
             return Err(format!(
                 "{path} is not submitted yet, so the server has no text"

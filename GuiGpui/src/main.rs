@@ -86,8 +86,8 @@ struct Browser {
     /// The connection `listing` was requested from.
     source: Connection,
     path: Entity<PathInput>,
-    /// The path `listing` was requested for; the editor may have moved on. `None`
-    /// for the open files of the workspace.
+    /// The path `listing` was requested for, or [`query::STREAMS`]; the editor may
+    /// have moved on. `None` for the open files of the workspace.
     listed: Option<String>,
     listing: Listing,
     /// The files and the chosen one while `listing` is the history of it.
@@ -425,6 +425,9 @@ impl Browser {
             .count();
         let path = self.listed.as_deref();
         self.status = match (files, listing.truncated, &listing.notice) {
+            (n, true, _) if path == Some(query::STREAMS) => format!("First {n} streams"),
+            (1, ..) if path == Some(query::STREAMS) => "1 stream".into(),
+            (n, ..) if path == Some(query::STREAMS) => format!("{n} streams"),
             (n, true, _) if path.is_none() => {
                 format!("First {n} open files; there may be more files or changelists")
             }
@@ -503,21 +506,28 @@ impl Browser {
                 shell::button("open-files", "Open files", self.running.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.fill(None, cx))),
             )
+            .child(
+                shell::button("streams", "Streams", self.running.is_none()).on_click(
+                    cx.listener(|this, _, _, cx| this.fill(Some(query::STREAMS.into()), cx)),
+                ),
+            )
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
         let count = self.listing.rows.len();
+        let streams = self.listed.as_deref() == Some(query::STREAMS);
         // Rows stay readable while the path is edited, under their own path.
         let file = match (count, &self.listed) {
+            _ if streams => "Stream".into(),
             (0, _) => "File".into(),
             _ if self.behind.is_some() => format!("History of {}", self.listing.rows[0].path),
             (_, Some(path)) => format!("Files in {path}"),
             (_, None) => format!("Open files in workspace {}", self.source.workspace),
         };
-        let last = if self.behind.is_some() {
-            "Date"
-        } else {
-            "Type"
+        let [rev, action, change, last] = match (streams, self.behind.is_some()) {
+            (true, _) => ["", "Kind", "Workspace", "Parent"],
+            (_, true) => ["Rev", "Action", "Change", "Date"],
+            _ => ["Rev", "Action", "Change", "Type"],
         };
         div()
             .flex()
@@ -525,7 +535,7 @@ impl Browser {
             .flex_1()
             .min_h_0()
             .child(
-                cells([&file, "Rev", "Action", "Change", last].map(SharedString::new))
+                cells([&file, rev, action, change, last].map(SharedString::new))
                     .text_color(rgb(MUTED))
                     .border_b_1()
                     .border_color(rgb(BORDER)),
@@ -540,6 +550,7 @@ impl Browser {
                         .text_color(rgb(MUTED))
                         .child(match self.running {
                             Some(_) => "Waiting for the server…",
+                            None if streams => "No streams to show.",
                             None => "No files to show. Press Ctrl+R to load.",
                         }),
                 )
@@ -587,6 +598,10 @@ impl Browser {
                     Kind::Change if filetype.is_empty() => format!("{path}, {action}"),
                     Kind::Change => format!("{path}, {action}, {filetype}"),
                     Kind::Past => format!("{rev}, {action}, {change}, {filetype}, {note}"),
+                    Kind::Stream if change.is_empty() => {
+                        format!("{path}, {action}, parent {filetype}")
+                    }
+                    Kind::Stream => format!("{path}, {action}, parent {filetype}, {change}"),
                     _ if !note.is_empty() => {
                         format!("{path}, {rev}, {action}, needs resolving, {change}, {filetype}")
                     }
@@ -1172,7 +1187,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         // Past the button, into the list.
-        cx.simulate_keystrokes("tab tab tab down down enter");
+        cx.simulate_keystrokes("tab tab tab tab down down enter");
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
@@ -1436,7 +1451,7 @@ mod tests {
         assert!(tree.contains("Changelist 7: fix, 1 file"), "{tree}");
 
         // Neither a changelist nor a new file has text on the server.
-        cx.simulate_keystrokes("tab enter down enter");
+        cx.simulate_keystrokes("tab tab enter down enter");
         view.read_with(cx, |this, _| {
             assert!(this.failed && this.running.is_none(), "{}", this.status);
         });
@@ -1873,6 +1888,111 @@ mod tests {
         });
         server.join().unwrap();
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_workspace_moves_to_a_stream_after_a_question(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let form = |stream: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.args(), [&b"-o"[..], b"ws"]);
+                let form =
+                    format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t/w\n\nStream:\t{stream}\n");
+                let fields = [("data", form.as_str()), ("func", "client-OutputData")];
+                send(out, &message(&fields));
+            })
+        };
+        let list = || -> Reply {
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-streams"));
+                for (name, kind, parent) in [
+                    ("//st/dev", "development", "//st/main"),
+                    ("//st/main", "mainline", "none"),
+                ] {
+                    let row = [
+                        ("code0", "352328178"),
+                        ("fmt0", "Stream %stream%"),
+                        ("stream", name),
+                        ("type", kind),
+                        ("parent", parent),
+                        ("func", "client-Message"),
+                    ];
+                    send(out, &message(&row));
+                }
+            })
+        };
+        let switch = |code: &'static str, said: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-client"));
+                assert_eq!(command.args(), [&b"-s"[..], b"-S", b"//st/dev"]);
+                let fields = [("code0", code), ("fmt0", said), ("func", "client-Message")];
+                send(out, &message(&fields));
+            })
+        };
+        let (port, server) = serve_all(vec![
+            form("//st/main"),
+            list(),
+            switch(
+                "822220069",
+                "Client 'ws' has files opened; use -f to force switch.",
+            ),
+            form("//st/main"),
+            list(),
+            switch("301996258", "Client ws switched."),
+            form("//st/dev"),
+            list(),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        press(cx, "streams");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "2 streams");
+            assert_eq!(this.listing.rows[1].change, "in use");
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(
+            tree.contains("//st/main, mainline, parent none, in use"),
+            "{tree}"
+        );
+
+        // The stream in use is no choice, and the first press only asks.
+        press(cx, "row-1");
+        press(cx, "switch-stream");
+        view.read_with(cx, |this, _| assert!(this.ask.is_none() && !this.failed));
+        press(cx, "row-0");
+        press(cx, "switch-stream");
+        view.read_with(cx, |this, _| {
+            assert!(this.ask == Some(act::Ask::Switch) && this.status.contains("//st/dev?"));
+        });
+        press(cx, "switch-stream");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("revert them first"),
+                "{}",
+                this.status
+            );
+        });
+        press(cx, "switch-stream");
+        press(cx, "switch-stream");
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert!(
+                !this.failed && this.status.starts_with("Client ws switched."),
+                "{}",
+                this.status
+            );
+            assert_eq!(this.listing.rows[0].change, "in use");
+        });
     }
 
     #[gpui::test]

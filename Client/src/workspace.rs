@@ -1,8 +1,8 @@
 //! Read, save and delete one workspace specification.
 //!
-//! `cfg.client` names the workspace: the server stores a save under the
-//! connection's workspace, whatever the form says. It neither checks the view
-//! nor notices that the workspace changed meanwhile, so both happen here.
+//! `cfg.client` names the workspace, and [`Spec::parse`] refuses a form of
+//! another one. The server does not notice that the workspace changed meanwhile,
+//! so that is checked here.
 //!
 //! Also gets files of that workspace, checks them out, adds,
 //! deletes, renames, reverts, shelves and submits them, and edits changelists.
@@ -356,6 +356,33 @@ pub fn delete(
         proxy,
     )?;
     Ok(said.unwrap_or_else(|| format!("Client {} deleted.", cfg.client)))
+}
+
+/// Moves the workspace `cfg.client` to another stream. Files on disk change with
+/// the next sync. Never forces: the server refuses while files are open.
+pub fn switch(
+    cfg: &Config,
+    stream: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    if !stream.starts_with("//") || !plain(stream) {
+        return Err("This name cannot be requested safely; use fcc".into());
+    }
+    let args = ["-s", "-S", stream];
+    let (_, said) = run(cfg, "user-client", &args, true, cancel, proxy).map_err(|error| {
+        // Both servers advise a flag that would lose something here.
+        if error.contains("static view") {
+            "This workspace has a view of its own. To replace it, choose Edit and put the stream \
+             into its Stream field"
+                .into()
+        } else if error.contains("files opened") {
+            "Files are open in this workspace; submit or revert them first".into()
+        } else {
+            error
+        }
+    })?;
+    said.ok_or_else(|| "The server did not switch the workspace; it may be too old".into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

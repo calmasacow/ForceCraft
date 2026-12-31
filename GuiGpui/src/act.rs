@@ -38,6 +38,8 @@ pub enum Task {
     Changes(String, String),
     /// From one file or folder into another. Only a trial if `true`.
     Integrate(String, String, bool),
+    /// Moves the workspace to this stream.
+    Switch(String),
     Submit(Submission),
 }
 
@@ -53,6 +55,7 @@ pub enum Ask {
     Resolve(Resolve),
     /// From and into; what would happen is on show.
     Integrate(String, String),
+    Switch,
     Submit,
     /// Closing the window while the server still has to answer.
     Close,
@@ -88,7 +91,9 @@ impl Browser {
         };
         let path = row.path.clone();
         match row.kind {
-            Kind::Change | Kind::Past => self.refuse("Choose a file first".into(), cx),
+            Kind::Change | Kind::Past | Kind::Stream => {
+                self.refuse("Choose a file first".into(), cx)
+            }
             Kind::Depot => self.act(Action::Edit, path, cx),
             // The server would revert one half and leave the other open.
             Kind::Open if row.action.starts_with("move/") => {
@@ -260,6 +265,26 @@ impl Browser {
         self.ask = None;
         self.preview = None;
         self.say("Not integrated", cx);
+    }
+
+    fn press_switch(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(row) = row.filter(|row| row.kind == Kind::Stream && row.change.is_empty()) else {
+            return;
+        };
+        if self.running.is_some() {
+            return;
+        }
+        let stream = row.path.clone();
+        if self.ask == Some(Ask::Switch) {
+            return self.start(Task::Switch(stream), cx);
+        }
+        let question = format!(
+            "Move workspace {} to {stream}? Files here change when you get the newest",
+            self.source.workspace
+        );
+        self.ask = Some(Ask::Switch);
+        self.say(question, cx);
     }
 
     fn press_edit(&mut self, what: fn(u32, String) -> Edit, cx: &mut Context<Self>) {
@@ -489,6 +514,7 @@ impl Browser {
             Task::Changes(..) => ("Comparing…", false),
             Task::Integrate(_, _, true) => ("Looking what is new there…", false),
             Task::Integrate(..) => ("Integrating…", false),
+            Task::Switch(_) => ("Switching…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
@@ -505,7 +531,7 @@ impl Browser {
             let proxy = proxy.as_ref();
             let root = match doing {
                 // Touches no file here.
-                Task::Edit(_) | Task::Read(_) => String::new(),
+                Task::Edit(_) | Task::Read(_) | Task::Switch(_) => String::new(),
                 // Read every time: someone may have moved the workspace.
                 _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
             };
@@ -546,6 +572,8 @@ impl Browser {
                     workspace::shelf(&cfg, &root, *what, *change, &seen, &cancel, proxy)
                 }
                 Task::Edit(what) => workspace::edit(&cfg, what, &cancel, proxy),
+                Task::Switch(stream) => workspace::switch(&cfg, stream, &cancel, proxy)
+                    .map(|said| format!("{said} Get the newest to change the files here")),
                 Task::Resolve(how, path) => {
                     workspace::resolve(&cfg, &root, *how, path, &cancel, proxy)
                 }
@@ -829,6 +857,9 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 }))),
         );
     }
+    if browser.listed.as_deref() == Some(query::STREAMS) {
+        return bar.child(streams(browser, cx));
+    }
     let label = match (&browser.ask, kind) {
         (Some(Ask::Folder(..)), _) => "Allow this folder",
         (Some(Ask::Revert), _) => "Confirm revert",
@@ -1078,6 +1109,37 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         )
         .child(line().children([place, create, read, describe, remove]))
     })
+}
+
+/// The buttons for the chosen stream and for the workspace.
+fn streams(browser: &Browser, cx: &mut Context<Browser>) -> Div {
+    let row = browser.listing.rows.get(browser.cursor);
+    let idle = browser.running.is_none();
+    let other = row.is_some_and(|row| row.kind == Kind::Stream && row.change.is_empty());
+    let switch = match browser.ask {
+        Some(Ask::Switch) => "Confirm switch",
+        _ => "Switch workspace to this stream",
+    };
+    let switch = button("switch-stream", switch, idle && other).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| {
+            if this.ask.is_none() || event.click_count() < 2 {
+                this.press_switch(cx);
+            }
+        },
+    ));
+    let asked = matches!(browser.ask, Some(Ask::Folder(..)));
+    let newest = match asked {
+        true => "Allow this folder",
+        false => "Get newest of whole workspace",
+    };
+    let newest = button("sync-workspace", newest, idle).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| match this.ask {
+            Some(Ask::Folder(..)) if event.click_count() < 2 => this.press(cx),
+            Some(Ask::Folder(..)) => {}
+            _ => this.act(Action::Sync, "//...".into(), cx),
+        },
+    ));
+    div().flex().gap_3().child(switch).child(newest)
 }
 
 pub fn bind_keys(cx: &mut App) {

@@ -1,0 +1,40 @@
+Fork #157: streams in the native window
+Date: 2026-12-31
+Linux x86_64
+Reference server 2026.2, build 3151160, observed from outside only.
+
+Before: the native window did not show streams. Moving a workspace to another
+one meant typing its name into the workspace form.
+
+Now:
+
+- "Streams" lists the streams with kind and parent, and marks the one the
+  workspace uses;
+- "Switch workspace to this stream" asks first. Files on disk stay as they are
+  until "Get newest of whole workspace" is pressed;
+- open files stop a switch, and the window says to submit or revert them. It
+  never forces a switch;
+- a workspace with a view of its own is not switched, since that view would be
+  lost. The window points to the Stream field of the workspace form.
+
+Checked by hand in the window, on our server and on a local reference server:
+listing, a switch refused because of an open file, a switch, and getting the
+files of the new stream. Both gave the same messages and files. One new
+automated window test.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1803 passed, 2 ignored. Server 905, client 330, egui 568. GPUI 50
+more. parity-server 320 of 355 matched, 35 known differences; parity-client
+69/69; parity-authz 70/70; parity 42/42.
+
+Still open:
+
+- streams are not created, edited or deleted in the window;
+- there is no button to merge or copy between streams. The reference server
+  refuses a plain integration into a stream, so "Integrate here" works for
+  streams on our server only;
+- the list has no filter and shows at most 5,000 streams;
+- our server can switch streams only since round 48. What the window says with
+  an older one was not checked.
+
+Not tried: Windows by hand, macOS.
