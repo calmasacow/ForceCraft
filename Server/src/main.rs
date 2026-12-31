@@ -8,7 +8,7 @@ use forcecraft::auditship;
 use forcecraft::charset::{Charset, CharsetError, Encoder};
 use forcecraft::dvcs_transfer;
 use forcecraft::linediff;
-use forcecraft::merge::{merge, MergeStats};
+use forcecraft::merge::{merge, regions, MergeStats, RegionKind};
 use forcecraft::protocol::{decode, encode, Message};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -16242,7 +16242,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             configured_security(&st)
         };
         let fname = msg.func().unwrap_or("").to_string();
-        let read_only = message_is_read_only(&msg);
+        // Another program settles files with a plain `resolve` too.
+        let read_only = message_is_read_only(&msg)
+            && !(fname == "user-resolve" && is_foreign(&prog) && !msg.args().iter().any(|arg| *arg == b"-n"));
         // Authentication handshakes are local to the replica and do not change
         // depot content or locks, so they remain available in replica mode.
         // `user-sync`/`user-update` materialize a workspace from the local
@@ -19220,11 +19222,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         "%depotFile%%depotRev% - is opened and not being changed",
                                         &[("depotFile", &depot), ("depotRev", &rev_str)],
                                     )?;
+                                    let range = {
+                                        let st = state.read_ok();
+                                        let rec = st.resolves.get(&resolve_key(&client, &depot));
+                                        rec.map_or_else(|| rev_str.to_string(), |rec| resolve_range(&st, rec))
+                                    };
                                     send_message_line(
                                         &mut stream,
                                         "352327942",
                                         "... %depotFile% - must resolve %depotRev% before submitting",
-                                        &[("depotFile", &depot), ("depotRev", &rev_str)],
+                                        &[("depotFile", &depot), ("depotRev", &range)],
                                     )?;
                                 }
                                 continue;
@@ -19625,11 +19632,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         "%depotFile%%depotRev% - is opened and not being changed",
                                         &[("depotFile", &depot), ("depotRev", &rev)],
                                     )?;
+                                    let range = {
+                                        let st = state.read_ok();
+                                        let rec = st.resolves.get(&resolve_key(&client, &depot));
+                                        rec.map_or_else(|| rev.to_string(), |rec| resolve_range(&st, rec))
+                                    };
                                     send_message_line(
                                         &mut stream,
                                         "352327942",
                                         "... %depotFile% - must resolve %depotRev% before submitting",
-                                        &[("depotFile", &depot), ("depotRev", &rev)],
+                                        &[("depotFile", &depot), ("depotRev", &range)],
                                     )?;
                                 }
                                 continue;
@@ -20139,11 +20151,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &[("depotFile", &depot), ("workRev", &format!("#{held}")), ("action", action)],
                 )?;
                 if had.is_none() && action == "edit" && held < head_rev {
+                    let missing = if held + 1 < head_rev {
+                        format!("#{},#{head_rev}", held + 1)
+                    } else {
+                        format!("#{head_rev}")
+                    };
                     send_message_line(
                         &mut stream,
                         "302061865",
                         "%depotFile% - must sync/resolve %workRev% before submitting",
-                        &[("depotFile", &depot), ("workRev", &format!("#{head_rev}"))],
+                        &[("depotFile", &depot), ("workRev", &missing)],
                     )?;
                 }
                 if !preview {
@@ -21127,14 +21144,47 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .filter(|arg| !arg.starts_with('-'))
                     .cloned()
                     .collect();
-                if preview || choice.is_none() {
+                if !preview && is_foreign(&prog) {
+                    let again = args.iter().any(|arg| arg == "-f");
+                    let records = {
+                        let st = state.read_ok();
+                        let wanted = if again { None } else { Some(false) };
+                        resolve_records_for(&st, &client, wanted, &patterns, &cwd)
+                    };
+                    if records.is_empty() {
+                        let arg = last_nonflag_arg(&msg).unwrap_or_default();
+                        send_message_line(&mut stream, "554768771", "[%argc% - no|No] file(s) to resolve.", &[("argc", &arg)])?;
+                    }
+                    for rec in records {
+                        {
+                            let mut st = state.write_ok();
+                            for depot in [&rec.depot, &rec.source_depot] {
+                                ensure_history_for_write(&mut st, root, depot);
+                            }
+                        }
+                        fseq += 1;
+                        match resolve_by_client(
+                            &mut stream, &mut deferred, state, root, &client, &rec, choice,
+                            wire_charset, fseq,
+                        )? {
+                            Ok(true) => {}
+                            Ok(false) => continue 'session,
+                            Err(message) => send_message_line(&mut stream, "839061543", "%line%", &[("line", &message)])?,
+                        }
+                    }
+                } else if preview || choice.is_none() {
                     let records = {
                         let st = state.read_ok();
                         resolve_records_for(&st, &client, Some(false), &patterns, &cwd)
                             .into_iter()
                             .map(|rec| {
                                 let binary = resolve_is_binary(&st, &rec);
-                                (rec, binary)
+                                if is_foreign(&prog) {
+                                    let line = format_resolve_preview(&rec, binary);
+                                    let cut = line.rfind('#').unwrap_or(line.len());
+                                    return vec![format!("{}{}", &line[..cut], resolve_range(&st, &rec))];
+                                }
+                                format_resolve_preview_lines(&rec, binary)
                             })
                             .collect::<Vec<_>>()
                     };
@@ -21142,10 +21192,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let arg = last_nonflag_arg(&msg).unwrap_or_default();
                         send_message_line(&mut stream, "554768771", "[%argc% - no|No] file(s) to resolve.", &[("argc", &arg)])?;
                     } else {
-                        for (rec, binary) in records {
-                            for line in format_resolve_preview_lines(&rec, binary) {
-                                send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
-                            }
+                        for line in records.concat() {
+                            send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
                         }
                     }
                 } else {
@@ -24854,7 +24902,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     for rec in records {
                         // `p4 resolved` prints the local path, action and the
                         // accepted source revision.
-                        let line = format_resolved_line(&rec);
+                        let mut line = format_resolved_line(&rec);
+                        if is_foreign(&prog) {
+                            line.truncate(line.rfind('#').unwrap_or(line.len()));
+                            line += &resolve_range(&state.read_ok(), &rec);
+                        }
                         send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
                     }
                 }
@@ -33164,6 +33216,21 @@ fn resolve_base<'a>(
     st: &'a State,
     rec: &ResolveRecord,
 ) -> Result<(ContentRef<'a>, String), String> {
+    let Some((file, rev)) = resolve_base_at(st, rec)? else {
+        let nothing = ContentRef { content: &[], content_id: "", content_size: 0 };
+        return Ok((nothing, md5_hex(b"")));
+    };
+    let base = content_ref_at_revision(file, rev)
+        .ok_or_else(|| format!("{}#{} - base revision is no longer available.", rec.depot, rev))?;
+    let digest = content_digest_at_revision(file, rev).unwrap_or_default();
+    Ok((base, digest.to_string()))
+}
+
+/// The revision both sides started from, none when they share no text.
+fn resolve_base_at<'a>(
+    st: &'a State,
+    rec: &ResolveRecord,
+) -> Result<Option<(&'a FileRecord, u32)>, String> {
     let target = st
         .files
         .get(&rec.depot)
@@ -33203,15 +33270,11 @@ fn resolve_base<'a>(
             .filter(|(_, digest)| held.contains(digest))
             .last();
         let Some((rev, _)) = start else {
-            let nothing = ContentRef { content: &[], content_id: "", content_size: 0 };
-            return Ok((nothing, md5_hex(b"")));
+            return Ok(None);
         };
         (source, rev)
     };
-    let base = content_ref_at_revision(file, rev)
-        .ok_or_else(|| format!("{}#{} - base revision is no longer available.", rec.depot, rev))?;
-    let digest = content_digest_at_revision(file, rev).unwrap_or_default();
-    Ok((base, digest.to_string()))
+    Ok(Some((file, rev)))
 }
 
 /// Compare the incoming revision with the recorded base using stored metadata
@@ -33940,21 +34003,272 @@ fn resolve_by_upload(
             )));
         }
     }
-    let settled = {
-        let mut st = state.write_ok();
-        // Another sync may have brought a newer revision while the file moved.
-        let same = st.resolves.get(&resolve_key(client, &rec.depot)).is_some_and(|now| {
-            (now.source_rev, now.base_rev, &now.source_depot)
-                == (rec.source_rev, rec.base_rev, &rec.source_depot)
-        });
-        same.then(|| settle_resolve(&mut st, rec.clone(), accepted))
-    };
-    let Some(record) = settled else {
-        return Ok(Err(format!("{} - changed while it was being resolved; resolve it again.", rec.depot)));
+    let record = match settle_unchanged(&mut state.write_ok(), client, rec, accepted) {
+        Ok(record) => record,
+        Err(message) => return Ok(Err(message)),
     };
     for line in format_resolve_merge_lines(&record, merge.stats, accepted.is_empty(), false) {
         send_message_line(stream, "318773565", "%line%", &[("line", &line)])?;
     }
+    Ok(Ok(true))
+}
+
+/// Settles `rec` unless another sync brought a newer revision meanwhile.
+fn settle_unchanged(
+    st: &mut State,
+    client: &str,
+    rec: &ResolveRecord,
+    accepted: &str,
+) -> Result<ResolveRecord, String> {
+    let same = st.resolves.get(&resolve_key(client, &rec.depot)).is_some_and(|now| {
+        (now.source_rev, now.base_rev, &now.source_depot)
+            == (rec.source_rev, rec.base_rev, &rec.source_depot)
+    });
+    if !same {
+        return Err(format!("{} - changed while it was being resolved; resolve it again.", rec.depot));
+    }
+    Ok(settle_resolve(st, rec.clone(), accepted))
+}
+
+/// `#4`, or `#2,#4` when several revisions come in at once.
+fn resolve_range(st: &State, rec: &ResolveRecord) -> String {
+    let last = rec.source_rev.max(1);
+    match resolve_base_at(st, rec) {
+        Ok(Some((_, base))) if base + 1 < last => format!("#{},#{last}", base + 1),
+        _ => format!("#{last}"),
+    }
+}
+
+/// Resolves one file for another program, which merges by itself: it gets the
+/// texts, asks its user when `choice` is none, and says what was accepted.
+/// The answer is false when it could not do its part.
+fn resolve_by_client(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &RwLock<State>,
+    root: &str,
+    client: &str,
+    rec: &ResolveRecord,
+    choice: Option<ResolveChoice>,
+    charset: Charset,
+    fseq: u32,
+) -> std::io::Result<Result<bool, String>> {
+    let taken = matches!(choice, Some(ResolveChoice::Source | ResolveChoice::Target));
+    let (kind, binary, range, base_name) = {
+        let st = state.read_ok();
+        if !remote_workspace_local_allowed(&st, client, &rec.local) {
+            return Ok(Err(format!("{} - resolve path is outside the client workspace.", rec.depot)));
+        }
+        let file = st.files.get(&rec.depot).or_else(|| st.files.get(&rec.source_depot));
+        let base_name = match resolve_base_at(&st, rec) {
+            Ok(Some((_, rev))) => format!("{}#{rev}", rec.source_depot),
+            _ => format!("{}#none", rec.source_depot),
+        };
+        (
+            file.map(|file| file.head_type.clone()).unwrap_or_default(),
+            resolve_is_binary(&st, rec),
+            resolve_range(&st, rec),
+            base_name,
+        )
+    };
+    let code = if taken || binary { ("318773573", "vs") } else { ("318773575", "merging") };
+    send_message_line(
+        stream,
+        code.0,
+        &format!("%localPath% - {} %fromFile%%fromRev%", code.1),
+        &[("localPath", &rec.local), ("fromFile", &rec.source_depot), ("fromRev", &range)],
+    )?;
+    let perms = if filetype_parts(&kind).1.contains('x') { "rwx" } else { "rw" };
+    let mut last = Message::new();
+    if taken {
+        let source = matches!(choice, Some(ResolveChoice::Source));
+        if source {
+            let content = resolve_stream_content(&state.read_ok(), client, rec);
+            let Some((local, content, content_id, size, digest, kind)) = content else {
+                return Ok(Err(format!("{} - source revision is no longer available.", rec.depot)));
+            };
+            if !send_resolve_download(
+                stream, root, &local, &content, &content_id, size, &digest, &kind, charset, None,
+            )? {
+                return Ok(Ok(false));
+            }
+        }
+        last.put("mergeHow", if source { "theirs" } else { "yours" })
+            .put("confirm", "dm-ResolvedFile")
+            .put("decline", "dm-ResolvedFailed")
+            .put("func2", new_token())
+            .put("handle", "resolve")
+            .put("func", "client-Ack");
+    } else {
+        let mut open = Message::new();
+        open.put("path", rec.local.as_str());
+        let kind = if binary { "100" } else { "000" };
+        for name in ["type", "type2", "type3"] {
+            open.put(name, kind);
+        }
+        if binary {
+            let (base, theirs) = {
+                let st = state.read_ok();
+                let theirs = resolve_stream_content(&st, client, rec);
+                (resolve_base(&st, rec).map(|(_, digest)| digest), theirs)
+            };
+            let base = match base {
+                Ok(base) => base,
+                Err(message) => return Ok(Err(message)),
+            };
+            let Some((_, content, content_id, ..)) = theirs else {
+                return Ok(Err(format!("{} - source revision is no longer available.", rec.depot)));
+            };
+            open.put("digest", base).put("handle", "resolve").put("func", "client-OpenMerge2");
+            send(stream, &open)?;
+            let mut part = |data: &[u8]| {
+                let mut write = Message::new();
+                write.put("data", data).put("handle", "resolve").put("func", "client-WriteMerge");
+                send(stream, &write)
+            };
+            if content_id.is_empty() {
+                content.chunks(TRANSFER_CHUNK).try_for_each(&mut part)?;
+            } else {
+                let mut body = BodyReader::open(root, &content_id)?;
+                let mut buffer = vec![0u8; TRANSFER_CHUNK];
+                loop {
+                    let count = body.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    part(&buffer[..count])?;
+                }
+            }
+        } else {
+            let sides = merge_sides(&state.read_ok(), rec, root);
+            let (base, theirs) = match sides {
+                Ok(sides) => sides,
+                Err(message) => return Ok(Err(message)),
+            };
+            let mut ask = Message::new();
+            ask.put("path", rec.local.as_str())
+                .put("type", "000")
+                .put("handle", "resolve")
+                .put("open", "server-ResolveOpen")
+                .put("write", "server-ResolveData")
+                .put("confirm", "server-ResolveFile")
+                .put("decline", "server-ResolveUnread")
+                .put("func", "client-SendFile");
+            send(stream, &ask)?;
+            let yours = match read_resolve_upload(stream, deferred)? {
+                Ok(raw) => raw,
+                Err(reason) => return Ok(Err(format!("{} - {}", rec.depot, reason))),
+            };
+            let yours = match charset.decode_to_utf8(&yours) {
+                _ if charset.is_utf8() => yours,
+                Ok(text) => text,
+                Err(error) => return Ok(Err(format!("{} - {}", rec.depot, error))),
+            };
+            let parts = match regions(&base, &yours, &theirs) {
+                Ok(parts) => parts,
+                Err(error) => return Ok(Err(format!("{} - cannot merge text: {error}", rec.depot))),
+            };
+            // Which texts a piece belongs to; 8 is the merged one, 16 a conflict.
+            let mut pieces: Vec<(u8, Vec<u8>)> = Vec::new();
+            for part in &parts {
+                if part.kind != RegionKind::Same && pieces.last().is_none_or(|(bits, _)| *bits != 15) {
+                    // Without a shared piece before it, a change is not counted.
+                    pieces.push((15, Vec::new()));
+                }
+                let (base, yours, theirs) =
+                    (part.base.concat(), part.yours.concat(), part.theirs.concat());
+                match part.kind {
+                    RegionKind::Same => pieces.push((15, base)),
+                    RegionKind::Yours => pieces.extend([(3, base), (12, yours)]),
+                    RegionKind::Theirs => pieces.extend([(5, base), (10, theirs)]),
+                    RegionKind::Both => pieces.extend([(1, base), (14, yours)]),
+                    RegionKind::Conflict => pieces.extend([(17, base), (26, theirs), (28, yours)]),
+                }
+            }
+            if !charset.is_utf8() {
+                for (_, text) in &mut pieces {
+                    *text = match charset.encode_utf8(text) {
+                        Ok(encoded) => encoded,
+                        Err(error) => return Ok(Err(format!("{} - {}", rec.depot, error))),
+                    };
+                }
+            }
+            open.put("type4", "000")
+                .put("baseName", base_name)
+                .put("theirName", format!("{}#{}", rec.source_depot, rec.source_rev))
+                .put("yourName", resolve_client_path(rec))
+                .put("handle", "resolve")
+                .put("func", "client-OpenMerge3");
+            send(stream, &open)?;
+            for (bits, text) in pieces {
+                // An empty part ends each piece, and says a side has nothing.
+                for data in text.chunks(TRANSFER_CHUNK).chain([&b""[..]]) {
+                    let mut write = Message::new();
+                    write
+                        .put("data", data)
+                        .put("bits", bits.to_string())
+                        .put("handle", "resolve")
+                        .put("func", "client-WriteMerge");
+                    send(stream, &write)?;
+                }
+            }
+        }
+        let auto = match choice {
+            Some(ResolveChoice::Safe) => "safe",
+            Some(ResolveChoice::Merged) => "auto",
+            Some(ResolveChoice::Force) => "force",
+            _ => "none",
+        };
+        last.put("data", "")
+            .put("mergeAuto", auto)
+            .put("mergePerms", perms)
+            .put("mergeConfirm", "dm-ResolvedFile")
+            .put("mergeDecline", "dm-ResolvedFailed")
+            .put("func2", new_token())
+            .put("handle", "resolve")
+            .put("func", "client-CloseMerge");
+    }
+    send(stream, &last)?;
+    // A client that failed may say nothing, so ask for a sign of life too.
+    let mark = fseq.to_string();
+    let mut flush = Message::new();
+    flush.put("himark", "0").put("fseq", mark.as_str()).put("func", "flush1");
+    send(stream, &flush)?;
+    let (mut how, mut skipped) = (String::new(), false);
+    loop {
+        let Some(msg) = decode(stream)? else {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        };
+        match msg.func() {
+            Some("dm-ResolvedFile") => how = msg.get_str("mergeHow").unwrap_or_default().to_string(),
+            Some("dm-ResolvedFailed") => skipped = true,
+            Some("flush2") if msg.get_str("fseq") == Some(&mark) => break,
+            _ => deferred.insert(0, msg),
+        }
+    }
+    let accepted = match how.as_str() {
+        "theirs" => "source",
+        "yours" => "target",
+        "merged" => "merged",
+        "edit" => "edit",
+        _ if skipped => {
+            let path = resolve_client_path(rec);
+            send_message_line(stream, "285219970", "%toFile% - resolve skipped.", &[("toFile", &path)])?;
+            return Ok(Ok(true));
+        }
+        _ => return Ok(Err(format!("{} - the client did not resolve it.", rec.depot))),
+    };
+    let record = match settle_unchanged(&mut state.write_ok(), client, rec, accepted) {
+        Ok(record) => record,
+        Err(message) => return Ok(Err(message)),
+    };
+    let path = resolve_client_path(&record);
+    send_message_line(
+        stream,
+        "318774401",
+        "%toFile% - %how% %fromFile%",
+        &[("toFile", &path), ("how", resolve_action(accepted)), ("fromFile", &rec.source_depot)],
+    )?;
     Ok(Ok(true))
 }
 
@@ -33984,7 +34298,7 @@ fn read_resolve_upload(
                 break Err("workspace file is too large to merge as text.".to_string());
             }
             Some("server-ResolveFile") => break Ok(data),
-            Some("dm-AbortCommand") => {
+            Some("dm-AbortCommand" | "server-ResolveUnread") => {
                 break Err("the workspace file could not be read; it remains unresolved.".to_string());
             }
             _ => pending.push(msg),
@@ -44480,6 +44794,94 @@ mod stream_creation_tests {
             assert_eq!(st.changes[&change].status, "pending");
             assert_eq!(st.files["//depot/a"].head_rev, 1);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Another program merges by itself: it gets the pieces, and its answer counts.
+    #[test]
+    fn another_program_merges_the_pieces_it_is_sent() {
+        let (root, state, ws) = case_workspace("foreign-merge");
+        let (a, f) = ("//depot/a", "//depot/f");
+        for (depot, kind, one, two) in [
+            (a, "text", &b"1\n2\n3\n4\n5\n"[..], &b"1\ntwo\n3\n4\n5\n"[..]),
+            (f, "binary", b"a\0b", b"a\0c"),
+        ] {
+            seed_source_file(&root, &state, depot, one, "add");
+            let mut st = state.write_ok();
+            let file = st.files.get_mut(&depot.to_string()).unwrap();
+            let next = write_blob(&root.to_string_lossy(), two).unwrap();
+            file.head_type = kind.to_string();
+            file.head_rev = 2;
+            (file.content, file.content_id) = (two.to_vec(), next);
+            (file.content_size, file.content_digest) = (two.len() as u64, md5_hex(two));
+            let base = ResolveRecord {
+                depot: depot.to_string(),
+                client: "wsa".to_string(),
+                local: format!("{ws}/{}", basename(depot)),
+                source_depot: depot.to_string(),
+                source_rev: 2,
+                base_rev: 1,
+                ..Default::default()
+            };
+            st.resolves.insert(resolve_key("wsa", depot), base);
+        }
+        let ask = |name: &str, flag: Option<&str>, answer: Option<(&str, &str)>| {
+            let mut args = vec![name];
+            args.extend(flag);
+            let mut request = cwd_args("user-resolve", &ws, &args);
+            request.put("prog", "p4");
+            let mut data = cwd_args("server-ResolveData", &ws, &[]);
+            data.put("data", "1\n2\n3\n4\nfive\n");
+            let mut talk = vec![request];
+            if name == "a" && !matches!(flag, Some("-at" | "-ay")) {
+                talk.extend([data, cwd_args("server-ResolveFile", &ws, &[])]);
+            }
+            if let Some((func, how)) = answer {
+                let mut answer = cwd_args(func, &ws, &[]);
+                answer.put("mergeHow", how);
+                talk.push(answer);
+            }
+            let mut flush = cwd_args("flush2", &ws, &[]);
+            flush.put("fseq", "1");
+            talk.push(flush);
+            run(&root, &state, &talk)
+        };
+        let accepted = |depot: &str| {
+            let st = state.read_ok();
+            let rec = &st.resolves[&resolve_key("wsa", depot)];
+            (rec.resolved, rec.accepted.clone())
+        };
+
+        // Skipped, failed without a word, or gone: still to be resolved.
+        for answer in [Some(("dm-ResolvedFailed", "")), None, Some(("dm-ResolvedFile", "odd"))] {
+            for (name, depot) in [("a", a), ("f", f)] {
+                let frames = ask(name, Some("-as"), answer);
+                let ends = frames.iter().filter(|frame| frame.func() == Some("release")).count();
+                assert_eq!((ends, accepted(depot).0), (1, false), "{answer:?} {frames:?}");
+            }
+        }
+
+        let frames = ask("a", None, Some(("dm-ResolvedFile", "merged")));
+        let pieces: Vec<(&str, &str)> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-WriteMerge"))
+            .map(|frame| (frame.get_str("bits").unwrap(), frame.get_str("data").unwrap()))
+            .filter(|(_, data)| !data.is_empty())
+            .collect();
+        let wanted = [
+            ("15", "1\n"), ("5", "2\n"), ("10", "two\n"),
+            ("15", "3\n4\n"), ("3", "5\n"), ("12", "five\n"),
+        ];
+        assert_eq!(pieces, wanted);
+        let close = frames.iter().find(|frame| frame.func() == Some("client-CloseMerge"));
+        assert_eq!(close.unwrap().get_str("mergeAuto"), Some("none"));
+        assert_eq!(accepted(a), (true, "merged".to_string()));
+
+        // Bytes are compared by the client against the copy it started from.
+        let frames = ask("f", Some("-am"), Some(("dm-ResolvedFile", "theirs")));
+        let open = frames.iter().find(|frame| frame.func() == Some("client-OpenMerge2")).unwrap();
+        assert_eq!(open.get_str("digest"), Some(md5_hex(b"a\0b").as_str()));
+        assert_eq!(accepted(f), (true, "source".to_string()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -21,18 +21,10 @@ delete: sync head
 delete: re-add
 disk: revert
 
-# Merging with the reference client is refused: no merge data is sent to it.
+# Around merging: wording, and `revert -a` misses a file that took theirs.
 merge: outdated submit
 merge: sync
-merge: resolve -am
-merge: resolved
-merge: tree
-merge: diff
-conflict: resolve -as
-conflict: resolve -am
 theirs: back
-theirs: resolve -at
-theirs: tree
 theirs: revert -a
 theirs: opened
 

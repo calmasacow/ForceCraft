@@ -7,22 +7,22 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-12-31** on Linux x86_64 with fork #140, which added cases that
+Run on **2026-12-31** on Linux x86_64 with fork #140 and #142, which added cases that
 write: adding, editing, deleting, moving, merging, changelists, shelves,
 branches, labels and undo, comparing the files left on disk too.
 
 | Item | Value |
 |---|---|
 | Reference server and client | version 2026.2, build 3151160 |
-| Compared cases | **263** |
-| Matched | **184** |
-| Known differences | **79**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Compared cases | **279** |
+| Matched | **208** |
+| Known differences | **71**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
 | Script exit status | **0** |
 
 A known difference does not fail the run. A listed case that matches again does,
 until its line is removed, so the list cannot go stale. The ones that matter
-most: integrating a folder finds nothing, the reference client cannot merge
-here, and `sync` of a folder ignores a label, a change number or `#none`.
+most: integrating a folder finds nothing, and `sync` of a folder ignores a
+label, a change number or `#none`.
 
 A new 2026.2 database refuses users without a password. The script therefore
 starts it once, stops it, sets `security` and `dm.user.noautocreate` back, and

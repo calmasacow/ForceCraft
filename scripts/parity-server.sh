@@ -1248,6 +1248,31 @@ run_tree "theirs: tree" wt "$P4D_WS2" "$FC_WS2"
 run_case2 "theirs: revert -a" revert -a
 run_case2 "theirs: opened" opened
 
+# The remaining ways to resolve, also answering the client's questions.
+section wr
+run_case2 "resolve: first sync" sync
+run_case_keep "resolve: main edit" edit wr/a.txt wr/b.txt wr/c.txt wr/d.txt
+put wr/a.txt 'one\nTWO\nthree\nfour\nfive\nsix\nseven\n'
+put wr/b.txt 'main\n'
+put wr/c.txt 'c\nmain\n'
+put wr/d.txt 'main\n'
+run_case_keep "resolve: main submit" submit -d "main side"
+run_case2 "resolve: edit" edit wr/a.txt wr/b.txt wr/c.txt wr/d.txt
+put2 wr/a.txt 'one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n'
+put2 wr/b.txt 'other\n'
+put2 wr/d.txt 'main\n'
+run_case2 "resolve: sync" sync
+run_case2 "resolve: safe" resolve -as
+run_tree "resolve: tree after safe" wr "$P4D_WS2" "$FC_WS2"
+run_case2 "resolve: force" resolve -af wr/b.txt
+run_case2 "resolve: preview" resolve -n
+run_case2 "resolve: yours" resolve -ay wr/a.txt
+run_case2 "resolve: again" resolve -f -am wr/a.txt
+run_case2 "resolve: nothing left" resolve
+run_case2 "resolve: resolved" resolved
+run_tree "resolve: tree" wr "$P4D_WS2" "$FC_WS2"
+run_case2 "resolve: submit" submit -d "both sides"
+
 section wn
 # Numbered changelists and forms.
 change_form=$SANDBOX/change.form

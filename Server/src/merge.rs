@@ -44,6 +44,25 @@ pub struct MergeResult {
     pub conflict: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionKind {
+    Same,
+    Yours,
+    Theirs,
+    /// Both sides made the same change.
+    Both,
+    Conflict,
+}
+
+/// A stretch of the three texts, as lines. An unchanged side repeats the base.
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub kind: RegionKind,
+    pub base: Vec<Vec<u8>>,
+    pub yours: Vec<Vec<u8>>,
+    pub theirs: Vec<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 struct Change {
     /// Base range replaced by `lines` (empty range = insertion).
@@ -110,12 +129,55 @@ pub fn merge(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<MergeResult, St
         });
     }
 
-    let yours_changes = diff_changes(&base_lines, &yours_lines);
-    let theirs_changes = diff_changes(&base_lines, &theirs_lines);
-
     let mut out: Vec<u8> = Vec::with_capacity(base.len().max(yours.len()).max(theirs.len()));
     let mut stats = MergeStats::default();
-    let mut conflict = false;
+    for region in walk(&base_lines, &yours_lines, &theirs_lines) {
+        match region.kind {
+            RegionKind::Same => append_lines(&mut out, &region.base),
+            RegionKind::Yours => {
+                append_lines(&mut out, &region.yours);
+                stats.yours += 1;
+            }
+            RegionKind::Theirs => {
+                append_lines(&mut out, &region.theirs);
+                stats.theirs += 1;
+            }
+            RegionKind::Both => {
+                append_lines(&mut out, &region.yours);
+                stats.both += 1;
+            }
+            RegionKind::Conflict => {
+                push_conflict(&mut out, &region.yours, &region.theirs);
+                stats.conflicting += 1;
+            }
+        }
+    }
+    let conflict = stats.conflicting > 0;
+    Ok(MergeResult {
+        merged: out,
+        stats,
+        conflict,
+    })
+}
+
+/// The three texts cut into parts, for a client that merges them itself.
+pub fn regions(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<Vec<Region>, String> {
+    let sides = [base, yours, theirs].map(split_lines);
+    if let Some(side) = sides.iter().find(|side| side.len() > MAX_MERGE_LINES) {
+        return Err(format!("{} lines; the merge limit is {MAX_MERGE_LINES}", side.len()));
+    }
+    Ok(walk(&sides[0], &sides[1], &sides[2]))
+}
+
+fn walk(base_lines: &[Vec<u8>], yours_lines: &[Vec<u8>], theirs_lines: &[Vec<u8>]) -> Vec<Region> {
+    let yours_changes = diff_changes(base_lines, yours_lines);
+    let theirs_changes = diff_changes(base_lines, theirs_lines);
+
+    let mut out: Vec<Region> = Vec::new();
+    let mut push = |kind, base: &[Vec<u8>], yours: &[Vec<u8>], theirs: &[Vec<u8>]| {
+        let (base, yours, theirs) = (base.to_vec(), yours.to_vec(), theirs.to_vec());
+        out.push(Region { kind, base, yours, theirs });
+    };
     let mut pos = 0usize;
     let mut i = 0usize;
     let mut j = 0usize;
@@ -134,7 +196,8 @@ pub fn merge(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<MergeResult, St
             break;
         }
         if next > pos {
-            append_lines(&mut out, &base_lines[pos..next]);
+            let same = &base_lines[pos..next];
+            push(RegionKind::Same, same, same, same);
             pos = next;
         }
 
@@ -151,22 +214,17 @@ pub fn merge(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<MergeResult, St
         if yours_insert || theirs_insert {
             if yours_insert && theirs_insert {
                 if yours_changes[i].lines == theirs_changes[j].lines {
-                    append_lines(&mut out, &yours_changes[i].lines);
-                    stats.both += 1;
+                    push(RegionKind::Both, &[], &yours_changes[i].lines, &theirs_changes[j].lines);
                 } else {
-                    push_conflict(&mut out, &yours_changes[i].lines, &theirs_changes[j].lines);
-                    stats.conflicting += 1;
-                    conflict = true;
+                    push(RegionKind::Conflict, &[], &yours_changes[i].lines, &theirs_changes[j].lines);
                 }
                 i += 1;
                 j += 1;
             } else if yours_insert {
-                append_lines(&mut out, &yours_changes[i].lines);
-                stats.yours += 1;
+                push(RegionKind::Yours, &[], &yours_changes[i].lines, &[]);
                 i += 1;
             } else {
-                append_lines(&mut out, &theirs_changes[j].lines);
-                stats.theirs += 1;
+                push(RegionKind::Theirs, &[], &[], &theirs_changes[j].lines);
                 j += 1;
             }
             continue;
@@ -175,15 +233,15 @@ pub fn merge(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<MergeResult, St
         let (yours_change, theirs_change) = match (yours_changes.get(i), theirs_changes.get(j)) {
             (Some(yours_change), Some(theirs_change)) => (yours_change, theirs_change),
             (Some(yours_change), None) => {
-                append_lines(&mut out, &yours_change.lines);
-                stats.yours += 1;
+                let old = &base_lines[yours_change.start..yours_change.end];
+                push(RegionKind::Yours, old, &yours_change.lines, old);
                 pos = yours_change.end.max(pos);
                 i += 1;
                 continue;
             }
             (None, Some(theirs_change)) => {
-                append_lines(&mut out, &theirs_change.lines);
-                stats.theirs += 1;
+                let old = &base_lines[theirs_change.start..theirs_change.end];
+                push(RegionKind::Theirs, old, old, &theirs_change.lines);
                 pos = theirs_change.end.max(pos);
                 j += 1;
                 continue;
@@ -193,13 +251,13 @@ pub fn merge(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<MergeResult, St
 
         if !overlaps(yours_change, theirs_change) {
             if yours_change.start <= theirs_change.start {
-                append_lines(&mut out, &yours_change.lines);
-                stats.yours += 1;
+                let old = &base_lines[yours_change.start..yours_change.end];
+                push(RegionKind::Yours, old, &yours_change.lines, old);
                 pos = yours_change.end.max(pos);
                 i += 1;
             } else {
-                append_lines(&mut out, &theirs_change.lines);
-                stats.theirs += 1;
+                let old = &base_lines[theirs_change.start..theirs_change.end];
+                push(RegionKind::Theirs, old, old, &theirs_change.lines);
                 pos = theirs_change.end.max(pos);
                 j += 1;
             }
@@ -240,29 +298,24 @@ pub fn merge(base: &[u8], yours: &[u8], theirs: &[u8]) -> Result<MergeResult, St
             }
         }
         let yours_region =
-            region_content(&base_lines, &yours_changes, yours_first, i, start, end);
+            region_content(base_lines, &yours_changes, yours_first, i, start, end);
         let theirs_region =
-            region_content(&base_lines, &theirs_changes, theirs_first, j, start, end);
-        if yours_region == theirs_region {
-            append_lines(&mut out, &yours_region);
-            stats.both += 1;
+            region_content(base_lines, &theirs_changes, theirs_first, j, start, end);
+        let kind = if yours_region == theirs_region {
+            RegionKind::Both
         } else {
-            push_conflict(&mut out, &yours_region, &theirs_region);
-            stats.conflicting += 1;
-            conflict = true;
-        }
+            RegionKind::Conflict
+        };
+        push(kind, &base_lines[start..end], &yours_region, &theirs_region);
         pos = end;
     }
 
     if pos < base_lines.len() {
-        append_lines(&mut out, &base_lines[pos..]);
+        let same = &base_lines[pos..];
+        push(RegionKind::Same, same, same, same);
     }
 
-    Ok(MergeResult {
-        merged: out,
-        stats,
-        conflict,
-    })
+    out
 }
 
 fn split_lines(data: &[u8]) -> Vec<Vec<u8>> {
