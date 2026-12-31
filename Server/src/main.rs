@@ -22026,7 +22026,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             of.put("path", local.as_str())
                                 .put("perms", if executable { "rwx" } else { "rw" })
                                 .put("fileType", kind.as_str())
-                                .put("type", "001")
+                                .put("type", wire_file_type(&kind))
                                 .put("serverSize", size.as_str())
                                 .put("fileSize", size.as_str())
                                 .put("digest", digest.as_str())
@@ -56648,6 +56648,8 @@ mod lazy_write_tests {
             Some("/ws/src/a.txt"),
             "the nested depot path must write to its mapped local file"
         );
+        // Anything else announces a packed body to the client.
+        assert_eq!(open.get_str("type"), Some("000"));
         let loaded = metadata::load(&root_s).expect("unshelve persisted");
         assert!(loaded.opened.contains_key(&open_key("ws1", "/ws/src/a.txt")));
         assert!(

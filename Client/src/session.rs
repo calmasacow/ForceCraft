@@ -1322,6 +1322,9 @@ impl<'a> Session<'a> {
         let path = msg.get_str("path").unwrap_or("").to_string();
         let file_type = msg.get_str("fileType").unwrap_or("").to_string();
         let (packed, executable) = wire_type(msg.get_str("type").unwrap_or(""));
+        // Servers before fork #132 say so of the plain body of a shelved file.
+        // Only they send a `fileType`.
+        let packed = packed && file_type.is_empty();
         let perms = match msg.get_str("perms").filter(|value| !value.is_empty()) {
             Some(perms) => with_execute(perms, executable),
             None => perms_for_type(&file_type),
@@ -5134,6 +5137,23 @@ mod tests {
             }
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no parts are left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_body_labelled_packed_by_older_servers_is_kept() {
+        let dir = temp_dir("download-mislabelled").canonicalize().unwrap();
+        let target = dir.join("a");
+        let path = target.clone();
+        let (outcome, _) = against(&dir, "user-unshelve", move |stream| {
+            let mut open = open_file_message(&path, 5, &md5_hex(b"plain"), false);
+            open.put("type", "001").put("fileType", "text");
+            send_message(stream, &open);
+            send_message(stream, &write_file_message(b"plain"));
+            send_message(stream, &close_file_message());
+        });
+        assert!(!outcome.error);
+        assert_eq!(fs::read(&target).unwrap(), b"plain");
         let _ = fs::remove_dir_all(&dir);
     }
 

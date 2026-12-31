@@ -385,6 +385,7 @@ struct Synced<'a> {
     seen: &'a AtomicUsize,
     removed: usize,
     open: usize,
+    resolve: usize,
     /// New files are wanted, so one the server knows is no failure.
     only_new: bool,
     known: usize,
@@ -419,6 +420,16 @@ impl Ui for Synced<'_> {
             self.removed += 1;
         } else if text.ends_with(" - is opened and not being changed") {
             self.open += 1;
+        } else if text.contains(" - must resolve ") {
+            self.resolve += 1;
+        } else if text.contains(" - currently opened for ") {
+            // Not an error everywhere; for one chosen file it is.
+            match self.only_new {
+                true => self.known += 1,
+                false => self.failed += 1,
+            }
+            self.first
+                .get_or_insert_with(|| crate::query::display(text));
         } else if !text.starts_with("//") {
             self.last = Some(crate::query::display(text));
         }
@@ -443,6 +454,7 @@ impl<'a> Synced<'a> {
             seen,
             removed: 0,
             open: 0,
+            resolve: 0,
             only_new: false,
             known: 0,
             failed: 0,
@@ -945,7 +957,11 @@ pub fn act(
         Action::Sync => return sync(&cfg, path, seen, cancel, proxy),
     };
     let (_, said) = run(&cfg, func, &[path], true, cancel, proxy)?;
-    said.ok_or_else(|| "the server gave no answer".into())
+    match said {
+        // Some servers do not call this an error.
+        Some(said) if said.contains(" - can't ") => Err(said),
+        said => said.ok_or_else(|| "the server gave no answer".into()),
+    }
 }
 
 /// How to settle an open file that someone else submitted meanwhile.
@@ -1028,7 +1044,8 @@ pub fn resolve(
     } else if has("ignored ") {
         Ok(format!("{path} stays as it is here"))
     } else {
-        Err("the server gave no answer".into())
+        let refused = lines.refused.as_deref().map(crate::query::display);
+        Err(refused.unwrap_or_else(|| "the server gave no answer".into()))
     }
 }
 
@@ -1083,7 +1100,7 @@ pub fn shelf(
 ) -> Result<String, String> {
     if what == Shelf::Save {
         // ponytail: a shelf made between this and the shelve is still replaced.
-        let (changes, summary) = crate::query::pending(cfg, cancel, proxy)?;
+        let (changes, summary) = crate::query::changelists(cfg, cancel, proxy)?;
         if summary.truncated {
             return Err("Too much is open to look for an older shelf; use fcc shelve".into());
         }
@@ -1093,7 +1110,10 @@ pub fn shelf(
     }
     let number = change.to_string();
     let (func, args) = match what {
-        Shelf::Save | Shelf::Replace => ("user-shelve", vec!["-c", &number]),
+        Shelf::Save => ("user-shelve", vec!["-c", &number]),
+        // This server always replaces and ignores `-r`; the reference server
+        // refuses without it.
+        Shelf::Replace => ("user-shelve", vec!["-r", "-c", &number]),
         Shelf::Restore => ("user-unshelve", vec!["-s", &number, "-c", &number]),
         Shelf::Delete => ("user-shelve", vec!["-d", "-c", &number]),
     };
@@ -1105,7 +1125,10 @@ pub fn shelf(
         Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
             .map_err(RunFailure::message)?;
     let result = session.run_cancellable(func, &args);
-    let restored = files(seen.load(Ordering::Relaxed), "unshelved");
+    let restored = files(seen.load(Ordering::Relaxed), "unshelved").map(|done| match ui.resolve {
+        0 => done,
+        n => format!("{done}, {n} to be resolved"),
+    });
     let restored = restored.filter(|_| what == Shelf::Restore);
     match result {
         Ok(outcome) if outcome.error || ui.failed > 0 => {
@@ -1145,7 +1168,7 @@ pub fn edit(
     let ask = |args: &[&str], func| run(cfg, func, args, true, cancel, proxy);
     // The server reports some refusals as if they were not.
     let done = |said: Option<String>, word: &str| match said {
-        Some(said) if said.contains(word) => Ok(said),
+        Some(said) if said.contains(word) && !said.contains(" can't be ") => Ok(said),
         said => Err(said.unwrap_or_else(|| "the server gave no answer".into())),
     };
     let (number, text) = match what {
@@ -1186,7 +1209,12 @@ pub fn edit(
         }
     }
     let mut cfg = cfg.clone();
-    cfg.input_spec = Some(replace(&form, "Description", &[text.clone()], true));
+    let mut form = replace(&form, "Description", &[text.clone()], true);
+    if number.is_none() {
+        // The form lists the files of the default changelist, to be taken along.
+        form = replace(&form, "Files", &[], true);
+    }
+    cfg.input_spec = Some(form);
     let (_, said) = run(&cfg, "user-change", &["-i"], true, cancel, proxy)?;
     match number {
         Some(number) => Ok(format!("Description of changelist {number} saved")),
@@ -1248,7 +1276,7 @@ pub fn submit(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
-    let (changes, summary) = crate::query::pending(cfg, cancel, proxy)?;
+    let (changes, summary) = crate::query::changelists(cfg, cancel, proxy)?;
     if summary.truncated {
         return Err("Too many open files to check them all; use fcc submit".into());
     }
@@ -1637,6 +1665,8 @@ mod tests {
                     let form = saved(command, stream);
                     assert!(form.starts_with("Change:\tnew\n"), "{form}");
                     assert!(form.contains("Description:\n\tfix it\n"), "{form}");
+                    // The files of the default changelist stay there.
+                    assert!(!form.contains("//depot/a"), "{form}");
                     say(stream, "318773448", "Change 8 created.");
                 },
             ],
@@ -1672,7 +1702,8 @@ mod tests {
             Edit::Delete(7),
             vec![|command, stream| {
                 assert_eq!(command.args(), [&b"-d"[..], b"7"]);
-                say(stream, "301996234", "Change 7 has 1 open file(s)");
+                let said = "Change 7 has 1 open file(s) associated with it and can't be deleted.";
+                say(stream, "301996234", said);
             }],
         );
         assert!(said.unwrap_err().contains("open file"));

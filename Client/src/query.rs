@@ -377,6 +377,20 @@ pub fn pending(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<(Vec<Pending>, Summary), String> {
+    let (mut changes, mut summary) = changelists(cfg, cancel, proxy)?;
+    let mut files = changes.iter().flat_map(|change| &change.files).peekable();
+    if !summary.truncated && files.peek().is_some() && !files.any(|file| file.unresolved) {
+        summary.truncated = mark_unresolved(cfg, &mut changes, cancel, proxy)?;
+    }
+    Ok((changes, summary))
+}
+
+/// As [`pending`], but `unresolved` is set only where the list says it.
+pub(crate) fn changelists(
+    cfg: &Config,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(Vec<Pending>, Summary), String> {
     let mut changes: BTreeMap<Reverse<u32>, Pending> = BTreeMap::new();
     // `change 7`, `Change 7` or `default change`.
     let number = |record: &Value| {
@@ -445,6 +459,33 @@ pub fn pending(
         .collect();
     out.rotate_right(1);
     Ok((out, summary))
+}
+
+/// The reference server does not say in its list of open files which ones have to
+/// be resolved. Returns whether there are too many to tell.
+fn mark_unresolved(
+    cfg: &Config,
+    changes: &mut [Pending],
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<bool, String> {
+    let ask = |func: &str, args: &[&str], key: &str, row: &mut dyn FnMut(&Value)| {
+        records(cfg, func, args, key, MAX_OPEN, cancel, proxy, row)
+    };
+    // Short when there are none, and without `fromFile` where the list says it.
+    let mut some = false;
+    let summary = ask("user-resolve", &["-n"], "fromFile", &mut |_| some = true)?;
+    if summary.truncated || !some {
+        return Ok(summary.truncated);
+    }
+    let all = format!("//{}/...", cfg.client);
+    let args = ["-Ru", "-T", "depotFile,unresolved", &all];
+    let summary = ask("user-fstat", &args, "unresolved", &mut |record| {
+        let path = display(record["depotFile"].as_str().unwrap_or_default());
+        let files = changes.iter_mut().flat_map(|change| &mut change.files);
+        files.filter(|file| file.path == path).for_each(|file| file.unresolved = true);
+    })?;
+    Ok(summary.truncated)
 }
 
 /// Names of the folders directly inside one, sorted.
@@ -714,6 +755,12 @@ mod tests {
 
     #[test]
     fn open_files_are_grouped_by_changelist() {
+        grouped_by_changelist(true);
+        grouped_by_changelist(false);
+    }
+
+    /// `told`: the list says which files are to be resolved.
+    fn grouped_by_changelist(told: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let change = |text: &'static str, description: &'static str| {
@@ -737,7 +784,7 @@ mod tests {
                 ("func", "client-Message"),
             ]
         };
-        let answers = [
+        let mut answers = vec![
             ("pending", vec![change("Change 9", ""), change("Change 7", " '\nfix the\nthing'")]),
             ("shelved", vec![change("Change 8", " 'it's'")]),
             (
@@ -745,17 +792,38 @@ mod tests {
                 vec![
                     open("//depot/a", "change 7"),
                     open("//depot/b", "default change"),
-                    [open("//depot/c", "change 7"), vec![("unresolved", "1")]].concat(),
+                    [
+                        open("//depot/c", "change 7"),
+                        vec![("unresolved", "1"); told.into()],
+                    ]
+                    .concat(),
                 ],
             ),
         ];
+        if !told {
+            let merging = vec![
+                ("code0", "318773575"),
+                ("fmt0", "%localPath% - merging %fromFile%%fromRev%"),
+                ("localPath", "/ws/c"),
+                ("fromFile", "//depot/c"),
+                ("fromRev", "#5"),
+                ("func", "client-Message"),
+            ];
+            let state = |path: &'static str| {
+                let row = [("depotFile", path), ("func", "client-FstatInfo")];
+                row.to_vec()
+            };
+            let c = [state("//depot/c"), vec![("unresolved", "")]].concat();
+            answers.push(("-n", vec![merging]));
+            answers.push(("-Ru", vec![state("//depot/a"), c]));
+        }
         let server = std::thread::spawn(move || {
             for (word, records) in answers {
                 let (mut stream, _) = listener.accept().unwrap();
                 decode(&mut stream).unwrap().unwrap();
                 send(&mut stream, &[("func", "protocol")]);
                 let command = decode(&mut stream).unwrap().unwrap();
-                assert_eq!(command.args()[1], word.as_bytes());
+                assert!(command.args().contains(&word.as_bytes()), "{word}");
                 records.iter().for_each(|record| send(&mut stream, record));
                 send(&mut stream, &[("func", "release")]);
                 let _ = decode(&mut stream);
