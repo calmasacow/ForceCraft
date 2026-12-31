@@ -36,6 +36,7 @@ mod hosted_index;
 mod hosted_ops;
 #[allow(dead_code)]
 mod hosted_review;
+mod clients;
 mod integrate;
 mod lockstat;
 mod metadata;
@@ -1152,7 +1153,7 @@ struct FixRecord {
 }
 
 /// A file opened in a client workspace (pending, not yet submitted).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 struct OpenedFile {
     depot_file: String,
     action: String,
@@ -2711,68 +2712,7 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
         .and_then(|s| spec_field(s, "Stream"))
         .unwrap_or_default();
     if !stream.is_empty() {
-        if let Some(sr) = stored_get(&streams, &stream) {
-            for line in sr.paths.lines() {
-                let mut parts = line.split_whitespace();
-                let kind = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
-                let target = parts.next().unwrap_or("");
-                match kind {
-                    "share" => {
-                        let sub = path.trim_matches('.').trim_matches('/');
-                        let (depot, client_pat) = if sub.is_empty() {
-                            (format!("{}/...", stream), format!("//{}/...", client))
-                        } else {
-                            (
-                                format!("{}/{}/...", stream, sub),
-                                format!("//{}/{}/...", client, sub),
-                            )
-                        };
-                        rules.push(ViewRule { depot, client: client_pat });
-                    }
-                    "import" => {
-                        let source = if path == "..." || path.is_empty() {
-                            let parent = if sr.parent.is_empty() || sr.parent == "none" {
-                                stream.clone()
-                            } else {
-                                sr.parent.clone()
-                            };
-                            format!("{}/...", parent)
-                        } else {
-                            path.to_string()
-                        };
-                        let sub = if !target.is_empty() {
-                            target.trim_matches('.').trim_matches('/').to_string()
-                        } else if source.starts_with("//") {
-                            // Use the components after the depot name as the client target.
-                            let after = source.trim_start_matches("//");
-                            after
-                                .split_once('/')
-                                .map(|(_, rest)| rest.trim_end_matches("...").trim_matches('/').to_string())
-                                .unwrap_or_default()
-                        } else {
-                            source.trim_matches('.').trim_matches('/').to_string()
-                        };
-                        let client_pat = if sub.is_empty() {
-                            format!("//{}/...", client)
-                        } else {
-                            format!("//{}/{}/...", client, sub)
-                        };
-                        rules.push(ViewRule { depot: source, client: client_pat });
-                    }
-                    "exclude" => {
-                        let sub = path.trim_matches('.').trim_matches('/');
-                        let depot = if sub.is_empty() {
-                            format!("{}/...", stream)
-                        } else {
-                            format!("{}/{}/...", stream, sub)
-                        };
-                        excludes.push(depot);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        (rules, excludes) = clients::stream_rules(&streams, &stream, client);
     }
     if rules.is_empty() {
         if let Some(spec) = &spec {
@@ -7299,6 +7239,8 @@ fn deletes_file(action: &str) -> bool {
 /// A synced file whose depot revision is now a deletion. Its row stays until
 /// the client reports the copy gone, so an interrupted sync tries again.
 struct SyncDelete {
+    /// Where the workspace had the file.
+    held: Option<String>,
     depot: String,
     rev: u32,
     digest: String,
@@ -7312,8 +7254,8 @@ struct SyncDelete {
 }
 
 /// A file on its way to a workspace: depot path, local path and revision, which
-/// is 0 for one that is taken away.
-type SentFile = (String, String, u32);
+/// is 0 for one that is taken away; then the file whose place it takes.
+type SentFile = (String, String, u32, Option<String>);
 
 /// Record a sent file once the client says it is in the workspace. One that is
 /// never confirmed is fetched again by the next sync.
@@ -7325,7 +7267,7 @@ fn confirm_synced(
 ) {
     let named = reply.get_str("depotFile");
     let at = sent.iter().position(|(depot, ..)| named.is_none_or(|named| named == depot));
-    let Some((depot, local, rev)) = at.and_then(|at| sent.remove(at)) else {
+    let Some((depot, local, rev, over)) = at.and_then(|at| sent.remove(at)) else {
         return;
     };
     if reply.func() == Some("dm-TookFile") {
@@ -7335,6 +7277,9 @@ fn confirm_synced(
             st.have.remove(&hk);
             st.have_rev.remove(&hk);
             return;
+        }
+        if let Some(old) = over {
+            sync::forget_at(&mut st, client, &old, &local);
         }
         st.have.insert(hk.clone(), local);
         st.have_rev.insert(hk, rev);
@@ -20148,8 +20093,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if missing || (gone.stale && !ours && !out_of_reach) {
                         let hk = have_key(&client, &gone.depot);
                         let mut st = state.write_ok();
-                        st.have.remove(&hk);
-                        st.have_rev.remove(&hk);
+                        // The same sync may have put the file elsewhere by now.
+                        if st.have.get(&hk) == gone.held.as_ref() {
+                            st.have.remove(&hk);
+                            st.have_rev.remove(&hk);
+                        }
                     } else {
                         let why = match gone.asked || out_of_reach {
                             true => "could not be removed",
@@ -27389,7 +27337,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // Without the flag the row is byte-for-byte the standard
                 // stream list line, so ordinary clients see no change.
                 let with_meta = args.iter().any(|a| *a == b"--meta".as_slice());
-                let pattern = last_nonflag_arg(&msg);
+                let most = flag_value(&args, "-m").and_then(|most| most.parse().ok());
+                let numbered = args.iter().position(|arg| *arg == b"-m".as_slice());
+                let pattern = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(ix, arg)| !arg.starts_with(b"-") && Some(*ix) != numbered.map(|at| at + 1))
+                    .map(|(_, arg)| String::from_utf8_lossy(arg).into_owned())
+                    .last();
                 let streams = { state.read_ok().streams.clone() };
                 let mut list: Vec<StreamRecord> = streams
                     .into_values()
@@ -27399,6 +27354,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     })
                     .collect();
                 list.sort_by(|a, b| a.name.cmp(&b.name));
+                list.truncate(most.filter(|most| *most > 0).unwrap_or(usize::MAX));
                 if list.is_empty() {
                     send_message_line(
                         &mut stream,
@@ -29694,6 +29650,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("fseq", fseq.to_string())
                         .put("func", "flush1");
                     send(&mut stream, &fl)?;
+                } else if args.contains(&b"-s".as_slice()) && !args.contains(&b"-o".as_slice()) {
+                    let done = { clients::switch(&mut state.write_ok(), &user, &client, &args) };
+                    let lines = done.map_or_else(|why| why, |said| vec![said]);
+                    for line in &lines {
+                        pick::refuse(&mut stream, line)?;
+                    }
+                    send_release(&mut stream)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let requested = last_nonflag_arg(&msg).unwrap_or_else(|| client.clone());
                     let stored = {
@@ -29774,12 +29737,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     // spec. Reading another workspace must not return the
                     // connection's current client.
                     let requested = last_nonflag_arg(&msg).unwrap_or_else(|| client.clone());
-                    let (name, existing) = {
-                        let store = state.read_ok();
-                        let name = stored_key(&store.clients, &requested)
-                            .unwrap_or(requested.clone());
-                        let existing = store.clients.get(&name).cloned();
-                        (name, existing)
+                    let found = {
+                        let st = state.read_ok();
+                        clients::read(&st, &client, &args, |name| default_client_spec(&host, &user, name, &cwd))
+                    };
+                    let (name, existing) = match found {
+                        Ok(found) => found,
+                        Err(why) => {
+                            for line in &why {
+                                pick::refuse(&mut stream, line)?;
+                            }
+                            send_release(&mut stream)?;
+                            continue;
+                        }
                     };
                     if !names_equal(&requested, &name) {
                         send_message_line(
@@ -29912,63 +29882,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-UpdateClientSpec" => {
-                if let Some(data) = msg.get(b"data") {
-                    let mut spec = String::from_utf8_lossy(data).into_owned();
-                    let allowed = {
-                        let st = state.write_ok();
-                        match stored_get(&st.clients, &client) {
-                            Some(existing) => {
-                                spec_field(existing, "Owner")
-                                    .map(|owner| owner == user)
-                                    .unwrap_or(false)
-                                    || is_super_user(&st, &user)
-                            }
-                            None => true,
+                let form = String::from_utf8_lossy(msg.get(b"data").unwrap_or_default()).into_owned();
+                let saved = { clients::save(&mut state.write_ok(), &user, &form) };
+                match saved {
+                    Ok(name) => send_message_line(
+                        &mut stream,
+                        "301996258",
+                        "%domainType% %domainName% saved.",
+                        &[("domainType", "Client"), ("domainName", &name)],
+                    )?,
+                    Err(why) => {
+                        for line in &why {
+                            pick::refuse(&mut stream, line)?;
                         }
-                    };
-                    if !allowed {
-                        deny_permission(&mut stream)?;
-                        send_release(&mut stream)?;
-                        continue;
                     }
-                    // Only a super user may hand a workspace to another owner.
-                    let super_user = {
-                        let st = state.write_ok();
-                        is_super_user(&st, &user)
-                    };
-                    if !super_user {
-                        spec = set_spec_field(&spec, "Owner", &user);
-                    }
-                    // p4d stamps these fields and supplies the noaltsync
-                    // default when a submitted client spec omits them.
-                    let now = fmt_date_time(unix_now());
-                    spec = insert_spec_field_after(&spec, "Client", "Update", &now);
-                    spec = insert_spec_field_after(&spec, "Update", "Access", &now);
-                    let options = spec_field(&spec, "Options").unwrap_or_default();
-                    if !options
-                        .split_whitespace()
-                        .any(|option| option == "altsync" || option == "noaltsync")
-                    {
-                        let options = if options.is_empty() {
-                            "noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync"
-                                .to_string()
-                        } else {
-                            format!("{} noaltsync", options)
-                        };
-                        spec = set_spec_field(&spec, "Options", &options);
-                    }
-                    let key = {
-                        let st = state.read_ok();
-                        stored_key(&st.clients, &client).unwrap_or_else(|| client.clone())
-                    };
-                    state.write_ok().clients.insert(key, spec);
                 }
-                send_message_line(
-                    &mut stream,
-                    "301996258",
-                    "%domainType% %domainName% saved.",
-                    &[("domainType", "Client"), ("domainName", &client)],
-                )?;
                 send_release(&mut stream)?;
             }
 
@@ -30073,6 +30001,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         // input form and the follow-up save is a separate mutating request.
         "user-jobspec" => !has("-i"),
         // Spec commands are read-only without write/delete flags.
+        "user-client" if has("-s") => false,
         "user-client" | "user-user" | "user-group" | "user-label" | "user-branch"
         | "user-stream" | "user-depot" | "user-server" | "user-repo" | "user-job"
         | "user-change" | "user-typemap" | "user-protect" | "user-triggers" => {
@@ -33396,6 +33325,9 @@ fn opened_by_operands(
 ) -> (Vec<OpenedFile>, Vec<String>) {
     let mut hit = vec![false; operands.len()];
     let depots: Vec<String> = operands.iter().map(|p| depot_for(cwd, p)).collect();
+    // A file opened before the view changed still has its local name.
+    let local = |path: &String| (!path.starts_with("//")).then(|| local_for(cwd, path));
+    let locals: Vec<Option<String>> = operands.iter().map(local).collect();
     let mut files: Vec<OpenedFile> = st
         .opened
         .values()
@@ -33404,7 +33336,8 @@ fn opened_by_operands(
         .filter(|o| {
             let mut wanted = operands.is_empty();
             for (i, operand) in operands.iter().enumerate() {
-                if o.local_file == *operand || depot_matches(&depots[i], &o.depot_file) {
+                let named = |path: &String| depot_matches(path, &o.local_file);
+                if o.local_file == *operand || depot_matches(&depots[i], &o.depot_file) || locals[i].as_ref().is_some_and(named) {
                     hit[i] = true;
                     wanted = true;
                 }

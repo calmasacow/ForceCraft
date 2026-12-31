@@ -30,8 +30,41 @@ struct Step {
     want: Option<u32>,
     gone: bool,
     had: Option<u32>,
-    /// What the file is open for.
+    /// What the file is open for. Without `want` or `gone` it is in the way of
+    /// another file.
     open: Option<String>,
+    /// The file that was at `local` until now, and its revision.
+    over: Option<(String, u32)>,
+    /// Only the note that the workspace has it goes: another file is there.
+    forget: bool,
+}
+
+/// A local path to compare with others; Windows clients send both slashes.
+fn place(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// Which files the workspace has at each local path.
+type Places = HashMap<String, Vec<String>>;
+
+fn places(st: &State, client: &str) -> Places {
+    let mut found = Places::new();
+    let prefix = have_key(client, "");
+    for (key, local) in &st.have {
+        if let Some(depot) = key.strip_prefix(&prefix) {
+            found.entry(place(local)).or_default().push(depot.to_string());
+        }
+    }
+    found
+}
+
+/// Where the workspace has a file that its view now puts elsewhere, or nowhere.
+// ponytail: a file outside the present root is left alone, since only the root
+// may have changed; a view that changes just the case of a name moves nothing.
+fn left_behind(held: &str, mapped: Option<&str>) -> bool {
+    let root = VIEW_CTX.with(|view| place(&view.borrow().root)) + "/";
+    let inside = place(held).get(..root.len()).is_some_and(|start| start.eq_ignore_ascii_case(&root));
+    inside && !mapped.is_some_and(|mapped| place(mapped).eq_ignore_ascii_case(&place(held)))
 }
 
 const UP_TO_DATE: &str = "[%argc% - file(s)|File(s)] up-to-date.";
@@ -44,6 +77,7 @@ fn plan(
     asker: &Asker,
     force: bool,
     coming: &HashMap<String, Option<u32>>,
+    known: &mut Option<Places>,
     denied: &mut Vec<String>,
 ) -> Result<Vec<Step>, pick::Refusal> {
     let client = asker.client;
@@ -57,16 +91,31 @@ fn plan(
             continue;
         }
         let key = have_key(client, depot);
-        let had = coming.get(*depot).copied().unwrap_or_else(|| {
+        let mut had = coming.get(*depot).copied().unwrap_or_else(|| {
             st.have.contains_key(&key).then(|| st.have_rev.get(&key).copied().unwrap_or(1))
         });
         held |= had.is_some();
         let want = pick.revisions(st, depot, file, false).first().copied();
         found |= want.is_some();
+        let mapped = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot));
+        let open = opens.get(depot.as_str()).copied();
+        let at = st.have.get(&key).filter(|_| had.is_some() && !(open.is_some() && mapped.is_some()));
+        if let Some(at) = at.filter(|at| !pick.ranged() && left_behind(at, mapped.as_deref())) {
+            steps.push(Step {
+                depot: depot.to_string(),
+                local: at.clone(),
+                record: file.without_content(),
+                want: None,
+                gone: true,
+                had: had.take(),
+                open: open.map(str::to_string),
+                over: None,
+                forget: false,
+            });
+        }
         if want.is_none() && pick.ranged() {
             continue;
         }
-        let open = opens.get(depot.as_str()).copied();
         let gone = want.is_none_or(|(_, action, _)| deletes_file(action));
         let nothing_to_do = match gone {
             true => had.is_none() && !(force && want.is_some() && is_foreign(asker.prog)),
@@ -75,7 +124,7 @@ fn plan(
         if nothing_to_do {
             continue;
         }
-        let Some(local) = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot)) else { continue };
+        let Some(local) = mapped else { continue };
         steps.push(Step {
             depot: depot.to_string(),
             local,
@@ -84,8 +133,11 @@ fn plan(
             gone,
             had,
             open: open.map(str::to_string),
+            over: None,
+            forget: false,
         });
     }
+    settle_places(st, client, &mut steps, coming, known);
     if steps.is_empty() && denied.is_empty() && !found && (!held || pick.ranged()) {
         let refusal = pick.nothing(st, client, !files.is_empty());
         if !pick.none() || pick.ranged() || refusal.0 == "838998116" {
@@ -94,6 +146,54 @@ fn plan(
     }
     steps.sort_by_key(|step| !(step.gone && step.open.is_none()));
     Ok(steps)
+}
+
+/// Two files can want one local path after the view changed: one takes the place
+/// of the other, unless that one is open.
+fn settle_places(
+    st: &State,
+    client: &str,
+    steps: &mut Vec<Step>,
+    coming: &HashMap<String, Option<u32>>,
+    known: &mut Option<Places>,
+) {
+    let arrives = |step: &Step| !step.gone && step.had.is_none() && step.open.is_none();
+    let leaves = |step: &Step| step.gone && step.want.is_none() && step.open.is_none();
+    if !steps.iter().any(|step| arrives(step) || leaves(step)) {
+        return;
+    }
+    let mine = st.opened.values().filter(|open| open.client == client);
+    let opens: HashMap<String, &OpenedFile> = mine.map(|open| (place(&open.local_file), open)).collect();
+    let known = known.get_or_insert_with(|| places(st, client));
+    let others = |step: &Step| -> Vec<String> {
+        let there = known.get(&place(&step.local)).into_iter().flatten();
+        let held = |depot: &&String| {
+            **depot != step.depot && coming.get(*depot) != Some(&None) && st.have.contains_key(&have_key(client, depot))
+        };
+        there.filter(held).cloned().collect()
+    };
+    let mut replaced = HashSet::new();
+    for step in steps.iter_mut() {
+        if arrives(step) {
+            if let Some(open) = opens.get(&place(&step.local)).filter(|open| open.depot_file != step.depot) {
+                step.depot = open.depot_file.clone();
+                step.had = Some(st.have_rev.get(&have_key(client, &step.depot)).copied().unwrap_or(1));
+                (step.want, step.open) = (None, Some(open.action.clone()));
+                replaced.insert(step.depot.clone());
+            } else if let Some(old) = others(step).into_iter().next() {
+                let rev = st.have_rev.get(&have_key(client, &old)).copied().unwrap_or(1);
+                replaced.insert(old.clone());
+                step.over = Some((old, rev));
+            }
+        } else if leaves(step) {
+            let here = |depot: &String| {
+                let mapped = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot));
+                mapped.is_some_and(|mapped| place(&mapped) == place(&step.local))
+            };
+            step.forget = others(step).iter().any(here);
+        }
+    }
+    steps.retain(|step| !(step.gone && replaced.contains(&step.depot)));
 }
 
 pub(super) fn sync(
@@ -120,6 +220,7 @@ pub(super) fn sync(
     }
     // Files this command already sent: the client has not confirmed them yet.
     let mut coming: HashMap<String, Option<u32>> = HashMap::new();
+    let mut known = None;
     for typed in named {
         let parsed = Pick::parse(&state.read_ok(), asker.client, asker.cwd, &typed);
         let mut pick = match parsed {
@@ -142,7 +243,7 @@ pub(super) fn sync(
         }
         pick.load(state, asker.root, false);
         let mut denied = Vec::new();
-        let steps = plan(&state.read_ok(), &pick, asker, force, &coming, &mut denied);
+        let steps = plan(&state.read_ok(), &pick, asker, force, &coming, &mut known, &mut denied);
         denied.sort();
         for depot in &denied {
             let text = "[%argc% - no|No] permission for operation on file(s).";
@@ -162,6 +263,12 @@ pub(super) fn sync(
         left -= steps.len();
         for step in steps {
             let have = have_key(asker.client, &step.depot);
+            if step.forget {
+                if !preview {
+                    forget_at(&mut state.write_ok(), asker.client, &step.depot, &step.local);
+                }
+                continue;
+            }
             if step.open.is_some() {
                 sync_open_file(stream, state, asker, &step, preview, quiet)?;
                 continue;
@@ -172,6 +279,7 @@ pub(super) fn sync(
             if !quiet && !checked {
                 let (code, verb) = match (step.gone, sync_verb(step.had, &shown)) {
                     (true, _) => ("318773589", "deleted as"),
+                    _ if step.over.is_some() => ("318773593", "replacing"),
                     (_, verb @ "added as") => ("318773588", verb),
                     (_, verb @ "updating") => ("318773593", verb),
                     (_, verb) => ("318773594", verb),
@@ -187,8 +295,14 @@ pub(super) fn sync(
                 continue;
             }
             coming.insert(step.depot.clone(), step.want.filter(|_| !step.gone));
+            if let Some((old, _)) = &step.over {
+                coming.entry(old.clone()).or_insert(None);
+            }
             if keep {
                 let mut st = state.write_ok();
+                if let Some((old, _)) = &step.over {
+                    forget_at(&mut st, asker.client, old, &step.local);
+                }
                 match step.want.filter(|_| !step.gone) {
                     Some(rev) => {
                         st.have.insert(have.clone(), step.local);
@@ -229,6 +343,15 @@ pub(super) fn sync(
     Ok(())
 }
 
+/// Drops the note that the workspace has this file at `local`.
+pub(super) fn forget_at(st: &mut State, client: &str, depot: &str, local: &str) {
+    let have = have_key(client, depot);
+    if st.have.get(&have).is_some_and(|held| place(held) == place(local)) {
+        st.have.remove(&have);
+        st.have_rev.remove(&have);
+    }
+}
+
 /// An open file stays as it is. A newer revision waits for `resolve`.
 // ponytail: an older revision leaves the row alone, so `revert` brings back the
 // revision that was edited. The reference server goes back to the older one; that
@@ -251,10 +374,13 @@ fn sync_open_file(
         let action = step.open.as_deref().unwrap_or_default();
         let (code, text) = match step.gone {
             true => ("318773591", "%depotFile%%workRev% - is opened for %action% and can't be deleted"),
+            false if step.want.is_none() => {
+                ("318773591", "%depotFile%%workRev% - is opened for %action% and can't be replaced")
+            }
             false => ("301996381", "%depotFile%%workRev% - is opened at a later revision - not changed"),
         };
         let values = [("depotFile", depot), ("workRev", work.as_str()), ("action", action)];
-        return send_message_line(stream, code, text, &values[..if step.gone { 3 } else { 2 }]);
+        return send_message_line(stream, code, text, &values[..if step.gone || step.want.is_none() { 3 } else { 2 }]);
     }
     let mut range = format!("#{want}");
     if !preview {
@@ -295,7 +421,7 @@ fn remove_file(
     if is_foreign(asker.prog) {
         send_guarded_delete(stream, "sync", &local, &kind, !clobber)?;
         send(stream, &took_ack(asker.client, &depot, &local, had.unwrap_or(0), "delete"))?;
-        flight.sent.push_back((depot, local, 0));
+        flight.sent.push_back((depot, local, 0, None));
         return Ok(());
     }
     let base = had.unwrap_or(0);
@@ -305,7 +431,8 @@ fn remove_file(
     let stale = record.revisions.iter().any(|rev| deleted(rev.rev, &rev.action))
         || deleted(record.head_rev, &record.head_action);
     let rev = had.or(want).unwrap_or(1);
-    let gone = SyncDelete { depot, rev, digest, kind, force: clobber, stale, asked: false, quiet };
+    let held = state.read_ok().have.get(&have_key(asker.client, &depot)).cloned();
+    let gone = SyncDelete { held, depot, rev, digest, kind, force: clobber, stale, asked: false, quiet };
     flight.deletes.insert(local, gone);
     Ok(())
 }
@@ -339,7 +466,7 @@ fn send_file(
     clobber: bool,
     flight: &mut Flight,
 ) -> std::io::Result<bool> {
-    let Step { depot, local, record, want, had, .. } = step;
+    let Step { depot, local, record, want, had, over, .. } = step;
     let want = want.unwrap_or(record.head_rev);
     let stored = record.revisions.iter().find(|rev| rev.rev == want).cloned();
     let revision = stored.unwrap_or_else(|| record.head_revision());
@@ -364,7 +491,14 @@ fn send_file(
         .put("handle", "sync")
         .put("func", "client-OpenFile");
     if !clobber {
-        let had = synced_digest(state, asker.root, &record, &depot, had.unwrap_or(0), asker.charset);
+        let other = over.as_ref().and_then(|(old, rev)| {
+            let record = state.read_ok().files.get(old)?.without_content();
+            Some((record, old.as_str(), *rev))
+        });
+        let had = match &other {
+            Some((record, old, rev)) => synced_digest(state, asker.root, record, old, *rev, asker.charset),
+            None => synced_digest(state, asker.root, &record, &depot, had.unwrap_or(0), asker.charset),
+        };
         open.put("haveDigest", had);
         guard_local_copy(&mut open, asker.prog);
     }
@@ -382,7 +516,85 @@ fn send_file(
         asker.charset,
     )?;
     send(stream, &took_ack(asker.client, &depot, &local, want, &revision.action))?;
-    flight.sent.push_back((depot, local, want));
+    flight.sent.push_back((depot, local, want, over.map(|(old, _)| old)));
     *flight.pending += 1;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `sync` would do in a workspace at `/w` whose view is now `rules`.
+    fn planned(st: &State, rules: &[(&str, &str)]) -> Vec<(String, String, &'static str)> {
+        let rule = |(depot, client): &(&str, &str)| ViewRule { depot: depot.to_string(), client: client.to_string() };
+        VIEW_CTX.with(|view| {
+            *view.borrow_mut() = ViewCtx {
+                client: "c".into(),
+                root: "/w".into(),
+                rules: rules.iter().map(rule).collect(),
+                ..Default::default()
+            }
+        });
+        let asker =
+            Asker { client: "c", user: "u", cwd: "/w", prog: "", root: "", charset: Charset::Utf8, resume: false };
+        let pick = Pick::parse(st, "c", "/w", "").ok().unwrap();
+        let steps = plan(st, &pick, &asker, false, &HashMap::new(), &mut None, &mut Vec::new()).ok().unwrap();
+        let verb = |step: &Step| match step {
+            Step { forget: true, .. } => "forget",
+            Step { open: Some(_), .. } => "open",
+            Step { gone: true, .. } => "delete",
+            Step { over: Some(_), .. } => "replace",
+            _ => "add",
+        };
+        let mut all: Vec<_> = steps.iter().map(|step| (step.depot.clone(), step.local.clone(), verb(step))).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn files_follow_a_changed_view() {
+        let mut st = default_state();
+        for depot in ["//s/a/one", "//s/a/two", "//s/a/open", "//s/b/one", "//s/b/open", "//s/b/new"] {
+            let file = FileRecord { head_rev: 1, head_action: "add".into(), ..Default::default() };
+            st.files.insert(depot.into(), file);
+            if let Some(name) = depot.strip_prefix("//s/a/") {
+                st.have.insert(have_key("c", depot), format!("/w/{name}"));
+                st.have_rev.insert(have_key("c", depot), 1);
+            }
+        }
+        let open = OpenedFile {
+            client: "c".into(),
+            depot_file: "//s/a/open".into(),
+            local_file: "/w/open".into(),
+            action: "edit".into(),
+            ..Default::default()
+        };
+        st.opened.insert(open_key("c", "/w/open"), open);
+        let rows = |rows: &[(&str, &str, &'static str)]| -> Vec<_> {
+            rows.iter().map(|(depot, local, verb)| (depot.to_string(), local.to_string(), *verb)).collect()
+        };
+
+        assert_eq!(planned(&st, &[("//s/a/...", "//c/...")]), rows(&[]));
+        // One file takes the place of another, and an open one is not touched.
+        let other = rows(&[
+            ("//s/a/open", "/w/open", "open"),
+            ("//s/a/two", "/w/two", "delete"),
+            ("//s/b/new", "/w/new", "add"),
+            ("//s/b/one", "/w/one", "replace"),
+        ]);
+        assert_eq!(planned(&st, &[("//s/b/...", "//c/...")]), other);
+        // The same file under another name.
+        let moved = rows(&[
+            ("//s/a/one", "/w/m/one", "add"),
+            ("//s/a/one", "/w/one", "delete"),
+            ("//s/a/two", "/w/m/two", "add"),
+            ("//s/a/two", "/w/two", "delete"),
+        ]);
+        assert_eq!(planned(&st, &[("//s/a/...", "//c/m/...")]), moved);
+        // Another file is at the old place already: only the note goes.
+        st.have.insert(have_key("c", "//s/b/one"), "/w/one".into());
+        st.have_rev.insert(have_key("c", "//s/b/one"), 1);
+        assert!(planned(&st, &[("//s/b/...", "//c/...")]).contains(&("//s/a/one".into(), "/w/one".into(), "forget")));
+    }
 }

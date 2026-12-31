@@ -1,0 +1,53 @@
+Fork #155: workspace forms and switching streams
+Date: 2026-12-31
+Linux x86_64
+Reference server and client 2026.2, build 3151160, observed from outside only.
+
+Before, on our server:
+
+- saving a workspace form under another name overwrote the workspace the
+  connection used, instead of making the named one;
+- names the reference server refuses, such as "a/b" or "12", were accepted;
+- "client -s -S", which moves a workspace to another stream, was missing;
+- after a change of stream or view, "sync" said up-to-date and left the files of
+  the old view on disk and in the "have" list.
+
+Now:
+
+- a form is saved under the name in it. The name, Root, Stream and owner are
+  checked, and the stream decides the view that is shown;
+- "client -s [-f] -S stream" and "-t template" switch a workspace, and
+  "client -o" takes -S and -t for a new one. Open files stop a switch, and -f
+  overrides that;
+- "sync" makes the folder follow the view: files of the old view go, a file with
+  the same local name is replaced, and one that moved is fetched at its new
+  place. Open files stay. Files with local changes stay unless -f is given;
+- "revert" finds a file by its local name when it was opened before the switch;
+- "streams -m N" limits the list.
+
+Checked with our client on our server, and with the reference client on both
+servers: switching with a file open, with a locally changed file, back again,
+two files that swap names, and a view that moves files. Three new unit tests.
+A sync with nothing to do takes about 20 ms with 10,000 files.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1803 passed, 2 ignored. Server 905, client 330, egui 568. GPUI 49
+more. parity-server 320 of 355 matched, 35 known differences; parity-client
+69/69; parity-authz 70/70; parity 42/42.
+
+Still different or open:
+
+- saving an unchanged form says "saved", not "not changed", and fields keep the
+  order in which they were typed;
+- "a#b" as a name is refused; the reference server reads # as a comment there;
+- only the owner or a super user may change a workspace. The reference server
+  is looser by default. This is deliberate;
+- when only the Root changes, "have" still shows the old folder until files are
+  fetched again;
+- "fstat" and "edit" of a file outside the present view differ;
+- integrating into a stream that the workspace does not show is allowed here and
+  refused by the reference server;
+- "streams" with -F, -T or -u, and "merge" and "copy" with -S, are not
+  supported.
+
+Not tried: switching in the native window, Windows by hand, macOS.
