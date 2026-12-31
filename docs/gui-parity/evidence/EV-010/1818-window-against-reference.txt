@@ -1,0 +1,40 @@
+EV-010 1818 — Fork #132 at dfe297d
+
+The native window's actions, run by a small program that calls the same client
+functions, against the reference server, version 2026.2, and this server.
+Before is 4644ed2.
+
+Unshelving a text or binary file         before              now
+  this server, client since #126         invalid gzip header opened, right content
+  old server, new client                 invalid gzip header opened, right content
+  new server, old client                                     opened, right content
+The server labelled the plain body of a shelved file as packed, which clients
+ignored until #126. The shelf was never damaged. Clients now ignore that label
+when a file type comes with it, as only this server sends one: none of 104
+bodies the reference server sent had it, 10 of them packed.
+
+Window with the reference server         before              now
+  open file to be resolved               not marked          marked
+  unshelve over an open file             "unshelved"         also "to be resolved"
+  create a changelist                    took all files of   empty
+                                         the default one
+  replace a shelf                        refused             replaced
+  delete a changelist that has files     refused, shown as   refused
+                                         done (both servers)
+  add a file that is open; resolve one
+  that is settled                        "gave no answer"    the server's reason
+Workspaces, folders, files, history, comparing, edit, delete, revert, sync, add,
+rename, shelve, resolve and submit otherwise behaved the same on both.
+
+Telling which files are to be resolved costs one more request when files are
+open and none is marked, and a second one when there are any.
+
+Gate at dfe297d: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1788 passed, 2 ignored. Server 894, client 328, egui
+566. cargo build --release --locked --workspace passed. Six GPUI tests failed
+there, as their scripted server did not expect the new request and one expected
+the old shelve arguments. With those tests adapted in 32614ad, which changes no
+other code: 45 passed.
+
+Not tried: the windows by hand against the reference server, streams, TLS,
+proxies, Windows and macOS.

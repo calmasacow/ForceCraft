@@ -5037,3 +5037,4 @@ ships in both 17-entry release archives.
 | [`1815-reference-server.txt`](1815-reference-server.txt) | fork #126 | `fcc` works against a real reference server: login, daily work, binary files, merging, shelving, moves, reconcile. |
 | [`1816-protected-opens.txt`](1816-protected-opens.txt) | fork #128 | `delete` no longer drops an edit; `edit`, `revert` and `fstat` use the revision the workspace has. |
 | [`1817-changed-files-kept.txt`](1817-changed-files-kept.txt) | fork #130 | `fcc` keeps changed files on `sync` and `delete`, makes submitted files read-only and edits the submit form; `have` honours its operands. |
+| [`1818-window-against-reference.txt`](1818-window-against-reference.txt) | fork #132 | The native window's actions work with the reference server; `unshelve` works again. |
