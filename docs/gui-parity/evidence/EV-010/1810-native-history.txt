@@ -1,0 +1,32 @@
+EV-010 1810 — Fork #116 at 059703d
+
+The native window shows the revisions of a file. Release build on a private
+display, driven by keyboard against a live local server. a had two revisions and
+was moved to b, which got one more; b is open for edit; n was never submitted.
+
+chosen           step          result
+b in the files   History       #2 edit, #1 move/add, with changelist, date, user,
+                               workspace and first line of the description
+b#1              Enter         its text, two lines
+                 Escape        the files again, b chosen
+a in the files   History       #3 move/delete, #2 edit, #1 add; "it's 'two' (text)"
+                               is shown whole
+a#3              Enter         refused: deleted, so it has no text
+b, open          History       the same two revisions
+n, open          History       "no such file(s)"; the open files stay
+
+fcc filelog gave the same revisions. While a history is shown the file actions
+are hidden, since they mean the newest revision. Tests cover these steps, a server
+that sends more than was asked for, and control characters in a description.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1760 passed, 2 ignored. Server 883, client 311, egui 566.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 43 passed.
+
+Limits: the newest 5000 revisions. The history stops at a move; fcc filelog does
+too. The server gives the file type of the newest revision for all of them, so
+none is shown. Names with # @ * or ... are left for fcc. Descriptions show their
+first line. No differences between revisions yet.
+
+Not tried: a mouse, the reference client and server, replicas, the reference
+parity suites, macOS, a Windows window, screen readers.

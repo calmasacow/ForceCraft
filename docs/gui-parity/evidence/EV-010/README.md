@@ -5029,3 +5029,4 @@ ships in both 17-entry release archives.
 | [`1807-move-by-depot-path.txt`](1807-move-by-depot-path.txt) | fork #106 | `where` answers from the view, with or without a file; `fcc move` with depot or client paths renames the workspace file. |
 | [`1808-native-add-folder.txt`](1808-native-add-folder.txt) | fork #110 | The native window opens the new files of a whole folder for add and counts what it leaves out. |
 | [`1809-scan-scope.txt`](1809-scan-scope.txt) | fork #111 | `reconcile`, `status` and `clean` keep to the paths and options they are given; open files keep their changelist. |
+| [`1810-native-history.txt`](1810-native-history.txt) | fork #116 | The native window shows the revisions of a file and the text of each. |
