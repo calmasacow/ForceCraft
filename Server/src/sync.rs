@@ -196,6 +196,12 @@ fn settle_places(
     steps.retain(|step| !(step.gone && replaced.contains(&step.depot)));
 }
 
+/// What is sent for `step`, in bytes.
+fn size_of(step: &Step) -> u64 {
+    let sent = step.record.revisions.iter().find(|rev| Some(rev.rev) == step.want && !step.gone);
+    sent.map_or(0, |rev| stored_size_digest(&rev.content, rev.content_size, &rev.content_digest).0)
+}
+
 pub(super) fn sync(
     stream: &mut (impl Read + Write),
     deferred: &mut Vec<Message>,
@@ -261,6 +267,13 @@ pub(super) fn sync(
         }
         steps.truncate(left);
         left -= steps.len();
+        // The first record tells how much is coming.
+        let moving = || steps.iter().filter(|step| !step.forget && step.open.is_none());
+        let mut totals = tagged::on().then(|| {
+            let newest = moving().filter(|step| !step.gone).flat_map(|step| step.record.revisions.iter().filter(|rev| Some(rev.rev) == step.want));
+            let newest = newest.map(|rev| rev.change).max().unwrap_or(0);
+            [moving().map(size_of).sum::<u64>(), moving().count() as u64, newest as u64].map(|number| number.to_string())
+        });
         for step in steps {
             let have = have_key(asker.client, &step.depot);
             if step.forget {
@@ -288,7 +301,24 @@ pub(super) fn sync(
                     true => ("haveRev", format!("%depotFile%%haveRev% - {verb} %localPath%")),
                     false => ("depotRev", format!("%depotFile%%depotRev% - {verb} %localPath%")),
                 };
-                let values = [("depotFile", step.depot.as_str()), (name, &shown), ("localPath", &step.local)];
+                let action = match (step.gone, step.over.is_some(), verb) {
+                    (true, ..) => "deleted",
+                    (_, true, _) => "replaced",
+                    (_, _, "added as") => "added",
+                    (_, _, "updating") => "updated",
+                    _ => "refreshed",
+                };
+                let [bytes, count, newest] = totals.take().unwrap_or_default();
+                let values = [
+                    ("depotFile", step.depot.as_str()),
+                    (name, &shown),
+                    ("localPath", &step.local),
+                    ("+action", action),
+                    ("+fileSize", &size_of(&step).to_string()),
+                    ("+totalFileSize", &bytes),
+                    ("+totalFileCount", &count),
+                    ("+change", &newest),
+                ];
                 send_message_line(stream, code, &text, &values)?;
             }
             if preview {

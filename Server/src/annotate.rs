@@ -186,31 +186,67 @@ fn file(
     user: &str,
     asked: &Asked,
     steps: Vec<Step>,
-) -> Result<String, String> {
+) -> Result<(Vec<Line>, HashMap<u32, (String, String, i64)>), String> {
     let steps = if asked.follow { follow(state, root, user, steps) } else { steps };
     let by_change = asked.changes || asked.follow;
     let mut lines = Vec::new();
-    let mut authors: HashMap<u32, String> = HashMap::new();
+    let mut authors: HashMap<u32, (String, String, i64)> = HashMap::new();
     for step in &steps {
         let number = if by_change { step.change } else { step.rev };
         if asked.users {
             let st = state.read_ok();
-            let author = st.changes.get(&step.change).map(|c| format!("{} {} ", c.user, fmt_date(c.time)));
+            let author = st.changes.get(&step.change).map(|c| (c.user.clone(), c.client.clone(), c.time));
             authors.insert(number, author.unwrap_or_default());
         }
         lines = advance(lines, &text(state, root, step)?, number, asked.ignore);
     }
+    lines.retain(|line| asked.all || !line.gone);
+    Ok((lines, authors))
+}
+
+fn plain(asked: &Asked, lines: &[Line], authors: &HashMap<u32, (String, String, i64)>) -> String {
     let mut out = String::new();
-    for line in lines.iter().filter(|line| asked.all || !line.gone) {
+    for line in lines {
         out.push_str(&line.first.to_string());
         if asked.all {
             out.push_str(&format!("-{}", line.last));
         }
         out.push_str(": ");
-        out.push_str(authors.get(&line.first).map_or("", String::as_str));
+        if let Some((user, _, time)) = authors.get(&line.first).filter(|author| !author.0.is_empty()) {
+            out.push_str(&format!("{user} {} ", fmt_date(*time)));
+        }
         out.push_str(&line.text);
     }
-    Ok(out)
+    out
+}
+
+/// One record a line for clients that ask for fields.
+fn records(
+    stream: &mut impl Write,
+    lines: &[Line],
+    authors: &HashMap<u32, (String, String, i64)>,
+    charset: Charset,
+) -> std::io::Result<()> {
+    for line in lines {
+        let mut m = Message::new();
+        m.put("upper", line.last.to_string()).put("lower", line.first.to_string());
+        if let Some((user, client, time)) = authors.get(&line.first) {
+            m.put("user", user.as_str()).put("time", fmt_date_time(*time)).put("client", client.as_str());
+        }
+        let data = match charset.is_utf8() {
+            true => line.text.clone().into_bytes(),
+            false => match charset.encode_utf8(line.text.as_bytes()) {
+                Ok(data) => data,
+                Err(error) => {
+                    let reason = error.to_string();
+                    return send_message_line(stream, "822220069", "%message%", &[("message", &reason)]);
+                }
+            },
+        };
+        m.put("data", data).put("func", "client-FstatInfo");
+        send(stream, &m)?;
+    }
+    Ok(())
 }
 
 /// Answers `annotate`.
@@ -271,6 +307,7 @@ pub(super) fn answer(
                     ("action", action.to_string()),
                     ("change", format!("change {change}")),
                     ("type", file.head_type.clone()),
+                    ("+time", file.revisions.iter().find(|known| known.rev == rev).map_or(0, |known| known.time).to_string()),
                 ];
                 revs.retain(|(_, action, _)| !deletes_file(action));
                 let step = |(rev, _, change)| Step { depot: depot.clone(), rev, change };
@@ -292,7 +329,12 @@ pub(super) fn answer(
                 send_message_line(stream, "268442731", "(... files differ ...)", &[])?;
                 continue;
             }
-            let text = file(state, root, user, &asked, steps);
+            let found = file(state, root, user, &asked, steps);
+            if let (true, Ok((lines, authors))) = (tagged::on(), &found) {
+                records(stream, lines, authors, charset)?;
+                continue;
+            }
+            let text = found.map(|(lines, authors)| plain(&asked, &lines, &authors));
             let encoded = text.and_then(|text| match charset.is_utf8() {
                 true => Ok((text, Vec::new())),
                 false => charset.encode_utf8(text.as_bytes()).map(|bytes| (text, bytes)).map_err(|e| e.to_string()),

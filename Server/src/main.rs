@@ -50,6 +50,7 @@ mod pick;
 mod spec_help;
 mod store;
 mod sync;
+mod tagged;
 mod undo;
 
 const SERVER_VERSION: &str = concat!("ForceCraft/LINUX26X86_64/", env!("CARGO_PKG_VERSION"));
@@ -15856,6 +15857,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let allow_initial_password = peer_loopback
         && (env_flag("FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP")
             || env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO"));
+    tagged::start();
     let mut auth_ok = false;
     let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
@@ -16135,6 +16137,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
         }
         FOREIGN.set(is_foreign(&prog));
+        tagged::heard(&msg);
 
         // A client name is not an identity. Refuse to operate on a workspace
         // owned by another user unless this connection is super.
@@ -18002,6 +18005,39 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-groups" => {
                 let member = last_nonflag_arg(&msg);
                 let records = { state.read_ok().groups.clone() };
+                if tagged::on() {
+                    let mut rows = std::collections::BTreeMap::new();
+                    for g in records.values() {
+                        for (at, names) in [&g.subgroups, &g.owners, &g.users].into_iter().enumerate() {
+                            for name in names.iter().filter(|name| member.as_ref().is_none_or(|member| member == *name)) {
+                                rows.entry((g.name.clone(), name.clone())).or_insert((g, [false; 3])).1[at] = true;
+                            }
+                        }
+                    }
+                    for ((group, name), (g, is)) in rows {
+                        let is = is.map(|is| if is { "1" } else { "0" });
+                        let most = if g.max_results.parse::<u64>().is_ok() { g.max_results.as_str() } else { "0" };
+                        let fields = [
+                            ("user", name.as_str()),
+                            ("group", &group),
+                            ("description", &g.description),
+                            ("isSubGroup", is[0]),
+                            ("isOwner", is[1]),
+                            ("isUser", is[2]),
+                            ("maxResults", most),
+                            ("maxScanRows", "0"),
+                            ("maxLockTime", "0"),
+                            ("maxOpenFiles", "0"),
+                            ("maxMemory", "0"),
+                            ("timeout", "43200"),
+                            ("idleTimeout", "0"),
+                            ("passTimeout", "0"),
+                        ];
+                        tagged::record(&mut stream, &fields)?;
+                    }
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let mut groups: Vec<String> = records
                     .into_iter()
                     .filter(|(_, g)| match &member {
@@ -18040,7 +18076,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .collect();
                 let name = positional.first().cloned().unwrap_or_default();
                 let value = positional.get(1).cloned();
-                send_counter(&mut stream, state, &user, &name, value.as_deref())?;
+                let delete = args.contains(&b"-d".as_slice());
+                send_counter(&mut stream, state, &user, &name, value.as_deref(), delete)?;
             }
 
             "user-dirs" => {
@@ -18192,6 +18229,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 specs.sort_by(|a, b| a.name.cmp(&b.name));
                 labels::filter(&mut specs, &args);
                 for l in specs {
+                    if tagged::on() {
+                        let time = l.time.to_string();
+                        let fields = [
+                            ("label", l.name.as_str()),
+                            ("Update", &time),
+                            ("Access", &time),
+                            ("Owner", &l.owner),
+                            ("Options", &l.options),
+                            ("Description", &l.description),
+                        ];
+                        tagged::record(&mut stream, &fields)?;
+                        continue;
+                    }
                     let desc = if l.description.is_empty() {
                         String::new()
                     } else {
@@ -18378,6 +18428,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut branches = branches;
                 branches.sort_by(|a, b| a.name.cmp(&b.name));
                 for b in branches {
+                    if tagged::on() {
+                        let time = b.time.to_string();
+                        let fields = [
+                            ("branch", b.name.as_str()),
+                            ("Update", &time),
+                            ("Access", &time),
+                            ("Owner", &b.owner),
+                            ("Options", &b.options),
+                            ("Description", &b.description),
+                        ];
+                        tagged::record(&mut stream, &fields)?;
+                        continue;
+                    }
                     let desc = if b.description.is_empty() {
                         String::new()
                     } else {
@@ -18498,6 +18561,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 };
                 for j in jobs {
+                    if tagged::on() {
+                        let start = jobs::start_of(&j.description);
+                        let text = if long { j.description.as_str() } else { start.trim_end() };
+                        let fields = [
+                            ("Job", j.name.as_str()),
+                            ("Status", &j.status),
+                            ("User", &j.user),
+                            ("Date", &fmt_date_time(j.time)),
+                            ("Description", text),
+                        ];
+                        tagged::record(&mut stream, &fields)?;
+                        continue;
+                    }
                     let desc = if j.description.is_empty() {
                         String::new()
                     } else if long {
@@ -18607,7 +18683,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 let table = stored;
-                for line in table.lines() {
+                for (line, number) in table.lines().zip(1..) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 5 {
                         let perm = parts[0];
@@ -18626,6 +18702,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ("ipaddr", ip),
                                 ("mapFlag", ""),
                                 ("depotFile", path),
+                                ("+line", &number.to_string()),
+                                ("+isgroup", if isgroup == "group" { "1" } else { "" }),
+                                ("+unmap", if path.starts_with('-') { "1" } else { "" }),
+                                ("+path", path.trim_start_matches('-')),
                             ],
                         )?;
                     }
@@ -19048,7 +19128,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &mut stream,
                         "318773544",
                         "%depotFile%%workRev% - opened for %action%",
-                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", "add")],
+                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", "add"), ("+type", &filetype)],
                     )?;
                     if preview {
                         continue;
@@ -19328,7 +19408,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &mut stream,
                     code,
                     text,
-                    &[("depotFile", &depot), ("workRev", &format!("#{held}")), ("action", action)],
+                    &[
+                        ("depotFile", &depot),
+                        ("workRev", &format!("#{held}")),
+                        ("action", action),
+                        ("+type", &effective_type),
+                    ],
                 )?;
                 if had.is_none() && action == "edit" && held < head_rev {
                     let missing = if held + 1 < head_rev {
@@ -19943,6 +20028,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ("depotFile", &gone.depot),
                                 ("haveRev", &format!("#{}", gone.rev)),
                                 ("localPath", &path),
+                                ("+action", "deleted"),
                             ],
                         )?;
                     }
@@ -20203,7 +20289,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &mut stream,
                             "318773589",
                             "%depotFile%%haveRev% - deleted as %localPath%",
-                            &[("depotFile", &depot), ("haveRev", "#none"), ("localPath", path)],
+                            &[("depotFile", &depot), ("haveRev", "#none"), ("localPath", path), ("+action", "deleted")],
                         )?;
                         plan.push(depot);
                         if !scan.preview {
@@ -20272,6 +20358,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let named: Vec<String> = plan.iter().map(|(depot, ..)| depot.clone()).collect();
                 for (depot, local, rev, action) in plan {
                     let work_rev = format!("#{rev}");
+                    // The type of a new file is known when its text arrives.
+                    let kind = state.read_ok().files.get(&depot).filter(|_| action != "add").map(|rec| rec.head_type.clone());
+                    let kind = kind.unwrap_or_default();
                     if scan.preview {
                         send_message_line(
                             &mut stream,
@@ -20282,6 +20371,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ("action", action),
                                 ("depotFile", &depot),
                                 ("workRev", &work_rev),
+                                ("+type", &kind),
                             ],
                         )?;
                         continue;
@@ -20310,7 +20400,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &mut stream,
                         "318773544",
                         "%depotFile%%workRev% - opened for %action%",
-                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", action)],
+                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", action), ("+type", &kind)],
                     )?;
                     let mut st = state.write_ok();
                     let key = open_key(&client, &local);
@@ -20427,6 +20517,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if records.is_empty() {
                         let arg = last_nonflag_arg(&msg).unwrap_or_default();
                         send_message_line(&mut stream, "554768771", "[%argc% - no|No] file(s) to resolve.", &[("argc", &arg)])?;
+                    } else if tagged::on() {
+                        let records = {
+                            let st = state.read_ok();
+                            let records = resolve_records_for(&st, &client, Some(false), &patterns, &cwd);
+                            records.into_iter().map(|rec| (resolve_range(&st, &rec), rec)).collect::<Vec<_>>()
+                        };
+                        for (range, rec) in records {
+                            let (before, last) = tagged::ends(&range);
+                            let fields = [
+                                ("clientFile", rec.local.as_str()),
+                                ("fromFile", if rec.source_depot.is_empty() { &rec.depot } else { &rec.source_depot }),
+                                ("startFromRev", &before),
+                                ("endFromRev", &last),
+                                ("resolveType", if rec.kind.is_empty() { "content" } else { &rec.kind }),
+                            ];
+                            tagged::record(&mut stream, &fields)?;
+                        }
                     } else {
                         for line in records.concat() {
                             send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
@@ -21003,12 +21110,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut files = Vec::new();
                 let mut file_types = HashMap::new();
                 for of in &opened {
-                    send_message_line(
-                        &mut stream,
-                        "318773583",
-                        "%action% %depotFile%%depotRev%",
-                        &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", "#1")],
-                    )?;
+                    let held = state.read_ok().have_rev.get(&have_key(&client, &of.depot_file)).copied();
+                    let rev = format!("#{}", held.filter(|rev| *rev > 0).unwrap_or(1));
+                    let fields = [
+                        ("+change", if files.is_empty() { n.to_string() } else { String::new() }),
+                        ("action", of.action.clone()),
+                        ("depotFile", of.depot_file.clone()),
+                        ("depotRev", rev),
+                    ];
+                    let fields = fields.each_ref().map(|(name, value)| (*name, value.as_str()));
+                    send_message_line(&mut stream, "318773583", "%action% %depotFile%%depotRev%", &fields)?;
                     if deletes_file(&of.action) {
                         send_deleted_file_ack(&mut stream, "shelve")?;
                         files.push((of.depot_file.clone(), of.local_file.clone()));
@@ -21302,7 +21413,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                             if deletes_file(&f.action) {
                                 open_unshelved(&mut state.write_ok(), file, f.base_rev);
-                                send_message_line(&mut stream, "318773759", "%message%", &[("message", &said)])?;
+                                tell_unshelved(&mut stream, &said)?;
                                 continue;
                             }
                             let binary = wire_binary_type(&kind);
@@ -21529,11 +21640,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     let new_change = change_arg.unwrap_or(of.change);
                     if new_change == of.change && type_arg.is_empty() {
+                        let held = state.read_ok().have_rev.get(&have_key(&client, &depot)).copied();
+                        let work = format!("#{}", held.filter(|rev| *rev > 0).unwrap_or(1));
                         send_message_line(
                             &mut stream,
                             "352328003",
                             "%depotFile%%workRev% - nothing changed[; user %user%][; type %type%][; %change%]",
-                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", ""), ("change", "")],
+                            &[("depotFile", &depot), ("workRev", &work), ("user", ""), ("type", ""), ("change", "")],
                         )?;
                     } else {
                         if !type_arg.is_empty() {
@@ -21761,7 +21874,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &mut stream,
                         "335550683",
                         "==== %depotFile%%depotRev% - %localPath% ====[ (%type%)]",
-                        &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &path), ("type", "")],
+                        &[
+                            ("depotFile", &depot),
+                            ("depotRev", &rev),
+                            ("localPath", &path),
+                            ("type", ""),
+                            ("+type", &rec.head_type),
+                        ],
                     )?;
                 }
                 let binary = wire_binary_type(&rec.head_type);
@@ -21890,7 +22009,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         ],
                     )?;
                 }
-                if equal {
+                if equal || tagged::on() {
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -22210,7 +22329,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let sent = unshelving.pop_front();
                 if let Some((file, base, said)) = sent.filter(|_| msg.func() == Some("dm-UnshelveFile")) {
                     open_unshelved(&mut state.write_ok(), file, base);
-                    send_message_line(&mut stream, "318773759", "%message%", &[("message", &said)])?;
+                    tell_unshelved(&mut stream, &said)?;
                 }
                 if unshelving.is_empty() {
                     send_release(&mut stream)?;
@@ -22236,6 +22355,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     ("user", &fix.user),
                                     ("client", &fix.client),
                                     ("status", &fix.status),
+                                    ("+time", &fix.time.to_string()),
                                 ],
                             )?;
                         }
@@ -23319,6 +23439,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_message_line(&mut stream, "554768769", "[%argc% - no|No] file(s) resolved.", &[("argc", &arg)])?;
                 } else {
                     for rec in records {
+                        if tagged::on() {
+                            let place = VIEW_CTX.with(|view| view.borrow().depot_to_client(&rec.depot)).unwrap_or_default();
+                            for took in rec.credits() {
+                                let (before, last) = tagged::ends(&integrate::span(took.file_start, took.file_end));
+                                let fields = [
+                                    ("path", rec.local.as_str()),
+                                    ("toFile", &place),
+                                    ("fromFile", &took.file),
+                                    ("startToRev", "#none"),
+                                    ("endToRev", "#none"),
+                                    ("startFromRev", &format!("#{before}")),
+                                    ("endFromRev", &format!("#{last}")),
+                                    ("how", &took.text()),
+                                    ("resolveType", if rec.kind.is_empty() { "content" } else { &rec.kind }),
+                                ];
+                                tagged::record(&mut stream, &fields)?;
+                            }
+                            continue;
+                        }
                         // `p4 resolved` prints the local path, action and the
                         // accepted source revision.
                         let mut lines = vec![format_resolved_line(&rec)];
@@ -23386,8 +23525,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_message_line(&mut stream, "285220466", "Key %counterName% deleted.", &[("counterName", name)])?;
                 } else if positional.len() >= 2 {
                     let value = positional[1].clone();
-                    state.write_ok().keys.insert(name.clone(), value);
-                    send_message_line(&mut stream, "285220467", "Key %counterName% set.", &[("counterName", name)])?;
+                    state.write_ok().keys.insert(name.clone(), value.clone());
+                    let fields = [("counterName", name.as_str()), ("+value", &value)];
+                    send_message_line(&mut stream, "285220467", "Key %counterName% set.", &fields)?;
                 } else {
                     let allowed = {
                         let st = state.read_ok();
@@ -23399,7 +23539,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                     let value = { state.read_ok().keys.get(name).cloned().unwrap_or_default() };
-                    send_message_line(&mut stream, "285219942", "%counterValue%", &[("counterValue", &value)])?;
+                    send_message_line(&mut stream, "285219942", "%counterValue%", &[("+key", name), ("counterValue", &value)])?;
                 }
                 send_release(&mut stream)?;
             }
@@ -23420,6 +23560,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 keys.sort();
                 for (k, v) in keys {
+                    if tagged::on() {
+                        tagged::record(&mut stream, &[("key", &k), ("value", &v)])?;
+                        continue;
+                    }
                     send_message_line(&mut stream, "301996240", "%counterName% = %counterValue%", &[("counterName", &k), ("counterValue", &v)])?;
                 }
                 send_release(&mut stream)?;
@@ -27000,6 +27144,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     // user, a date or a default option set.
                     let owner = s.owner.as_str();
                     let options = s.options.as_str();
+                    if tagged::on() {
+                        let time = s.time.to_string();
+                        let fields = [
+                            ("Stream", s.name.as_str()),
+                            ("Update", &time),
+                            ("Access", &time),
+                            ("Owner", owner),
+                            ("Name", &title),
+                            ("Parent", &parent),
+                            ("Type", if s.kind.is_empty() { "mainline" } else { &s.kind }),
+                            ("desc", &s.description),
+                            ("Options", options),
+                            ("baseParent", &parent),
+                        ];
+                        tagged::record(&mut stream, &fields)?;
+                        continue;
+                    }
                     let update = if s.time > 0 { fmt_date(s.time) } else { String::new() };
                     let fmt = if with_meta {
                         "Stream %stream% %type% %parent% '%title%'[ %status%] owner=%owner% date=%updateDate% options=%options%"
@@ -28151,7 +28312,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &mut stream,
                     "285219965",
                     "Locking %unlockedCount% files ...",
-                    &[("unlockedCount", &opened.len().to_string())],
+                    &[("unlockedCount", &opened.len().to_string()), ("+change", &change.to_string())],
                 )?;
                 let submitted_files: Vec<String> = opened.iter().map(|o| o.depot_file.clone()).collect();
                 let trigger_result = run_triggers(state, change, &user, &client, &submitted_files, "change-submit")
@@ -29138,6 +29299,30 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let root = spec_field(spec, "Root").unwrap_or_default();
                     let desc = one_line(&spec_field(spec, "Description").unwrap_or_default());
                     let client_host = spec_field(spec, "Host").unwrap_or_default();
+                    if tagged::on() {
+                        let field = |name: &str| spec_field(spec, name).unwrap_or_default();
+                        let time = |name: &str| spec_time(&field(name)).to_string();
+                        let fields = [
+                            ("client", name.clone()),
+                            ("Update", time("Update")),
+                            ("Access", time("Access")),
+                            ("Owner", owner),
+                            ("Options", field("Options")),
+                            ("SubmitOptions", field("SubmitOptions")),
+                            ("LineEnd", field("LineEnd")),
+                            ("Root", root),
+                            ("Host", client_host),
+                            ("Type", field("Type")),
+                            ("Stream", field("Stream")),
+                            ("Description", field("Description")),
+                        ];
+                        let known = |(name, value): &&(&str, String)| !value.is_empty() || !matches!(*name, "Type" | "Stream");
+                        let fields: Vec<_> =
+                            fields.iter().filter(known).map(|(name, value)| (*name, value.as_str())).collect();
+                        tagged::record(&mut stream, &fields)?;
+                        shown += 1;
+                        continue;
+                    }
                     let format = if with_host {
                         "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%' host=%clientHost%"
                     } else {
@@ -29670,6 +29855,11 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
 }
 
 fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
+    let instead = tagged::instead(msg);
+    let msg = instead.as_ref().unwrap_or(msg);
+    if msg.fields.is_empty() {
+        return Ok(());
+    }
     let size = msg
         .fields
         .iter()
@@ -29946,7 +30136,8 @@ fn send_reconcile_adds(
     send(stream, &fl)
 }
 
-/// Emit one `client-Message` record (a single server→client info line).
+/// Emit one `client-Message` record (a single server→client info line). Values
+/// whose name starts with `+` are only for structured answers.
 fn send_message_line(
     stream: &mut impl Write,
     code: &str,
@@ -29955,7 +30146,7 @@ fn send_message_line(
 ) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("code0", code).put("fmt0", fmt);
-    for (k, v) in subs {
+    for (k, v) in subs.iter().filter(|(k, _)| tagged::on() || !k.starts_with('+')) {
         m.put(*k, *v);
     }
     m.put("func", "client-Message");
@@ -30437,6 +30628,30 @@ fn send_info(
     let (date, _) = utc_now();
     let uptime = format_uptime(started.elapsed().as_secs());
 
+    if tagged::on() {
+        let mut fields = vec![("userName", user), ("clientName", if client_known { client } else { "*unknown*" })];
+        if client_known {
+            fields.push(("clientRoot", client_root));
+        }
+        let (now, version) = (format!("{date} +0000 GMT"), format!("{SERVER_VERSION} ({SERVER_VERSION_DATE})"));
+        fields.extend([
+            ("clientCwd", cwd),
+            ("clientHost", host),
+            ("peerAddress", &peer_str),
+            ("clientAddress", &client_ip),
+            ("serverAddress", &server_str),
+            ("serverRoot", root),
+            ("serverDate", &now),
+            ("tzoffset", "0"),
+            ("serverUptime", &uptime),
+            ("serverVersion", &version),
+            ("serverServices", "standard"),
+            ("serverLicense", "none"),
+            ("caseHandling", case_handling),
+        ]);
+        tagged::record(stream, &fields)?;
+        return send_release(stream);
+    }
     send_message_line(stream, "285219949", "User name: %user%", &[("user", user)])?;
     send_message_line(stream, "285219951", "Client name: %client%", &[("client", client)])?;
     send_message_line(stream, "285219953", "Client host: %host%", &[("host", host)])?;
@@ -33478,6 +33693,17 @@ fn send_depots(
         let update_date = if d.time > 0 { fmt_date(d.time) } else { date.clone() };
         let kind = if d.kind.is_empty() { "local" } else { &d.kind };
         let map = if d.map.is_empty() { format!("{}/...", d.name) } else { d.map.clone() };
+        if tagged::on() {
+            let mut fields = vec![("name", d.name.clone()), ("time", if d.time > 0 { d.time } else { unix_now() }.to_string()), ("type", kind.to_string())];
+            if !d.stream_depth.is_empty() {
+                // Kept as `//depot/1` or as the number alone.
+                fields.push(("depth", d.stream_depth.rsplit('/').next().unwrap_or("").to_string()));
+            }
+            fields.extend([("map", map), ("desc", d.description.clone())]);
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            tagged::record(stream, &fields)?;
+            continue;
+        }
         send_message_line(
             stream,
             "369105109",
@@ -35638,6 +35864,10 @@ fn send_describe(
             return send_release(stream);
         }
     }
+    if tagged::on() {
+        let shelf = msg.args().iter().any(|arg| *arg == b"-S");
+        return tagged::describe(stream, state, root, user, &rec, shelf, use_store);
+    }
     let header = format!(
         "Change {} by {}@{} on {}\n\n\t{}\n\n",
         rec.number,
@@ -36456,7 +36686,9 @@ fn send_print_revision(
         send_output_text(stream, "")?;
         return Ok(true);
     }
-    if !quiet {
+    if !quiet || tagged::on() {
+        let size = stored_size_digest(&revision.content, revision.content_size, &revision.content_digest).0;
+        let size = if deletes_file(&action) { String::new() } else { size.to_string() };
         send_message_line(
             stream,
             "352327915",
@@ -36467,6 +36699,8 @@ fn send_print_revision(
                 ("action", &action),
                 ("change", &change),
                 ("type", &rec.head_type),
+                ("+time", &revision.time.to_string()),
+                ("+fileSize", &size),
             ],
         )?;
     }
@@ -37019,7 +37253,13 @@ fn send_filelog(
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return Ok(());
     }
+    let whole = msg.args().iter().any(|arg| matches!(*arg, b"-l" | b"-L"));
     for (depot, rec) in selected {
+        if tagged::on() {
+            let text = |text: &str| if whole { text.to_string() } else { one_line(changes::short(text)) };
+            tagged::history(stream, state, user, &depot, &rec, limit, text)?;
+            continue;
+        }
         send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &depot)])?;
         for rev in rec.revisions.iter().rev().take(limit) {
             let depot_rev = format!("#{}", rev.rev);
@@ -37789,9 +38029,22 @@ fn send_opened(
             // Not in the text; for windows that offer to resolve.
             fields.push(("unresolved", "1"));
         }
+        let owner = if of.client.is_empty() { client } else { &of.client };
+        let place = VIEW_CTX.with(|view| view.borrow().depot_to_client(&of.depot_file));
+        let place = place.filter(|_| owner == client).unwrap_or_default();
+        let held = had.filter(|rev| *rev > 0).map_or("none".to_string(), |rev| rev.to_string());
+        let holder = if tagged::on() { opened_user(&state.read_ok(), owner, user) } else { String::new() };
+        fields.extend([
+            ("+clientFile", place.as_str()),
+            ("+movedFile", &of.moved),
+            ("+haveRev", &held),
+            ("+user", &holder),
+            ("+client", owner),
+            ("+ourLock", if of.locked && owner == client { "1" } else { "" }),
+        ]);
         send_message_line(stream, code, fmt, &fields)?;
     }
-    if empty {
+    if empty && !tagged::on() {
         let message = if all {
             "File(s) not opened anywhere."
         } else {
@@ -37802,6 +38055,20 @@ fn send_opened(
         send_message_line(stream, "554768759", message, &[])?;
     }
     send_release(stream)
+}
+
+/// Says `//depot/a#3 - unshelved, opened for edit`.
+fn tell_unshelved(stream: &mut impl Write, said: &str) -> std::io::Result<()> {
+    let (file, action) = said.split_once(" - unshelved, opened for ").unwrap_or((said, ""));
+    let (depot, rev) = file.rsplit_once('#').unwrap_or((file, ""));
+    let fields = [("message", said), ("+depotFile", depot), ("+rev", rev), ("+action", action)];
+    send_message_line(stream, "318773759", "%message%", &fields)
+}
+
+/// The user who holds the files open in `client`.
+fn opened_user(st: &State, client: &str, user: &str) -> String {
+    let owner = stored_get(&st.clients, client).and_then(|spec| spec_field(spec, "Owner"));
+    owner.unwrap_or_else(|| user.to_string())
 }
 
 fn send_have(
@@ -38848,6 +39115,21 @@ fn send_users(
             ),
             None => (implicit.get(&name).cloned().unwrap_or_default(), name.clone(), today.clone()),
         };
+        if tagged::on() {
+            let (update, access) = specs.get(&name).map_or((0, 0), |user| (user.update, user.access));
+            let [update, access] =
+                [update, access].map(|time| if time > 0 { time } else { unix_now() }.to_string());
+            let fields = [
+                ("Update", update.as_str()),
+                ("Access", &access),
+                ("User", &name),
+                ("FullName", &full_name),
+                ("Email", &email),
+                ("Type", "standard"),
+            ];
+            tagged::record(stream, &fields)?;
+            continue;
+        }
         send_message_line(
             stream,
             "335550825",
@@ -38997,10 +39279,11 @@ fn send_counter(
     user: &str,
     name: &str,
     value: Option<&str>,
+    delete: bool,
 ) -> std::io::Result<()> {
     {
         let st = state.write_ok();
-        if value.is_some() {
+        if value.is_some() || delete {
             if matches!(name, "change" | "maxCommitChange") {
                 drop(st);
                 send_message_line(
@@ -39023,6 +39306,15 @@ fn send_counter(
             return send_release(stream);
         }
     }
+    if delete {
+        let gone = { state.write_ok().counters.remove(name).is_some() };
+        let (code, text) = match gone {
+            true => ("285219940", "Counter %counterName% deleted."),
+            false => ("822220830", "No such counter '%counterName%'."),
+        };
+        send_message_line(stream, code, text, &[("counterName", name)])?;
+        return send_release(stream);
+    }
     let val = {
         let mut st = state.write_ok();
         if let Some(v) = value {
@@ -39030,7 +39322,7 @@ fn send_counter(
         }
         st.counters.get(name).cloned().unwrap_or_else(|| "0".to_string())
     };
-    send_message_line(stream, "285219942", "%counterValue%", &[("counterValue", &val)])?;
+    send_message_line(stream, "285219942", "%counterValue%", &[("+counter", name), ("counterValue", &val)])?;
     send_release(stream)
 }
 
@@ -39222,6 +39514,15 @@ fn fmt_date_time(secs: i64) -> String {
     let (y, mo, d) = civil_from_days(days);
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+/// The time a form has as `2026/12/31 12:00:00`; 0 when it is something else.
+fn spec_time(text: &str) -> i64 {
+    let parts: Vec<i64> = text.split(['/', ' ', ':']).map_while(|part| part.parse().ok()).collect();
+    let [year, month @ 1..=12, day @ 1..=31, ref clock @ ..] = parts[..] else { return 0 };
+    let days = forcecraft::tls_revocation::days_from_civil(year, month as u32, day as u32);
+    let at = |place: usize| clock.get(place).copied().unwrap_or(0);
+    days * 86_400 + at(0) * 3600 + at(1) * 60 + at(2)
 }
 
 /// Current UTC wall-clock time as `(full, date-only)`.
@@ -41843,6 +42144,80 @@ mod stream_creation_tests {
             assert_eq!(st.have_rev.get(&hk), Some(&head), "{case}");
             assert_eq!(st.files[&depot].head_rev, head, "{case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A client that asks for fields gets records; everybody else the same
+    /// lines as before, without the values added for those.
+    #[test]
+    fn answers_have_fields_when_the_client_asks() {
+        let (root, state, ws) = case_workspace("tagged");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            let number = st.files[&depot].head_change;
+            let change = ChangeRecord {
+                number,
+                user: "alice".into(),
+                client: "wsa".into(),
+                time: 5,
+                description: "first".into(),
+                files: vec![depot.clone()],
+                status: "submitted".into(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            };
+            st.changes.insert(number, change);
+        }
+        let ask = |func: &str, args: &[&str], tag: bool| {
+            let mut msg = cwd_args(func, &ws, args);
+            if tag {
+                msg.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+            }
+            run(&root, &state, &[msg])
+        };
+        let commands: [(&str, &[&str], &str); 10] = [
+            ("user-files", &["//depot/x.txt"], "depotFile rev change action type time"),
+            ("user-changes", &[], "change time user client status changeType path desc"),
+            ("user-describe", &["1"], "change user client time desc status changeType path depotFile0 rev0 digest0"),
+            ("user-filelog", &["//depot/x.txt"], "depotFile rev0 change0 user0 desc0"),
+            ("user-print", &["//depot/x.txt"], "depotFile rev fileSize"),
+            ("user-info", &[], "userName clientName serverVersion caseHandling"),
+            ("user-client", &["-o"], "Client Root View0 specFormatted"),
+            ("user-change", &["-o"], "Change Status Description specFormatted"),
+            ("user-clients", &[], "client Root Owner"),
+            ("user-counter", &["change"], "counter value"),
+        ];
+        for (func, args, names) in commands {
+            let plain = ask(func, args, false);
+            let extra = |frame: &Message| frame.fields.iter().any(|(name, _)| name.starts_with(b"+"));
+            assert!(!plain.iter().any(|frame| extra(frame) || frame.func() == Some("client-FstatInfo")), "{func}: {plain:?}");
+            let frames = ask(func, args, true);
+            let record = frames.iter().find(|frame| frame.func() == Some("client-FstatInfo"));
+            let record = record.unwrap_or_else(|| panic!("{func}: {frames:?}"));
+            for name in names.split(' ') {
+                assert!(record.get(name.as_bytes()).is_some(), "{func} has no {name}: {record:?}");
+            }
+            assert!(!frames.iter().any(|frame| extra(frame) || frame.func() == Some("client-Message")), "{func}: {frames:?}");
+        }
+        // Errors stay sentences.
+        let frames = ask("user-files", &["//depot/none"], true);
+        assert!(has_fmt(&frames, "such file(s)"), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_counter_can_be_deleted() {
+        let (root, state, ws) = case_workspace("counter-delete");
+        let go = |args: &[&str]| run(&root, &state, &[cwd_args("user-counter", &ws, args)]);
+        go(&["build", "7"]);
+        assert!(has_fmt(&go(&["-d", "build"]), "deleted"));
+        assert!(!state.read_ok().counters.contains_key("build"));
+        assert!(has_fmt(&go(&["-d", "build"]), "No such counter"));
+        assert!(has_fmt(&go(&["-d", "change"]), "Too dangerous"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

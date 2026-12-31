@@ -1,0 +1,42 @@
+Fork #173: structured answers for scripts and tools
+Date: 2026-12-31
+Linux x86_64. Reference server 2026.2, build 3151160, observed from the outside only.
+
+Before: a client that asked our server for named fields ("-ztag", "-G", "-Mj
+-ztag", as script libraries do) got lines of text instead. Only "fstat" and
+"cstat" had fields. "counter -d" printed the counter and did not delete it.
+
+Now these answer with records of the same field names as the reference server:
+- info, changes, describe, files, filelog, print, annotate, grep, sizes, dirs,
+  diff, diff2, integrated, interchanges;
+- opened, have, where, sync, edit, add, delete, revert, reopen, move, integrate,
+  copy, resolve, resolved, undo, reconcile, status, clean, lock, shelve,
+  unshelve, submit;
+- clients, users, groups, labels, branches, depots, streams, jobs, fixes, fix,
+  counters, keys, protects, tag, labelsync, monitor, login -s, verify;
+- forms such as "client -o" and "change -o", also on the way back: "client -i"
+  and the like accept what a script changed.
+Errors stay sentences, as on the reference server. "counter -d" deletes.
+"shelve" and "reopen" name the revision the workspace has, not always #1.
+
+Checked with the official command line client: about 200 commands on both servers
+side by side, and ten kinds of form changed by a script with "-G". Fifteen older
+scripts of plain commands print the same on the server from before this change
+and on the new one.
+
+Known differences:
+- no "syncTime" in "have", no "password", "monitor" or machine details in "info",
+  no "Type" and "Backup" of a workspace, which our server does not keep;
+- a type is written "text+x" where the reference server adds how it is stored;
+- "opened -s" and "status" name more fields than asked for;
+- "review", "verify" and "resolve" have fewer fields or none;
+- "describe" with several numbers answers for the last one only, and "protects"
+  ignores its options and files, with or without fields;
+- "clean" removes new files but does not bring back changed or deleted ones.
+Not checked: script libraries other than the client's own output, "monitor" and
+"login -s" records, "-ztag" in our own "fcc", which does not ask for fields.
+
+Tests, in separate processes, the large server suite in six shards: 1826 passed,
+2 ignored. Server 923, client 334, egui 569. GPUI 55 more.
+parity-server 325 of 355 matched, 30 known differences; parity-client 69/69;
+parity-authz 70/70; parity 42/42.

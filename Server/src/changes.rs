@@ -166,6 +166,10 @@ fn touching(state: &Arc<RwLock<State>>, root: &str, user: &str, pick: &Pick, ope
     files.flat_map(|(depot, file)| pick.revisions(&st, depot, file, true)).map(|rev| rev.2).collect()
 }
 
+pub(super) fn short(text: &str) -> &str {
+    start(text, SHORT)
+}
+
 /// At most `most` bytes of `text`, without half a character at the end.
 fn start(text: &str, most: usize) -> &str {
     let end = (0..=most.min(text.len())).rev().find(|end| text.is_char_boundary(*end));
@@ -238,6 +242,7 @@ pub(super) fn answer(
             }
             touched = Some(touching(state, root, user, &pick, open));
         }
+        let mut records = Vec::new();
         let rows: Vec<(u32, i64, String, String, String, bool)> = {
             let st = state.read_ok();
             let listed = |change: &&ChangeRecord| {
@@ -250,12 +255,20 @@ pub(super) fn answer(
                 list.reverse();
             }
             list.truncate(most);
+            if tagged::on() {
+                let text = |text| start(text, if asked.long { usize::MAX } else if asked.medium { MEDIUM } else { SHORT });
+                let list = std::mem::take(&mut list);
+                records.extend(list.into_iter().map(|c| tagged::change(&st, user, c, text(&c.description), true)));
+            }
             let row = |c: &ChangeRecord| {
                 let text = description(&asked, &c.description);
                 (c.number, c.time, c.user.clone(), c.client.clone(), text, submitted(c))
             };
             list.into_iter().map(row).collect()
         };
+        for fields in records {
+            tagged::whole(stream, fields)?;
+        }
         for (number, time, user, client, description, submitted) in rows {
             let (code, text) = match submitted {
                 true => ("352327886", "%change% on %date% by %user%@%client%%description%"),

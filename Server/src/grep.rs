@@ -291,9 +291,19 @@ struct Search<'s, W: Write> {
 }
 
 impl<W: Write> Search<'_, W> {
-    fn show(&mut self, depot: &str, rev: &str, number: usize, line: &[u8], hit: bool) -> std::io::Result<()> {
-        let mark = if hit { ":" } else { "-" };
+    fn show(&mut self, depot: &str, rev: &str, number: usize, line: &[u8], kind: &str) -> std::io::Result<()> {
+        let mark = if kind == "match" { ":" } else { "-" };
         let mut m = Message::new();
+        if tagged::on() {
+            if self.asked.after + self.asked.before > 0 {
+                m.put("+type", kind);
+            }
+            // ponytail: only the first place in the line is told.
+            let line = if self.asked.fold { line.to_ascii_uppercase() } else { line.to_vec() };
+            if let Some(place) = self.regex.find(&line).filter(|_| kind == "match" && !self.asked.invert) {
+                m.put("+matchBegin0", place.start().to_string()).put("+matchEnd0", place.end().to_string());
+            }
+        }
         if self.asked.numbers {
             m.put("code0", "369105429")
                 .put("fmt0", "%depotFile%%depotRev%%separator1%%linenumber%%separator2%%linecontent%")
@@ -364,7 +374,7 @@ impl<W: Write> Search<'_, W> {
                     send_message_line(self.stream, "268442136", "--", &[])?;
                 }
                 for (number, line) in waiting.drain(..) {
-                    self.show(depot, &rev, number, &line, false)?;
+                    self.show(depot, &rev, number, &line, "before")?;
                 }
                 left = self.asked.after;
             } else if left > 0 {
@@ -378,7 +388,7 @@ impl<W: Write> Search<'_, W> {
                 }
                 continue;
             }
-            self.show(depot, &rev, number, &line, hit)?;
+            self.show(depot, &rev, number, &line, if hit { "match" } else { "after" })?;
             last = Some(number);
         }
         if self.asked.names == Some(found) {

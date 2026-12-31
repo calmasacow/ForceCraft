@@ -139,14 +139,31 @@ fn plan(spans: &BTreeMap<String, Span>) -> Result<Vec<Plan>, Vec<Refusal>> {
 
 fn say(stream: &mut impl Write, plan: &Plan) -> std::io::Result<()> {
     let end = format!("#{}", plan.span.end);
+    let from = match (&plan.from, plan.action) {
+        (_, "delete") => None,
+        (Some((from, span)), _) => Some(("moved from/undid", from, integrate::span(span.start, span.end))),
+        (None, "branch") => Some(("branch from", &plan.depot, format!("#{}", plan.span.start - 1))),
+        _ => Some(("undid", &plan.depot, integrate::span(plan.span.start, plan.span.end))),
+    };
+    if tagged::on() {
+        let place = VIEW_CTX.with(|view| view.borrow().depot_to_client(&plan.depot)).unwrap_or_default();
+        let mut fields = vec![
+            ("depotFile", plan.depot.clone()),
+            ("clientFile", place),
+            ("workRev", plan.span.end.to_string()),
+            ("action", plan.action.to_string()),
+        ];
+        if let Some((how, file, range)) = from {
+            let (before, last) = tagged::ends(&range);
+            fields.extend([("how0", how.to_string()), ("file0", file.clone())]);
+            fields.extend([("srev0", format!("#{before}")), ("erev0", format!("#{last}"))]);
+        }
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        return tagged::record(stream, &fields);
+    }
     let values = [("depotFile", plan.depot.as_str()), ("workRev", &end), ("action", plan.action)];
     send_message_line(stream, "318773544", OPENED, &values)?;
-    let (how, file, range) = match (&plan.from, plan.action) {
-        (_, "delete") => return Ok(()),
-        (Some((from, span)), _) => ("moved from/undid", from, integrate::span(span.start, span.end)),
-        (None, "branch") => ("branch from", &plan.depot, format!("#{}", plan.span.start - 1)),
-        _ => ("undid", &plan.depot, integrate::span(plan.span.start, plan.span.end)),
-    };
+    let Some((how, file, range)) = from else { return Ok(()) };
     let values = [("how", how), ("fromFile", file), ("fromRev", &range)];
     send_message_line(stream, "318839552", "%how% %fromFile%%fromRev%", &values)
 }

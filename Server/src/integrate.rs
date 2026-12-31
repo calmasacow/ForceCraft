@@ -1071,6 +1071,14 @@ impl Job {
     }
 }
 
+/// The changelist that made this credit: the one of its target's revision.
+fn change_of(st: &State, file: &str, credit: &Credit) -> String {
+    let (target, rev) = if credit.into { (credit.file.as_str(), credit.file_end) } else { (file, credit.end) };
+    let revisions = st.files.get(target).map(|file| file.revisions.iter()).into_iter().flatten();
+    let found = revisions.filter(|revision| revision.rev == rev).map(|revision| revision.change.to_string()).next();
+    found.unwrap_or_default()
+}
+
 /// Answers `integrated`.
 pub(super) fn integrated(
     stream: &mut impl Write,
@@ -1117,6 +1125,7 @@ pub(super) fn integrated(
                     ("how", &credit.text()),
                     ("fromFile", &credit.file),
                     ("fromRev", &span(credit.file_start, credit.file_end)),
+                    ("+change", &change_of(&st, file, credit)),
                 ],
             )?;
         }
@@ -1172,6 +1181,8 @@ pub(super) fn interchanges(
                 ("user", &change.user),
                 ("client", &change.client),
                 ("description", &text),
+                ("+time", &change.time.to_string()),
+                ("+desc", &change.description),
             ],
         )?;
     }

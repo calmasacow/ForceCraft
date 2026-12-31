@@ -708,7 +708,7 @@ fn four_digits(bytes: &[u8], index: usize) -> Result<u32, String> {
     Ok(two_digits(bytes, index)? * 100 + two_digits(bytes, index + 2)?)
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;

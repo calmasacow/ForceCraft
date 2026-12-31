@@ -318,7 +318,7 @@ impl Pick {
 /// Whether `files` or `print` is answered here, with its arguments as typed.
 pub(super) fn answers(msg: &Message) -> bool {
     let args = msg.args();
-    let foreign = FOREIGN.with(|foreign| foreign.get());
+    let foreign = FOREIGN.with(|foreign| foreign.get()) || tagged::on();
     match msg.func() {
         Some("user-files") => {
             foreign || args.contains(&b"-a".as_slice()) || may_be_marked(&file_operands(&args, &["-m"]))
@@ -383,7 +383,9 @@ pub(super) fn files(
                 for (rev, action, change) in pick.revisions(&st, depot, file, every) {
                     found = true;
                     if rows.len() < left && !(living && deletes_file(action)) {
-                        rows.push((depot.to_string(), rev, action.to_string(), change, file.head_type.clone()));
+                        let time = file.revisions.iter().find(|known| known.rev == rev).map_or(file.head_time, |known| known.time);
+                        let kind = file.head_type.clone();
+                        rows.push((depot.to_string(), rev, action.to_string(), change, kind, time.to_string()));
                     }
                 }
             }
@@ -393,7 +395,7 @@ pub(super) fn files(
             refuse(stream, &refusal)?;
         }
         left -= rows.len();
-        for (depot, rev, action, change, kind) in rows {
+        for (depot, rev, action, change, kind, time) in rows {
             let (rev, change) = (format!("#{rev}"), format!("change {change}"));
             send_message_line(
                 stream,
@@ -405,6 +407,7 @@ pub(super) fn files(
                     ("action", &action),
                     ("change", &change),
                     ("type", &kind),
+                    ("+time", &time),
                 ],
             )?;
         }
