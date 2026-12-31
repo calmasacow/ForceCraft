@@ -7,6 +7,10 @@ use forcecraft_client::session::Config;
 use std::collections::BTreeMap;
 
 pub const MAX_ROWS: usize = 5_000;
+/// One more, which tells a full answer apart from a cut one.
+const MOST: &str = "5001";
+/// Of a line that was searched for.
+const MAX_SHOWN: usize = 300;
 
 /// In the place of a depot path, which always starts with `//`: the streams.
 pub const STREAMS: &str = "streams";
@@ -25,9 +29,24 @@ pub fn jobs_of(path: &str) -> Option<(u32, &str)> {
     Some((change.parse().ok()?, find))
 }
 
+/// Likewise the files below `scope`, a folder with `...` at its end and perhaps a
+/// revision, with `text` in their names or in their lines.
+pub fn search_path(names: bool, scope: &str, text: &str) -> String {
+    let what = if names { "names" } else { "text" };
+    format!("search\t{what}\t{scope}\t{text}")
+}
+
+/// Whether names are searched, where, and for what.
+pub fn search_of(path: &str) -> Option<(bool, &str, &str)> {
+    let (what, rest) = path.strip_prefix("search\t")?.split_once('\t')?;
+    let (scope, text) = rest.split_once('\t')?;
+    Some((what == "names", scope, text))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
-    /// A submitted revision.
+    /// A submitted revision. With a note it is a line that was searched for: the
+    /// note is its text, the file type its number.
     #[default]
     Depot,
     /// Open in the workspace; the revision is the one the workspace has. A note
@@ -110,6 +129,23 @@ pub fn list(
     if let Some((change, find)) = jobs_of(path) {
         return jobs(cfg, change, find, cancel, proxy);
     }
+    let mut name = None;
+    let named;
+    let mut path = path;
+    if let Some((names, scope, text)) = search_of(path) {
+        if !names {
+            return lines(cfg, scope, text, cancel, proxy);
+        }
+        let (folder, rev) = scope.split_once("...").unwrap_or((scope, ""));
+        named = format!("{folder}...{text}*{rev}");
+        path = &named;
+        name = text.rsplit('*').next().map(str::to_lowercase);
+    }
+    let mut args = vec!["-m", MOST];
+    if name.is_some() {
+        args.insert(0, "-e");
+    }
+    args.push(path);
     let mut rows = Vec::new();
     // In a `files` pattern the server lets `*` run on into deeper folders. Those
     // rows still count towards the limit, so a big folder may come out cut.
@@ -117,7 +153,7 @@ pub fn list(
     let summary = query::records(
         cfg,
         "user-files",
-        &["-m", &(MAX_ROWS + 1).to_string(), path],
+        &args,
         "depotFile",
         MAX_ROWS,
         cancel,
@@ -126,7 +162,11 @@ pub fn list(
             let field = |name: &str| display(record[name].as_str().unwrap_or_default());
             let file = record["depotFile"].as_str().unwrap_or_default();
             let inside = folder.and_then(|dir| file.strip_prefix(dir));
-            if inside.is_some_and(|rest| rest.contains('/')) {
+            let within = name.as_ref().and_then(|name| {
+                let file = file.to_lowercase();
+                file.rfind(name.as_str()).map(|at| file[at..].contains('/'))
+            });
+            if within == Some(true) || inside.is_some_and(|rest| rest.contains('/')) {
                 return;
             }
             rows.push(Row {
@@ -137,6 +177,45 @@ pub fn list(
                 change: field("change"),
                 filetype: field("type"),
                 note: String::new(),
+            });
+        },
+    )?;
+    Ok(Listing {
+        rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
+}
+
+/// The lines with `text` in the files of `scope`. Upper and lower case are the
+/// same.
+fn lines(
+    cfg: &Config,
+    scope: &str,
+    text: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Listing, String> {
+    let mut rows = Vec::new();
+    let summary = query::records(
+        cfg,
+        "user-grep",
+        &["-F", "-i", "-n", "-e", text, scope],
+        "linecontent",
+        MAX_ROWS,
+        cancel,
+        proxy,
+        &mut |record| {
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            let line = record["linecontent"].as_str().unwrap_or_default();
+            let line: String = line.trim().chars().take(MAX_SHOWN).collect();
+            rows.push(Row {
+                path: field("depotFile"),
+                rev: field("depotRev"),
+                filetype: field("linenumber"),
+                // Never empty, or it would pass for a file.
+                note: format!("{} ", display(&line.replace('\t', " "))),
+                ..Row::default()
             });
         },
     )?;
@@ -170,8 +249,7 @@ fn jobs(
             },
         )?;
     }
-    let most = (MAX_ROWS + 1).to_string();
-    let mut args = vec!["-m", &most];
+    let mut args = vec!["-m", MOST];
     if !find.is_empty() {
         args.extend(["-e", find]);
     }
@@ -217,7 +295,7 @@ fn labels(
     let summary = query::records(
         cfg,
         "user-labels",
-        &["-m", &(MAX_ROWS + 1).to_string()],
+        &["-m", MOST],
         "domainName",
         MAX_ROWS,
         cancel,
@@ -250,7 +328,7 @@ fn streams(
     let summary = query::records(
         cfg,
         "user-streams",
-        &["-m", &(MAX_ROWS + 1).to_string()],
+        &["-m", MOST],
         "stream",
         MAX_ROWS,
         cancel,

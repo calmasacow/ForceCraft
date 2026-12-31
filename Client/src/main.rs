@@ -3949,8 +3949,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "grep",
         summary: "search text revisions",
-        usage: "grep [-e PATTERN] [-i] [-n] [-v] [-l|-L] FILE ...",
-        detail: "Searches text content for a pattern. `-e` names the pattern, `-i` ignores case, `-n` prints line numbers, `-v` inverts the match, `-l` prints file names only, and `-L` suppresses the name prefix. Context and format flags from the reference surface are not implemented.",
+        usage: "grep [-a] [-i] [-n] [-s] [-t] [-v|-l|-L] [-F|-G] [-A N] [-B N] [-C N] -e PATTERN FILE[REV] ...",
+        detail: "Searches the text of files line by line. The pattern may use `. ^ $ [] () | * + ?` and `\\<` `\\>` for the ends of a word; `-F` takes it as plain text. `-i` ignores case, `-n` prints line numbers, `-v` prints the other lines, `-l` prints only the names of files with a match and `-L` those without. `-A`, `-B` and `-C` add lines after, before or around a match. `-a` searches every revision, `-t` also binary files, and `-s` hides messages about lines that are too long.",
     },
     CommandDoc {
         topic: "sizes",

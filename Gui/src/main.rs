@@ -73294,7 +73294,8 @@ impl App {
         self.find_text.text_bytes = 0;
         self.find_text.text_truncated = false;
         self.find_text.selected = None;
-        let mut args = vec!["-n".to_string()];
+        // The text as typed, not a pattern.
+        let mut args = vec!["-F".to_string(), "-n".to_string()];
         if self.find_text.ignore_case {
             args.push("-i".to_string());
         }

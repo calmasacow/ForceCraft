@@ -37,6 +37,7 @@ mod hosted_ops;
 #[allow(dead_code)]
 mod hosted_review;
 mod clients;
+mod grep;
 mod integrate;
 mod jobs;
 mod labels;
@@ -461,9 +462,9 @@ fn store_lookup(pattern: &str) -> Option<StoreLookup<'_>> {
         return None;
     }
     if let Some(prefix) = pattern.strip_suffix("...") {
-        (prefix != "//").then_some(StoreLookup::Prefix(prefix))
+        (prefix != "//" && !prefix.contains("...")).then_some(StoreLookup::Prefix(prefix))
     } else {
-        Some(StoreLookup::Exact(pattern))
+        (!pattern.contains("...")).then_some(StoreLookup::Exact(pattern))
     }
 }
 
@@ -861,34 +862,6 @@ fn store_access_filtered(
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     Some(selected)
-}
-
-/// Files selected by `grep`, in depot order, with read access applied. The
-/// store answers exact paths and `...` prefixes; wildcard or bare-basename
-/// patterns keep the snapshot matcher.
-fn grep_paths(
-    state: &Arc<RwLock<State>>,
-    root: &str,
-    user: &str,
-    patterns: &[String],
-    use_store: bool,
-) -> Vec<(String, FileRecord)> {
-    if use_store {
-        if let Some(records) = store_access_filtered(state, root, user, patterns, true) {
-            return records;
-        }
-    }
-    ensure_snapshot_files(state, root);
-    let st = state.read_ok();
-    let mut paths: Vec<(String, FileRecord)> = st
-        .files
-        .iter()
-        .filter(|(depot, _)| patterns.iter().any(|p| depot_matches(p, depot)))
-        .filter(|(depot, _)| has_read_access(&st, user, depot))
-        .map(|(depot, record)| (depot.clone(), record.without_content()))
-        .collect();
-    paths.sort_by(|a, b| a.0.cmp(&b.0));
-    paths
 }
 
 /// Immediate child directories of `prefix`, filtered by list access. The store
@@ -18761,7 +18734,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-grep" => {
-                send_grep(&mut stream, state, root, &msg, &user)?;
+                grep::answer(&mut stream, state, root, (&client, &user, &cwd), &msg)?;
             }
 
             "user-print" if pick::answers(&msg) => {
@@ -33759,10 +33732,11 @@ fn listing_matches(patterns: &[String], depot: &str) -> bool {
             .any(|pattern| depot_matches(pattern, depot) || bare_name_eq(pattern, depot))
 }
 
-/// Literal text before the first `*` in a wildcard filespec. `depot_matches`
+/// Literal text before the first `*` or `...` in a wildcard filespec. `depot_matches`
 /// anchors that text at the start of the path; a leading `*` has no anchor.
 fn wildcard_scan_prefix(pattern: &str) -> &str {
-    pattern.split('*').next().unwrap_or("")
+    let end = pattern.find('*').into_iter().chain(pattern.find("...")).min();
+    &pattern[..end.unwrap_or(pattern.len())]
 }
 
 /// Ordered scan bounds that contain every row the listing filespecs can match.
@@ -33777,13 +33751,7 @@ fn listing_scan_bounds(patterns: &[String]) -> (String, Option<String>) {
     for pattern in patterns {
         let (pattern_low, pattern_high) = if pattern == "//..." {
             ("//".to_string(), None)
-        } else if let Some(prefix) = pattern.strip_suffix("...") {
-            if prefix.starts_with("//") && prefix.len() > 2 {
-                (prefix.to_string(), listing_prefix_upper_bound(prefix))
-            } else {
-                ("//".to_string(), None)
-            }
-        } else if pattern.contains('*') {
+        } else if is_pattern(pattern) {
             let prefix = wildcard_scan_prefix(pattern);
             if prefix.starts_with("//") && prefix.len() > 2 {
                 (prefix.to_string(), listing_prefix_upper_bound(prefix))
@@ -36660,186 +36628,6 @@ fn send_output_binary_from_blob(
     Ok(())
 }
 
-
-/// Emit the matching lines for one `grep` candidate.
-#[allow(clippy::too_many_arguments)]
-fn send_grep_file(
-    stream: &mut impl Write,
-    root: &str,
-    depot: &str,
-    rec: &FileRecord,
-    needle: &str,
-    ignore_case: bool,
-    invert: bool,
-    show_numbers: bool,
-    names_only: bool,
-    without_names: bool,
-) -> std::io::Result<()> {
-    let Some(text) = load_text_content(
-        root,
-        &rec.content,
-        rec.content_size,
-        &rec.content_id,
-        rec.head_type.starts_with("binary"),
-    ) else {
-        return Ok(());
-    };
-    let mut matched_any = false;
-    for (n, line) in text.lines().enumerate() {
-        let hay = if ignore_case {
-            line.to_lowercase()
-        } else {
-            line.to_string()
-        };
-        let hit = hay.contains(needle) != invert;
-        if hit {
-            matched_any = true;
-            if names_only {
-                break;
-            }
-            let rev = format!("#{}", rec.head_rev);
-            if show_numbers {
-                send_message_line(
-                    stream,
-                    "369105429",
-                    "%depotFile%%depotRev%%separator1%%linenumber%%separator2%%linecontent%",
-                    &[
-                        ("depotFile", depot),
-                        ("depotRev", &rev),
-                        ("separator1", ":"),
-                        ("linenumber", &(n + 1).to_string()),
-                        ("separator2", ":"),
-                        ("linecontent", line),
-                    ],
-                )?;
-            } else {
-                send_message_line(
-                    stream,
-                    "335550995",
-                    "%depotFile%%depotRev%%separator%%linecontent%",
-                    &[
-                        ("depotFile", depot),
-                        ("depotRev", &rev),
-                        ("separator", ":"),
-                        ("linecontent", line),
-                    ],
-                )?;
-            }
-        }
-    }
-    if names_only && matched_any != without_names {
-        send_message_line(
-            stream,
-            "301996564",
-            "%depotFile%%depotRev%",
-            &[
-                ("depotFile", depot),
-                ("depotRev", &format!("#{}", rec.head_rev)),
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-/// `grep` streams one candidate at a time from the store when it is available.
-/// The snapshot fallback is used only when the store cannot answer at all.
-fn send_grep(
-    stream: &mut impl Write,
-    state: &Arc<RwLock<State>>,
-    root: &str,
-    msg: &Message,
-    user: &str,
-) -> std::io::Result<()> {
-    let args: Vec<String> = msg
-        .args()
-        .iter()
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    let ignore_case = args.iter().any(|a| a == "-i");
-    let invert = args.iter().any(|a| a == "-v");
-    let show_numbers = args.iter().any(|a| a == "-n");
-    let names_only = args.iter().any(|a| a == "-l" || a == "-L");
-    let without_names = args.iter().any(|a| a == "-L");
-    let mut pattern = String::new();
-    let mut files: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut saw_e = false;
-    while i < args.len() {
-        if args[i] == "-e" {
-            if let Some(v) = args.get(i + 1) {
-                pattern = v.clone();
-                saw_e = true;
-                i += 2;
-                continue;
-            }
-        }
-        if !args[i].starts_with('-') {
-            if saw_e {
-                files.push(args[i].clone());
-            } else if pattern.is_empty() {
-                pattern = args[i].clone();
-            } else {
-                files.push(args[i].clone());
-            }
-        }
-        i += 1;
-    }
-    if pattern.is_empty() || files.is_empty() {
-        send_message_line(
-            stream,
-            "805379499",
-            "Usage: %'grep [ -a -i -n -A after -B before -C context -t -s ] [ -v | -l | -L ] [ -F | -G ] -e pattern files ...'%",
-            &[],
-        )?;
-        return send_release(stream);
-    }
-    let needle = if ignore_case {
-        pattern.to_lowercase()
-    } else {
-        pattern.clone()
-    };
-    if metadata_store_reads() {
-        let matcher = |depot: &str| files.iter().any(|p| depot_matches(p, depot));
-        let streamed = for_each_store_record(root, &files, false, matcher, |depot, rec| {
-            if !has_read_access(&state.read_ok(), user, &depot) {
-                return Ok(());
-            }
-            send_grep_file(
-                stream,
-                root,
-                &depot,
-                &rec,
-                &needle,
-                ignore_case,
-                invert,
-                show_numbers,
-                names_only,
-                without_names,
-            )
-        });
-        if let Some(result) = streamed {
-            result?;
-            return send_release(stream);
-        }
-    }
-    let paths = grep_paths(state, root, user, &files, false);
-    for (depot, rec) in paths {
-        send_grep_file(
-            stream,
-            root,
-            &depot,
-            &rec,
-            &needle,
-            ignore_case,
-            invert,
-            show_numbers,
-            names_only,
-            without_names,
-        )?;
-    }
-    send_release(stream)
-}
-
 /// Emit one revision of a `print` result. Shared by the snapshot path and the
 /// streaming store path so header, content, archive and resume behaviour cannot
 /// drift between them.
@@ -39358,29 +39146,23 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn depot_matches_exact(pattern: &str, path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix("...") {
-        return path.starts_with(prefix);
+    let end = wildcard_scan_prefix(pattern).len();
+    if end == pattern.len() {
+        return pattern == path;
     }
-    if pattern.contains('*') {
-        let mut rest = path;
-        for (i, part) in pattern.split('*').enumerate() {
-            if part.is_empty() {
-                continue;
-            }
-            if i == 0 {
-                if !rest.starts_with(part) {
-                    return false;
-                }
-                rest = &rest[part.len()..];
-            } else if let Some(pos) = rest.find(part) {
-                rest = &rest[pos + part.len()..];
-            } else {
-                return false;
-            }
-        }
-        return true;
+    if !path.starts_with(&pattern[..end]) {
+        return false;
     }
-    pattern == path
+    // `*` runs on into deeper folders here, so it means the same as `...`.
+    let wild = pattern[end..].replace("...", "*");
+    let mut parts: Vec<&str> = wild.split('*').collect();
+    let last = parts.pop().unwrap_or_default();
+    let mut rest = &path[end..];
+    for part in parts {
+        let Some(at) = rest.find(part) else { return false };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(last)
 }
 
 fn send_users(
@@ -53997,20 +53779,39 @@ mod metadata_read_tests {
     }
 
     #[test]
+    fn wildcards_match_whole_paths() {
+        for (pattern, path, matches) in [
+            ("//depot/...", "//depot/a/b", true),
+            ("//depot/...foo*", "//depot/a/xfoo.t", true),
+            ("//depot/.../b", "//depot/a/c/b", true),
+            ("//depot/.../b", "//depot/a/bc", false),
+            ("//depot/*.txt", "//depot/a.txt", true),
+            ("//depot/*.txt", "//depot/a.txt.bak", false),
+            ("//depot/a*a", "//depot/a", false),
+            ("//...a.t", "//depot/a.t", true),
+            ("//depot/a", "//depot/ab", false),
+        ] {
+            assert_eq!(depot_matches_exact(pattern, path), matches, "{pattern} {path}");
+        }
+        assert!(store_lookup("//depot/...foo...").is_none() && store_lookup("//depot/...foo").is_none());
+        let bounds = listing_scan_bounds(&["//depot/a...foo*".to_string()]);
+        assert_eq!(bounds.0, "//depot/a");
+    }
+
+    #[test]
     fn grep_store_results_match_snapshot_and_apply_read_access() {
         let (root, root_s, mut state) = versioned_state("grep-access");
         state.protects = "read alice * * //...\nread alice * * -//depot/dir/b.txt\n".to_string();
         let state = Arc::new(RwLock::new(state));
-        let patterns = vec!["//depot/...".to_string()];
-
-        let snapshot = grep_paths(&state, &root_s, "alice", &patterns, false);
-        let stored = grep_paths(&state, &root_s, "alice", &patterns, true);
-        assert_eq!(paths(&stored), paths(&snapshot));
-        assert_eq!(
-            paths(&stored),
-            vec!["//depot/a.txt".to_string(), "//depot/other/c.txt".to_string()]
-        );
-        assert!(!paths(&stored).contains(&"//depot/dir/b.txt".to_string()));
+        for args in [&["-l", "-e", ".", "//depot/..."][..], &["-a", "-l", "-e", ".", "//depot/..."]] {
+            let mut msg = Message::new();
+            args.iter().for_each(|arg| { msg.put("", *arg); });
+            let mut found = Vec::new();
+            grep::answer(&mut found, &state, &root_s, ("ws", "alice", "/ws"), &msg).unwrap();
+            let found = String::from_utf8_lossy(&found);
+            assert!(found.contains("//depot/a.txt") && found.contains("//depot/other/c.txt"));
+            assert!(!found.contains("//depot/dir/b.txt"));
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -54510,7 +54311,7 @@ mod metadata_read_tests {
         msg.put("", "-l").put("", "-e").put("", "needle");
         msg.put("", "//depot/bulk/*.txt");
         let mut grepped = Vec::new();
-        send_grep(&mut grepped, &state, &root_s, &msg, "alice").unwrap();
+        grep::answer(&mut grepped, &state, &root_s, ("ws", "alice", "/ws"), &msg).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&grepped).matches("//depot/bulk/").count(),
             800
@@ -54633,7 +54434,7 @@ mod metadata_read_tests {
         msg.put("", "-e").put("", "needle");
         msg.put("", "//depot/bulk/...");
         let mut writer = BrokenPipeWriter { remaining: 16 };
-        let error = send_grep(&mut writer, &state, &root_s, &msg, "alice").unwrap_err();
+        let error = grep::answer(&mut writer, &state, &root_s, ("ws", "alice", "/ws"), &msg).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 
         let mut msg = Message::new();
@@ -54691,7 +54492,7 @@ mod metadata_read_tests {
                 let mut msg = Message::new();
                 msg.put("", "-e").put("", "needle");
                 msg.put("", spec);
-                send_grep(&mut grep, &state, &root_s, &msg, "alice").unwrap();
+                grep::answer(&mut grep, &state, &root_s, ("ws", "alice", "/ws"), &msg).unwrap();
 
                 let mut msg = Message::new();
                 msg.put("", spec);

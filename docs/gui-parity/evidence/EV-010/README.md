@@ -5051,3 +5051,4 @@ ships in both 17-entry release archives.
 | [`1829-native-streams.txt`](1829-native-streams.txt) | fork #157 | The native window lists streams and switches the workspace to one after a question; checked on both servers. |
 | [`1830-labels.txt`](1830-labels.txt) | fork #160 | The native window lists labels, fills them and gets their files; our server honours label locks, views, names and filters. |
 | [`1831-jobs.txt`](1831-jobs.txt) | fork #162 | The native window finds, makes, edits and closes jobs and ties them to a changelist; our server understands job searches and the `Jobs:` field. |
+| [`1832-search.txt`](1832-search.txt) | fork #164 | The native window searches text and file names and opens a found line; our server reads `grep` patterns, options and revisions like the reference server. |

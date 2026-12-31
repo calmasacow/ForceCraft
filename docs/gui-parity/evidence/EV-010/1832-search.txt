@@ -1,0 +1,50 @@
+Fork #164: search in the native window
+Date: 2026-12-31
+Linux x86_64
+Reference server 2026.2, build 3151160, observed from the outside only.
+
+Before: the native window could not search. On our server "grep" looked for
+plain text only, ignored several options and all revisions, and "*.txt" in a
+listing also matched "a.txt.bak".
+
+Now, in the native window:
+- "Search" or Ctrl+F opens a field. It searches the folder in the depot path,
+  also at a label or a changelist, for a text in the files or in their names;
+- text is taken as typed, and upper and lower case are the same;
+- Enter on a found line opens the file at that line and marks it;
+- a cut list says that it is cut.
+
+On the server:
+- "grep" reads patterns as the reference server does: . ^ $ [] () | * + ? and
+  \< \> for the ends of a word. "-F" takes plain text;
+- it takes every revision form, "-a", "-A", "-B", "-C", "-s", "-t", "-L" and
+  joined options such as "-in";
+- a line of 4096 characters or more ends the search in its file, with a message;
+- "*" and "..." in a file listing match the whole path, also in its middle.
+
+"fcc grep PATTERN" without "-F" now reads its text as a pattern. The text search
+in the egui client asks for plain text, so it works as before.
+
+Checked in the running window, with scripted key presses and screenshots, on our
+server and on a local reference server: a text in four lines of three files, a
+found line far down in a file, a text full of signs, a file name, and a text that
+is nowhere. Both showed the same. About 170 patterns, and the options, revisions,
+limits, messages and read rights of "grep", were compared on the command line.
+New automated tests: one for patterns and one for wildcards on the server, one in
+the window; the test for read rights now runs the whole command.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1812 passed, 2 ignored. Server 913, client 331, egui 568.
+GPUI 53 more. parity-server 320 of 355 matched, 35 known differences;
+parity-client 69/69; parity-authz 70/70; parity 42/42.
+
+Still different or open:
+- "*" in a listing still runs on into deeper folders on our server (#46), and
+  "grep -e x *" therefore finds more;
+- "-t" shows a line with a zero byte cut there on our server; the reference
+  server leaves some of those lines out;
+- "-F -i -e ''" finds every line on our server and none on the reference server;
+- "-ztag" output of "grep" is not structured, so it has no match positions;
+- the window cannot search for names with # @ % or "...", takes upper and lower
+  case in names as the server does, and has no patterns.
+Not tried: very many files, Windows by hand, macOS.

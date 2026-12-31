@@ -32,6 +32,7 @@ actions!(
     [
         Load,
         LoadOpen,
+        Search,
         Cancel,
         FocusNext,
         FocusPrevious,
@@ -125,6 +126,9 @@ struct Browser {
     label: Entity<PathInput>,
     /// Which jobs to list, as `jobs -e` takes it.
     find: Entity<PathInput>,
+    /// What to search for in files and their names, and whether the field shows.
+    search: Entity<PathInput>,
+    searching: bool,
     /// The description of a job, and the job it was read from with that text.
     job: Entity<PathInput>,
     job_read: Option<(String, String)>,
@@ -191,6 +195,8 @@ impl Browser {
             labelling: None,
             label: Self::new_label(cx),
             find: cx.new(|cx| PathInput::new("find", "Find jobs", String::new(), cx)),
+            search: cx.new(|cx| PathInput::new("search", "Search", String::new(), cx)),
+            searching: false,
             job: Self::new_job_text(String::new(), cx),
             job_read: None,
             preview: None,
@@ -442,7 +448,28 @@ impl Browser {
             .count();
         let path = self.listed.as_deref();
         let jobs = path.is_some_and(|path| query::jobs_of(path).is_some());
+        let search = path.and_then(query::search_of);
+        let lines = search.is_some_and(|(names, ..)| !names);
         self.status = match (files, listing.truncated, &listing.notice) {
+            (n, true, _) if lines => format!("First {n} lines; search a smaller folder for all"),
+            (0, _, None) if lines => "Not found in the text of any file".into(),
+            (0, false, _) if search.is_some() && !lines => {
+                "No such file name; upper and lower case may differ".into()
+            }
+            (n, true, _) if search.is_some() => {
+                format!("{n} files shown, maybe not all; search a smaller folder")
+            }
+            (n, _, notice) if lines && n > 0 => {
+                let rows = &listing.rows;
+                let files = 1 + rows.windows(2).filter(|w| w[0].path != w[1].path).count();
+                let count = |n, one: &str| match n {
+                    1 => format!("1 {one}"),
+                    n => format!("{n} {one}s"),
+                };
+                let more = notice.as_ref().map(|text| format!(" · {text}"));
+                let (lines, files) = (count(n, "line"), count(files, "file"));
+                format!("{lines} in {files}{}", more.unwrap_or_default())
+            }
             (n, true, _) if path == Some(query::LABELS) => format!("First {n} labels"),
             (1, ..) if path == Some(query::LABELS) => "1 label".into(),
             (n, true, _) if jobs => format!("First {n} jobs; find fewer to see the rest"),
@@ -545,6 +572,9 @@ impl Browser {
                 shell::button("jobs", "Jobs", self.running.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.list_jobs(0, cx))),
             )
+            .child(shell::button("search-open", "Search", true).on_click(
+                cx.listener(|this, _, window, cx| this.show_search(!this.searching, window, cx)),
+            ))
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
@@ -552,6 +582,8 @@ impl Browser {
         let streams = self.listed.as_deref() == Some(query::STREAMS);
         let labels = self.listed.as_deref() == Some(query::LABELS);
         let jobs = self.listed.as_deref().and_then(query::jobs_of);
+        let search = self.listed.as_deref().and_then(query::search_of);
+        let lines = search.is_some_and(|(names, ..)| !names) && self.behind.is_none();
         // Rows stay readable while the path is edited, under their own path.
         let file = match (count, &self.listed) {
             _ if streams => "Stream".into(),
@@ -559,12 +591,17 @@ impl Browser {
             _ if jobs.is_some() => "Job".into(),
             (0, _) => "File".into(),
             _ if self.behind.is_some() => format!("History of {}", self.listing.rows[0].path),
-            (_, Some(path)) => format!("Files in {path}"),
+            (_, Some(path)) => match search {
+                Some((true, place, text)) => format!("Files named {text} in {place}"),
+                Some((_, place, text)) => format!("Lines with {text} in {place}"),
+                None => format!("Files in {path}"),
+            },
             (_, None) => format!("Open files in workspace {}", self.source.workspace),
         };
         let [rev, action, change, last] = match (streams, self.behind.is_some()) {
             (true, _) => ["", "Kind", "Workspace", "Parent"],
             _ if labels => ["", "", "", "Date"],
+            _ if lines => ["Rev", "", "", "Line"],
             _ if jobs.is_some_and(|(change, _)| change > 0) => ["Fixed", "Status", "User", "Date"],
             _ if jobs.is_some() => ["", "Status", "User", "Date"],
             (_, true) => ["Rev", "Action", "Change", "Date"],
@@ -594,6 +631,7 @@ impl Browser {
                             None if streams => "No streams to show.",
                             None if labels => "No labels to show.",
                             None if jobs.is_some() => "No jobs to show.",
+                            None if search.is_some() => "Nothing found.",
                             None => "No files to show. Press Ctrl+R to load.",
                         }),
                 )
@@ -607,6 +645,7 @@ impl Browser {
                 );
                 s.child(preview::files(list, self, cx))
             })
+            .when(self.searching, |s| s.child(act::search(self, cx)))
             .child(act::bar(self, cx))
             .children(self.preview.as_ref().map(|p| preview::render(p, cx)))
     }
@@ -620,6 +659,9 @@ impl Browser {
     ) -> Vec<gpui::Stateful<Div>> {
         // One window has one active item: that of the list with the focus.
         let focused = self.files.is_focused(window);
+        let search = self.listed.as_deref().and_then(query::search_of);
+        let place = search.and_then(|(_, scope, _)| scope.split_once("..."));
+        let place = place.map_or(String::new(), |(folder, _)| folder.to_string());
         // Measuring asks for one row; keep the range that was really shown.
         if range.len() > 1 {
             self.visible = range.clone();
@@ -652,6 +694,9 @@ impl Browser {
                         format!("{path}, {action}, parent {filetype}")
                     }
                     Kind::Stream => format!("{path}, {action}, parent {filetype}, {change}"),
+                    Kind::Depot if !note.is_empty() => {
+                        format!("{path}, {rev}, line {filetype}, {note}")
+                    }
                     _ if !note.is_empty() => {
                         format!("{path}, {rev}, {action}, needs resolving, {change}, {filetype}")
                     }
@@ -660,6 +705,10 @@ impl Browser {
                 let (path, action) = match kind {
                     Kind::Past => (note, action),
                     Kind::Label | Kind::Job if !note.trim().is_empty() => {
+                        (format!("{path}: {note}"), action)
+                    }
+                    Kind::Depot if !note.is_empty() => {
+                        let path = path.strip_prefix(&place).unwrap_or(&path);
                         (format!("{path}: {note}"), action)
                     }
                     _ if note.is_empty() => (path, action),
@@ -720,11 +769,17 @@ impl Render for Browser {
             .aria_label("ForceCraft depot browser")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Load, window, cx| {
-                match this.find.read(cx).focus().is_focused(window) {
-                    true => this.find_jobs(cx),
-                    false => this.load(cx),
+                if this.find.read(cx).focus().is_focused(window) {
+                    this.find_jobs(cx)
+                } else if this.search.read(cx).focus().is_focused(window) {
+                    this.start_search(false, cx)
+                } else {
+                    this.load(cx)
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &Search, window, cx| this.show_search(true, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &LoadOpen, _, cx| this.fill(None, cx)))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
@@ -788,6 +843,7 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-r", Load, None),
         KeyBinding::new("ctrl-o", LoadOpen, None),
+        KeyBinding::new("ctrl-f", Search, None),
         KeyBinding::new("escape", Cancel, None),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -1245,7 +1301,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         // Past the button, into the list.
-        cx.simulate_keystrokes("tab tab tab tab tab tab down down enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab down down enter");
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
@@ -1509,7 +1565,7 @@ mod tests {
         assert!(tree.contains("Changelist 7: fix, 1 file"), "{tree}");
 
         // Neither a changelist nor a new file has text on the server.
-        cx.simulate_keystrokes("tab tab tab tab enter down enter");
+        cx.simulate_keystrokes("tab tab tab tab tab enter down enter");
         view.read_with(cx, |this, _| {
             assert!(this.failed && this.running.is_none(), "{}", this.status);
         });
@@ -2167,6 +2223,103 @@ mod tests {
         view.read_with(cx, |this, _| {
             assert_eq!(this.listed.as_deref(), Some("//...@rel"))
         });
+    }
+
+    #[gpui::test]
+    fn text_and_names_are_searched_and_a_line_is_opened(cx: &mut TestAppContext) {
+        use query::tests::{file, message, serve_all};
+        let (port, server) = serve_all(vec![
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-grep"));
+                let args = [
+                    &b"-F"[..],
+                    b"-i",
+                    b"-n",
+                    b"-e",
+                    b"-a b",
+                    b"//depot/x/...@lab",
+                ];
+                assert_eq!(command.args(), args);
+                for line in ["2", "3"] {
+                    let row = [
+                        ("code0", "369105429"),
+                        ("fmt0", "%depotFile%%depotRev%:%linenumber%:%linecontent%"),
+                        ("depotFile", "//depot/x/y/a.txt"),
+                        ("depotRev", "#4"),
+                        ("linenumber", line),
+                        ("linecontent", "\tone -a b"),
+                        ("func", "client-Message"),
+                    ];
+                    send(out, &message(&row));
+                }
+            }),
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-print"));
+                assert!(command.args().contains(&&b"//depot/x/y/a.txt#4"[..]));
+                let text = [
+                    ("data", "first\n\tone -a b\n"),
+                    ("func", "client-OutputText"),
+                ];
+                send(out, &message(&text));
+            }),
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-files"));
+                let args = [&b"-e"[..], b"-m", b"5001", b"//depot/...7*"];
+                assert_eq!(command.args(), args);
+                send(out, &file(7));
+                let mut deeper = file(8);
+                deeper.fields.retain(|(key, _)| key != b"depotFile");
+                deeper.put("depotFile", "//depot/7/other.txt");
+                send(out, &deeper);
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(
+                test_config(port),
+                None,
+                "//depot/x/*@lab".into(),
+                window,
+                cx,
+            )
+        });
+        cx.simulate_accessibility_activation();
+        let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        cx.simulate_keystrokes("ctrl-f enter");
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.failed, "{}", this.status);
+            this.search
+                .update(cx, |field, cx| field.set_text("-a b", window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert_eq!(this.status, "2 lines in 1 file"));
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("a.txt, #4, line 2, one -a b"), "{tree}");
+        press(cx, "row-0");
+        view.update_in(cx, |this, window, cx| {
+            assert_eq!(this.status, "//depot/x/y/a.txt#4, line 2");
+            for (path, text) in [("//depot/x", "7"), ("//depot/...", "7#1")] {
+                this.path
+                    .update(cx, |field, cx| field.set_text(path, window, cx));
+                this.search
+                    .update(cx, |field, cx| field.set_text(text, window, cx));
+                this.start_search(true, cx);
+                assert!(this.failed && this.running.is_none(), "{path} {text}");
+            }
+            this.search
+                .update(cx, |field, cx| field.set_text("7", window, cx));
+        });
+        press(cx, "search-names");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file");
+            assert_eq!(this.listing.rows[0].path, "//depot/7.txt");
+        });
+        server.join().unwrap();
     }
 
     #[gpui::test]

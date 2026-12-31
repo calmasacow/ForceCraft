@@ -360,6 +360,48 @@ impl Browser {
         cx.defer_in(window, |this, _, cx| this.load(cx));
     }
 
+    /// Shows the search field and goes there, or hides it.
+    pub fn show_search(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = show;
+        let focus = match show {
+            true => self.search.read(cx).focus().clone(),
+            false => self.files.clone(),
+        };
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Searches the folder in the path field for the text, or for files with it
+    /// in their names.
+    pub fn start_search(&mut self, names: bool, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let text = self.search.read(cx).text().to_string();
+        // Spaces around a name are a slip, in a text they may be meant.
+        let text = if names { text.trim() } else { &text };
+        if text.trim().is_empty() || text.contains(char::is_control) {
+            return self.refuse("Enter what to search for first".into(), cx);
+        }
+        if names && (text.contains(['#', '@', '%']) || text.contains("...")) {
+            let reason = "File names: # @ % and ... cannot be searched for here; use fcc files";
+            return self.refuse(reason.into(), cx);
+        }
+        let path = self.path.read(cx).text().trim().to_string();
+        let (place, rev) = path.split_at(path.find(['#', '@']).unwrap_or(path.len()));
+        let folder = place
+            .strip_suffix("...")
+            .or(place.strip_suffix('*'))
+            .unwrap_or(place);
+        let odd = folder.contains('*') || folder.contains("...") || !folder.ends_with('/');
+        if odd || query::depot_path(&path).is_err() {
+            let reason = "Depot path: enter the folder to search, such as //depot/main/...";
+            return self.refuse(reason.into(), cx);
+        }
+        let scope = format!("{folder}...{rev}");
+        self.fill(Some(query::search_path(names, &scope, text)), cx);
+    }
+
     /// Lists the jobs that fit the field, for this changelist or none.
     pub fn list_jobs(&mut self, change: u32, cx: &mut Context<Self>) {
         let find = self.find.read(cx).text().trim().to_string();
@@ -993,7 +1035,10 @@ fn target(browser: &Browser) -> u32 {
 
 /// Everything below the listed folder, also where the list stops at it.
 fn folder(browser: &Browser) -> Option<String> {
-    let listed = browser.listed.as_deref()?;
+    let listed = browser
+        .listed
+        .as_deref()
+        .filter(|path| path.starts_with("//"))?;
     let folder = listed.strip_suffix("...").or(listed.strip_suffix('*'))?;
     folder.ends_with('/').then(|| format!("{folder}..."))
 }
@@ -1324,6 +1369,30 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         )
         .child(line().children([place, create, read, describe, remove]))
     })
+}
+
+/// The field to search with, above the other buttons.
+pub fn search(browser: &Browser, cx: &mut Context<Browser>) -> Div {
+    let idle = browser.running.is_none();
+    let find = |id, label, names| {
+        button(id, label, idle)
+            .on_click(cx.listener(move |this, _, _, cx| this.start_search(names, cx)))
+    };
+    div()
+        .flex()
+        .items_end()
+        .gap_3()
+        .px_4()
+        .pt_2()
+        .bg(rgb(crate::PANEL))
+        .border_t_1()
+        .border_color(rgb(crate::BORDER))
+        .child(labelled(
+            "Search the folder in the depot path",
+            &browser.search,
+        ))
+        .child(find("search-text", "Find in text", false))
+        .child(find("search-names", "Find in file names", true))
 }
 
 fn job(browser: &Browser) -> Option<&query::Row> {

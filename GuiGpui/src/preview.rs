@@ -2,7 +2,9 @@
 
 use crate::query::{self, Kind, Row};
 use crate::shell::button;
-use crate::{Bottom, Browser, PageDown, PageUp, Top, ACCENT, ADDED, BORDER, ERROR, MUTED, PANEL};
+use crate::{
+    Bottom, Browser, PageDown, PageUp, Top, ACCENT, ADDED, BORDER, ERROR, MUTED, PANEL, SELECTION,
+};
 use forcecraft_client::net::CancelToken;
 use forcecraft_client::query::Body;
 use gpui::{
@@ -44,6 +46,8 @@ pub struct Preview {
     pub changes: bool,
     /// The longest line decides how far the text scrolls sideways.
     widest: usize,
+    /// The line that was searched for.
+    found: Option<usize>,
     visible: Range<usize>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -104,6 +108,8 @@ impl Browser {
             Kind::Open => format!("{}{} without your edits", row.path, row.rev),
             _ => format!("{}{}", row.path, row.rev),
         };
+        let found = row.filetype.parse::<usize>().ok();
+        let found = found.filter(|_| row.kind == Kind::Depot && !row.note.is_empty());
         let spec = match text_of(row) {
             _ if job.is_some() => String::new(),
             Ok(spec) => spec,
@@ -132,6 +138,7 @@ impl Browser {
             let _ = this.update(cx, |this, cx| {
                 if let Some((lines, cut)) = this.settle(result, cx) {
                     this.show_lines(title, lines, cut, false, cx);
+                    this.show_found(found, cx);
                 }
             });
         })
@@ -278,6 +285,7 @@ impl Browser {
             widest: widest.unwrap_or(0),
             lines,
             changes,
+            found: None,
             visible: 0..0,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle().tab_stop(true),
@@ -285,6 +293,25 @@ impl Browser {
         // Keep the row in sight in the list that just became shorter.
         self.scroll
             .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+        self.say(status, cx);
+    }
+
+    /// Scrolls to the line with this number, counted from 1.
+    fn show_found(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
+        let (Some(line), Some(preview)) = (line, &mut self.preview) else {
+            return;
+        };
+        let ix = line.saturating_sub(1);
+        if ix >= preview.lines.len() {
+            let title = &preview.title;
+            let status = format!("Line {line} of {title} is not in the part shown here");
+            return self.say(status, cx);
+        }
+        preview.found = Some(ix);
+        preview
+            .scroll
+            .scroll_to_item_strict(ix, ScrollStrategy::Center);
+        let status = format!("{}, line {line}", preview.title);
         self.say(status, cx);
     }
 
@@ -472,6 +499,7 @@ fn text_rows(
                 .text_sm()
                 .when_some(preview.font, |s, font| s.font_family(font))
                 .whitespace_nowrap()
+                .when(preview.found == Some(ix), |s| s.bg(rgb(SELECTION)))
                 .when(preview.changes, |s| match line.as_bytes().first() {
                     Some(b'+') => s.text_color(rgb(ADDED)),
                     Some(b'-') => s.text_color(rgb(ERROR)),
