@@ -325,6 +325,8 @@ impl Browser {
         if self.running.is_some() || row.kind != Kind::Open {
             return;
         }
+        // Not under the name of another file.
+        self.preview = None;
         if row.action.ends_with("delete") {
             let reason = format!("{} is open for delete, so there are no edits", row.path);
             return self.refuse(reason, cx);
@@ -332,7 +334,6 @@ impl Browser {
         match text_of(row) {
             Ok(_) => {
                 let task = Task::Changes(row.path.clone(), row.rev.clone());
-                self.preview = None;
                 self.start(task, cx);
             }
             Err(reason) => self.refuse(reason, cx),
@@ -756,7 +757,9 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
             )
         });
-    bar.child(buttons).when(open, |s| {
+    // Differences get the room of the lines below; closing them brings it back.
+    let reading = browser.preview.as_ref().is_some_and(|text| text.changes) && !moving;
+    bar.child(buttons).when(open && !reading, |s| {
         let label = match number {
             0 => "Description",
             _ => "Description (empty: keep the present one)",

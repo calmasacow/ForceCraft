@@ -41,7 +41,7 @@ pub struct Preview {
     font: Option<&'static str>,
     lines: Vec<SharedString>,
     /// The lines start with a sign that says what happened to them.
-    changes: bool,
+    pub changes: bool,
     /// The longest line decides how far the text scrolls sideways.
     widest: usize,
     visible: Range<usize>,
@@ -97,6 +97,7 @@ impl Browser {
         if self.running.is_some() {
             return;
         }
+        self.preview = None;
         let title = match row.kind {
             Kind::Open => format!("{}{} without your edits", row.path, row.rev),
             _ => format!("{}{}", row.path, row.rev),
@@ -110,7 +111,6 @@ impl Browser {
             Err(reason) => return self.refuse(reason, cx),
         };
         let (cancel, proxy) = (self.occupy("Reading the file…", cx), self.proxy.clone());
-        self.preview = None;
         let work = cx.background_spawn(async move {
             let read = |cancel: &CancelToken| {
                 forcecraft_client::query::file(&cfg, &spec, MAX_BYTES, cancel, proxy.as_ref())
@@ -183,6 +183,7 @@ impl Browser {
         if self.running.is_some() {
             return;
         }
+        self.preview = None;
         let old = rows.get(self.cursor + 1);
         if old.is_none() && self.listing.truncated {
             let reason = "The revision before this one is not in the list; use fcc diff2";
@@ -203,7 +204,6 @@ impl Browser {
             Err(reason) => return self.refuse(reason, cx),
         };
         let (cancel, proxy) = (self.occupy("Comparing…", cx), self.proxy.clone());
-        self.preview = None;
         let work = cx.background_spawn(async move {
             let (before, after) = (before.as_deref(), after.as_deref());
             forcecraft_client::query::differences(&cfg, before, after, &cancel, proxy.as_ref())
@@ -395,7 +395,7 @@ pub fn render(preview: &Preview, cx: &mut Context<Browser>) -> Stateful<Div> {
                         .child(preview.title.clone()),
                 )
                 .child(
-                    button("close-preview", "Close file", true).on_click(
+                    button("close-preview", "Close text", true).on_click(
                         cx.listener(|this, _, window, cx| this.close_preview(window, cx)),
                     ),
                 ),

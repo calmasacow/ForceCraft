@@ -1810,11 +1810,14 @@ mod tests {
             );
             assert!(this.ask.is_none() && this.preview.is_some() && this.cursor == 1);
         });
+        // They take the place of the changelist lines until they are closed.
+        assert!(cx.debug_bounds("submit").is_none());
         click("changes", cx);
         server.join().unwrap();
         view.read_with(cx, |this, _| {
             assert!(this.failed && this.preview.is_none(), "{}", this.status);
         });
+        assert!(cx.debug_bounds("submit").is_some());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
