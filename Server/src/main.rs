@@ -29360,8 +29360,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 let blocked = {
                     let st = state.read_ok();
-                    let shelf = requested_change.and_then(|n| shelf_blocks_submit(&st, n));
-                    shelf.or_else(|| half_move(&st, &opened))
+                    let refused = requested_change.and_then(|n| {
+                        submitted_blocks_submit(&st, n).or_else(|| shelf_blocks_submit(&st, n))
+                    });
+                    refused.or_else(|| half_move(&st, &opened))
                 };
                 if let Some(message) = blocked {
                     send_message_line(
@@ -30347,6 +30349,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 global: false,
                             },
                         );
+                        // The number is history now; what was not submitted
+                        // would otherwise rewrite it with the next submit.
+                        let rest = st.opened.values().filter(|open| open.change == change);
+                        let rest: Vec<String> = rest.map(OpenedFile::key).collect();
+                        for key in rest {
+                            if let Some(open) = st.opened.get_mut(&key) {
+                                open.change = 0;
+                            }
+                        }
                         let mut closed_jobs = Vec::new();
                         for (job, list) in st.fixes.iter_mut() {
                             for f in list.iter_mut() {
@@ -30713,13 +30724,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let change_field = spec_field(&spec, "Change").unwrap_or_default();
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let listed = change_form_files(&spec);
                     let mut st = state.write_ok();
-                    let num = if change_field == "new" || change_field.is_empty() {
+                    let new = change_field == "new" || change_field.is_empty();
+                    let mut moves = (Vec::new(), Vec::new());
+                    let num = if new {
                         let n = st.next_change;
+                        match change_file_moves(&st, n, &user, &client, listed.as_deref()) {
+                            Ok(found) => moves = found,
+                            Err(path) => {
+                                drop(st);
+                                refuse_change_file(&mut stream, &path)?;
+                                continue;
+                            }
+                        }
                         st.next_change += 1;
-                        // Creating a changelist is side-effect free: default
-                        // opens stay in the default changelist until an
-                        // explicit `reopen -c N`.
                         st.changes.insert(
                             n,
                             ChangeRecord {
@@ -30762,13 +30781,47 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue;
                         }
+                        match change_file_moves(&st, n, &user, &client, listed.as_deref()) {
+                            Ok(found) => moves = found,
+                            Err(path) => {
+                                drop(st);
+                                refuse_change_file(&mut stream, &path)?;
+                                continue;
+                            }
+                        }
                         if let Some(rec) = st.changes.get_mut(&n) {
                             rec.description = desc.clone();
                         }
                         n
                     };
+                    let (joining, leaving) = moves;
+                    for (keys, change) in [(&joining, num), (&leaving, 0)] {
+                        for key in keys {
+                            if let Some(open) = st.opened.get_mut(key) {
+                                open.change = change;
+                            }
+                        }
+                    }
                     let count = st.opened.values().filter(|o| o.change == num).count();
                     drop(st);
+                    if !new {
+                        let some = |keys: &[String]| match keys.len() {
+                            0 => String::new(),
+                            n => n.to_string(),
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "318773448",
+                            "Change %change% updated[, adding %added% file(s)][, removing %removed% file(s)].",
+                            &[
+                                ("change", &num.to_string()),
+                                ("added", &some(&joining)),
+                                ("removed", &some(&leaving)),
+                            ],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let work = if count > 0 { count.to_string() } else { String::new() };
                     send_message_line(
                         &mut stream,
@@ -32512,6 +32565,73 @@ fn half_move(st: &State, opened: &[OpenedFile]) -> Option<String> {
         "{} was moved together with {}, which is open in {list}. Submit both at once.",
         other.moved, other.depot_file
     ))
+}
+
+/// Older servers left files open under a number they had submitted. Submitting
+/// those would replace that change in the history.
+fn submitted_blocks_submit(st: &State, change: u32) -> Option<String> {
+    let record = st.changes.get(&change)?;
+    matches!(record.status.as_str(), "" | "submitted").then(|| {
+        format!(
+            "Change {change} is already submitted. Move its open files with \
+             'reopen -c default', then submit them."
+        )
+    })
+}
+
+/// The depot paths a changelist form names, or `None` when it has no such field.
+fn change_form_files(spec: &str) -> Option<Vec<String>> {
+    let lines = spec_field(spec, "Files")?;
+    let paths = lines.lines().map(|line| line.split('#').next().unwrap_or("").trim());
+    Some(paths.filter(|path| !path.is_empty()).map(str::to_string).collect())
+}
+
+/// The open files, by key, that join and that leave `change` when a form lists
+/// `listed`. A move goes as a whole. Without a list nothing moves: older clients
+/// send only the description. The error is a file that cannot join.
+fn change_file_moves(
+    st: &State,
+    change: u32,
+    user: &str,
+    client: &str,
+    listed: Option<&[String]>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let Some(listed) = listed else { return Ok(Default::default()) };
+    let mine = st.opened.values().filter(|o| o.client.is_empty() || o.client == client);
+    let mine: HashMap<&str, &OpenedFile> = mine.map(|o| (o.depot_file.as_str(), o)).collect();
+    let record = st.changes.get(&change);
+    let mut chosen = Vec::new();
+    for path in listed {
+        match mine.get(path.as_str()) {
+            Some(open) => chosen.push((*open).clone()),
+            // `change -o` lists the shelved files when none is open.
+            None if record.is_some_and(|rec| rec.files.contains(path)) => {}
+            None => return Err(path.clone()),
+        }
+    }
+    add_move_halves(st, &mut chosen);
+    let takes = record.is_none() || takes_open_files(st, change, user, client);
+    let mut joining = Vec::new();
+    for open in chosen.iter().filter(|open| open.change != change) {
+        if open.change != 0 || !takes {
+            return Err(open.depot_file.clone());
+        }
+        joining.push(open.key());
+    }
+    let kept: HashSet<String> = chosen.iter().map(OpenedFile::key).collect();
+    let leaving = mine.values().filter(|o| o.change == change).map(|o| o.key());
+    Ok((joining, leaving.filter(|key| !kept.contains(key)).collect()))
+}
+
+/// Answers a changelist form naming a file the changelist cannot take.
+fn refuse_change_file(stream: &mut impl Write, path: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "805379467",
+        "%depotFile% is not open in this workspace's default changelist, so it can't be added. Nothing was changed.",
+        &[("depotFile", path)],
+    )?;
+    send_release(stream)
 }
 
 /// A submitted changelist keeps no shelf, so its shelved files would be lost.
@@ -61840,6 +61960,69 @@ mod admin_surface_tests {
             "an unknown change claimed creation: {rendered}"
         );
         assert!(!state.read_ok().changes.contains_key(&77));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changelist_form_moves_the_files_it_lists() {
+        let _env = env_guard();
+        let root = scratch("change-files");
+        clear_log_env();
+        let state = admin_state();
+        for (path, moved) in [("a", ""), ("b", ""), ("old", "//depot/new"), ("new", "//depot/old")]
+        {
+            let open = OpenedFile {
+                moved: moved.to_string(),
+                epoch: 0,
+                depot_file: format!("//depot/{path}"),
+                action: "edit".to_string(),
+                local_file: format!("/ws/{path}"),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            };
+            state.write_ok().opened.insert(open.key(), open);
+        }
+        let save = |form: &str| {
+            let mut message = request("dm-UpdateChangeSpec", "alice", "wsa");
+            message.put("data", form);
+            text(&run(&root, &state, &[message]))
+        };
+        let holds = |change: u32| {
+            let st = state.read_ok();
+            let open = st.opened.values().filter(|open| open.change == change);
+            let mut names: Vec<String> =
+                open.map(|open| open.depot_file.replace("//depot/", "")).collect();
+            names.sort();
+            names.join(" ")
+        };
+        let said = save("Change:\tnew\n\nDescription:\n\tx\n\nFiles:\n\t//depot/a\t# edit\n");
+        assert!(said.contains("created"), "{said}");
+        let number = state.read_ok().next_change - 1;
+        assert_eq!((holds(number), holds(0)), ("a".into(), "b new old".into()));
+        let form = |files: &str| format!("Change:\t{number}\n\nDescription:\n\ty\n{files}");
+        // An older client sends the description alone.
+        assert!(save(&form("")).contains("updated"));
+        assert_eq!(holds(number), "a");
+        save(&form("\nFiles:\n\t//depot/b\n\t//depot/new\n"));
+        assert_eq!((holds(number), holds(0)), ("b new old".into(), "a".into()));
+        // One wrong file, and nothing changes.
+        for files in ["Files:\n\t//depot/a\n\t//depot/none\n", "Files:\n\t//depot/...\n"] {
+            let said = save(&form(files).replace("\ty\n", "\tz\n"));
+            assert!(said.contains("can't be added"), "{said}");
+        }
+        let taken = save("Change:\tnew\n\nDescription:\n\tx\n\nFiles:\n\t//depot/b\n");
+        assert!(taken.contains("can't be added"), "{taken}");
+        assert_eq!(state.read_ok().next_change, number + 1);
+        assert_eq!(state.read_ok().changes[&number].description, "y");
+        assert_eq!(holds(number), "b new old");
+        save(&form("\nFiles:\n"));
+        assert_eq!(holds(number), "");
+        // Files an older server left under a submitted number.
+        state.write_ok().changes.get_mut(&number).unwrap().status = "submitted".into();
+        let refused = submitted_blocks_submit(&state.read_ok(), number);
+        assert!(refused.unwrap().contains("already submitted"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
