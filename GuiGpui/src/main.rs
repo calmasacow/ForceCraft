@@ -578,9 +578,16 @@ impl Browser {
                     Kind::Change if filetype.is_empty() => format!("{path}, {action}"),
                     Kind::Change => format!("{path}, {action}, {filetype}"),
                     Kind::Past => format!("{rev}, {action}, {change}, {filetype}, {note}"),
+                    _ if !note.is_empty() => {
+                        format!("{path}, {rev}, {action}, needs resolving, {change}, {filetype}")
+                    }
                     _ => format!("{path}, {rev}, {action}, {change}, {filetype}"),
                 };
-                let path = if kind == Kind::Past { note } else { path };
+                let (path, action) = match kind {
+                    Kind::Past => (note, action),
+                    _ if note.is_empty() => (path, action),
+                    _ => (path, format!("{action}, {note}")),
+                };
                 cells([path, rev, action, change, filetype].map(SharedString::from))
                     .id(ix)
                     .debug_selector(|| format!("row-{ix}"))
@@ -1818,6 +1825,135 @@ mod tests {
             assert!(this.failed && this.preview.is_none(), "{}", this.status);
         });
         assert!(cx.debug_bounds("submit").is_some());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_conflict_is_resolved_and_a_version_lost_only_after_a_question(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.to_str().unwrap().to_string();
+        let workspace = || -> Reply {
+            let form = format!("Client:\tws\n\nUpdate:\t2026/12/30\n\nRoot:\t{root}\n");
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let open = |unresolved: bool| -> Vec<Reply> {
+            vec![
+                Box::new(|_, _| ()),
+                Box::new(|_, _| ()),
+                Box::new(move |command, stream| {
+                    assert_eq!(command.func(), Some("user-opened"));
+                    let mut fields = vec![
+                        ("depotFile", "//depot/a"),
+                        ("workRev", "#2"),
+                        ("action", "edit"),
+                        ("change", "default change"),
+                        ("func", "client-FstatInfo"),
+                    ];
+                    if unresolved {
+                        fields.insert(0, ("unresolved", "1"));
+                    }
+                    send(stream, &message(&fields));
+                }),
+            ]
+        };
+        let resolve = |flag: &'static str, said: &'static [&'static str]| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-resolve"));
+                assert_eq!(command.args(), [flag.as_bytes(), b"//depot/a"]);
+                for text in said {
+                    let said = [
+                        ("code0", "318773565"),
+                        ("fmt0", *text),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&said));
+                }
+            })
+        };
+        let mut replies = open(true);
+        replies.push(workspace());
+        for (flag, said, unresolved) in [
+            (
+                "-am",
+                &["Diff chunks: 1", "//ws/a - resolve skipped."][..],
+                true,
+            ),
+            (
+                "-am",
+                &["Non-text diff: 1", "//ws/a - resolve skipped."],
+                true,
+            ),
+            ("-af", &["//ws/a - edit from //depot/a"], true),
+            ("-at", &["//ws/a - copy from //depot/a"], true),
+            ("-ay", &["//ws/a - ignored //depot/a"], true),
+            ("-am", &[], true),
+            ("-am", &["//ws/a - merge from //depot/a"], false),
+        ] {
+            replies.push(workspace());
+            replies.push(resolve(flag, said));
+            replies.extend(open(unresolved));
+        }
+        let (port, server) = serve_all(replies);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        click("open-files", cx);
+        // Offered only for the file that needs it.
+        assert!(cx.debug_bounds("merge").is_none());
+        view.update(cx, |this, cx| {
+            this.cursor = 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("needs resolving"), "{tree}");
+        click("merge", cx);
+        says("The server says this workspace is in", false, cx);
+        click("act", cx);
+        says("changed the same lines", true, cx);
+        click("merge", cx);
+        says("is not text", true, cx);
+        click("merge-mark", cx);
+        says("edit it, then submit", false, cx);
+        // Each loss is asked about on its own.
+        click("take-theirs", cx);
+        says("Your changes are lost", false, cx);
+        click("keep-mine", cx);
+        says("undoes their change", false, cx);
+        click("take-theirs", cx);
+        says("Your changes are lost", false, cx);
+        click("take-theirs", cx);
+        says("as submitted by the others", false, cx);
+        click("keep-mine", cx);
+        click("keep-mine", cx);
+        says("stays as it is here", false, cx);
+        click("merge", cx);
+        says("the server gave no answer", true, cx);
+        click("merge", cx);
+        says("now has both changes", false, cx);
+        assert!(cx.debug_bounds("merge").is_none());
+        server.join().unwrap();
         std::fs::remove_dir_all(&base).unwrap();
     }
 

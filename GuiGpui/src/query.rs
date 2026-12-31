@@ -13,7 +13,8 @@ pub enum Kind {
     /// A submitted revision.
     #[default]
     Depot,
-    /// Open in the workspace; the revision is the one it was opened from.
+    /// Open in the workspace; the revision is the one the workspace has. A note
+    /// says that it has to be resolved.
     Open,
     /// Heads the open files of one changelist. The action is their number, the
     /// file type is `shelved` if the server keeps copies for the changelist.
@@ -187,7 +188,7 @@ pub fn open_files(
             action: file.action,
             change: change.clone(),
             filetype: file.filetype,
-            note: String::new(),
+            note: if file.unresolved { "resolve" } else { "" }.into(),
         }));
     }
     Ok(Listing {

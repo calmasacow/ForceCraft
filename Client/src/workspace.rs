@@ -946,6 +946,115 @@ pub fn act(
     said.ok_or_else(|| "the server gave no answer".into())
 }
 
+/// How to settle an open file that someone else submitted meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolve {
+    /// Takes both changes, unless they touch the same lines.
+    Merge,
+    /// The same, but writes both versions of such lines into the file.
+    Mark,
+    /// Leaves the file alone. Submitting it undoes the other change.
+    Mine,
+    /// Replaces the file; the changes of the user are lost.
+    Theirs,
+}
+
+/// Settles the open file `path`, a depot path. `root` is as for [`act`]. Never
+/// tries twice. Returns what happened.
+pub fn resolve(
+    cfg: &Config,
+    root: &str,
+    how: Resolve,
+    path: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    if !path.starts_with("//") || !plain(path) {
+        return Err("This name cannot be requested safely; use fcc".into());
+    }
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let flag = match how {
+        Resolve::Merge => "-am",
+        Resolve::Mark => "-af",
+        Resolve::Mine => "-ay",
+        Resolve::Theirs => "-at",
+    };
+    let mut lines = Lines::default();
+    let args = [flag.to_string(), path.to_string()];
+    let session =
+        Session::open_with_proxy_and_cancel_report(&cfg, &mut lines, Some(cancel.clone()), proxy)
+            .map_err(RunFailure::message)?;
+    let outcome = session
+        .run_cancellable("user-resolve", &args)
+        .map_err(|failure| {
+            format!(
+                "{}. The server may already have done it; look before trying again",
+                failure.message()
+            )
+        })?;
+    if outcome.error {
+        let refused = lines
+            .refused
+            .unwrap_or_else(|| "the server refused the request".into());
+        return Err(crate::query::display(&refused));
+    }
+    // The last line says what became of the file.
+    let last = lines.said.last().map(String::as_str).unwrap_or_default();
+    let has = |word: &str| last.contains(&format!(" - {word}"));
+    if has("resolve skipped.") {
+        return Err(
+            match lines.said.iter().any(|line| line.starts_with("Non-text")) {
+                true => format!("{path} is not text, so both changes cannot be merged; keep one"),
+                false => format!(
+                    "Both of you changed the same lines of {path}. Nothing changed; \
+                 merge with marks, or keep one version"
+                ),
+            },
+        );
+    }
+    if has("merge from ") {
+        Ok(format!(
+            "{path} now has both changes; look at it, then submit"
+        ))
+    } else if has("edit from ") {
+        Ok(format!(
+            "{path} has both versions between <<<<<<< and >>>>>>>; edit it, then submit"
+        ))
+    } else if has("copy from ") {
+        Ok(format!("{path} is now as submitted by the others"))
+    } else if has("ignored ") {
+        Ok(format!("{path} stays as it is here"))
+    } else {
+        Err("the server gave no answer".into())
+    }
+}
+
+#[derive(Default)]
+struct Lines {
+    said: Vec<String>,
+    refused: Option<String>,
+}
+
+impl Ui for Lines {
+    fn line(&mut self, text: &str, error: bool) {
+        if error {
+            self.refused.get_or_insert_with(|| text.to_string());
+        } else if self.said.len() < 1000 {
+            // One line for each revision that was passed over.
+            self.said.push(text.to_string());
+        }
+    }
+
+    fn text(&mut self, _data: &[u8]) {}
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        Reply::default().password(prompt)
+    }
+}
+
 /// What to do with the shelf of a changelist: the copies the server keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shelf {

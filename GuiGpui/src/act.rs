@@ -7,7 +7,7 @@ use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
-use forcecraft_client::workspace::{self, Action, Edit, Shelf, Submission};
+use forcecraft_client::workspace::{self, Action, Edit, Resolve, Shelf, Submission};
 use gpui::{
     actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions,
 };
@@ -27,6 +27,7 @@ pub enum Task {
     Add(Vec<PathBuf>),
     Shelf(Shelf, u32),
     Edit(Edit),
+    Resolve(Resolve, String),
     /// Finds an open file on the disk, to ask for its new name.
     Place(String),
     Rename(String, PathBuf),
@@ -43,6 +44,8 @@ pub enum Ask {
     Folder(String, Task),
     /// A shelf is lost.
     Shelf(Shelf),
+    /// One of two versions is lost.
+    Resolve(Resolve),
     Submit,
     /// Closing the window while the server still has to answer.
     Close,
@@ -157,6 +160,29 @@ impl Browser {
             return self.start(Task::Shelf(what, change.number), cx);
         }
         self.ask = Some(Ask::Shelf(what));
+        self.say(question, cx);
+    }
+
+    /// Asks first where one version would be lost.
+    fn press_resolve(&mut self, how: Resolve, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.listed.is_some() {
+            return;
+        }
+        let confirmed = self.ask.take() == Some(Ask::Resolve(how));
+        let Some(path) = unresolved(self) else {
+            return self.refuse("This file needs no resolving".into(), cx);
+        };
+        let question = match how {
+            Resolve::Mine => {
+                format!("Keep {path} as it is here? A submit then undoes their change")
+            }
+            Resolve::Theirs => format!("Replace {path} with their version? Your changes are lost"),
+            Resolve::Merge | Resolve::Mark => String::new(),
+        };
+        if confirmed || question.is_empty() {
+            return self.start(Task::Resolve(how, path), cx);
+        }
+        self.ask = Some(Ask::Resolve(how));
         self.say(question, cx);
     }
 
@@ -363,6 +389,7 @@ impl Browser {
             Task::Shelf(Shelf::Delete, _) => ("Deleting the shelf…", false),
             Task::Shelf(..) => ("Shelving…", true),
             Task::Edit(_) => ("Changing the changelist…", false),
+            Task::Resolve(..) => ("Resolving…", false),
             Task::Place(_) => ("Looking for the file…", false),
             Task::Rename(..) => ("Moving…", false),
             Task::Changes(..) => ("Comparing…", false),
@@ -406,6 +433,9 @@ impl Browser {
                     workspace::shelf(&cfg, &root, *what, *change, &seen, &cancel, proxy)
                 }
                 Task::Edit(what) => workspace::edit(&cfg, what, &cancel, proxy),
+                Task::Resolve(how, path) => {
+                    workspace::resolve(&cfg, &root, *how, path, &cancel, proxy)
+                }
                 Task::Submit(what) => workspace::submit(&cfg, &root, what, &seen, &cancel, proxy),
             };
             let same = match doing {
@@ -520,6 +550,12 @@ impl Browser {
 fn named(browser: &Browser) -> Option<String> {
     let row = browser.listing.rows.get(browser.cursor)?;
     (row.kind == Kind::Open && !row.action.contains("delete")).then(|| row.path.clone())
+}
+
+/// The chosen open file, if someone else submitted it meanwhile.
+fn unresolved(browser: &Browser) -> Option<String> {
+    let row = browser.listing.rows.get(browser.cursor)?;
+    (row.kind == Kind::Open && !row.note.is_empty()).then(|| row.path.clone())
 }
 
 struct Change {
@@ -649,6 +685,27 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             },
         ))
     });
+    let resolves = [
+        (Resolve::Merge, "merge", "Merge both changes", ""),
+        (Resolve::Mark, "merge-mark", "Merge with conflict marks", ""),
+        (Resolve::Mine, "keep-mine", "Keep mine", "Confirm keep mine"),
+        (
+            Resolve::Theirs,
+            "take-theirs",
+            "Take theirs",
+            "Confirm take theirs",
+        ),
+    ]
+    .map(|(how, id, label, confirm)| {
+        let asked = browser.ask == Some(Ask::Resolve(how));
+        button(id, if asked { confirm } else { label }, idle).on_click(cx.listener(
+            move |this, event: &gpui::ClickEvent, _, cx| {
+                if this.ask.is_none() || event.click_count() < 2 {
+                    this.press_resolve(how, cx);
+                }
+            },
+        ))
+    });
     let submit = match browser.ask {
         Some(Ask::Submit) => "Confirm submit",
         _ => "Submit changelist",
@@ -759,6 +816,8 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         });
     // Differences get the room of the lines below; closing them brings it back.
     let reading = browser.preview.as_ref().is_some_and(|text| text.changes) && !moving;
+    let settle = open && unresolved(browser).is_some();
+    let bar = bar.when(settle, |s| s.child(line().flex_wrap().children(resolves)));
     bar.child(buttons).when(open && !reading, |s| {
         let label = match number {
             0 => "Description",

@@ -32019,7 +32019,8 @@ fn sync_keeps_opened_file(
         let key = resolve_key(client, depot);
         let mut pending_sources = Vec::new();
         if let Some(prior) = st.resolves.get(&key) {
-            if prior.base_rev > 0 && prior.base_rev < base_rev {
+            // Once accepted, the workspace holds that revision too.
+            if !prior.resolved && prior.base_rev > 0 && prior.base_rev < base_rev {
                 base_rev = prior.base_rev;
             }
             // A repeated head move while the file stays open keeps every
@@ -38985,10 +38986,23 @@ fn send_opened(
     opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
     opened.truncate(max.unwrap_or(usize::MAX));
     let empty = opened.is_empty();
-    for of in opened {
-        let rev = files
-            .get(&of.depot_file)
-            .map(|r| format!("#{}", r.head_rev))
+    // The revision the workspace has, and whether a merge is waiting.
+    let known: Vec<(Option<u32>, bool)> = {
+        let st = state.read_ok();
+        let known = |of: &OpenedFile| {
+            let resolve = st.resolves.get(&resolve_key(&of.client, &of.depot_file));
+            (
+                st.have_rev.get(&have_key(&of.client, &of.depot_file)).copied(),
+                resolve.is_some_and(|record| !record.resolved),
+            )
+        };
+        opened.iter().map(known).collect()
+    };
+    for (of, (had, unresolved)) in opened.into_iter().zip(known) {
+        let rev = had
+            .filter(|rev| *rev > 0)
+            .or_else(|| files.get(&of.depot_file).map(|r| r.head_rev))
+            .map(|rev| format!("#{rev}"))
             .unwrap_or_else(|| "#1".to_string());
         let change = if of.change == 0 {
             "default change".to_string()
@@ -39007,18 +39021,18 @@ fn send_opened(
         } else {
             ("352327982", "%depotFile%%workRev% - %action% %change% (%type%)")
         };
-        send_message_line(
-            stream,
-            code,
-            fmt,
-            &[
-                ("depotFile", &of.depot_file),
-                ("workRev", &rev),
-                ("action", &of.action),
-                ("change", &change),
-                ("type", &ftype),
-            ],
-        )?;
+        let mut fields = vec![
+            ("depotFile", &*of.depot_file),
+            ("workRev", &*rev),
+            ("action", &*of.action),
+            ("change", &*change),
+            ("type", &*ftype),
+        ];
+        if unresolved {
+            // Not in the text; for windows that offer to resolve.
+            fields.push(("unresolved", "1"));
+        }
+        send_message_line(stream, code, fmt, &fields)?;
     }
     if empty {
         let message = if all {
@@ -43067,6 +43081,58 @@ mod stream_creation_tests {
             assert_eq!(st.have_rev.get(&hk), Some(&head), "{case}");
             assert_eq!(st.files[&depot].head_rev, head, "{case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `opened` names the revision the workspace has and says what has to be
+    /// resolved; an accepted revision is where the next merge starts.
+    #[test]
+    fn opened_shows_the_held_revision_and_what_to_resolve() {
+        let (root, state, ws) = case_workspace("opened-held");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let local = format!("{ws}/x.txt");
+        let hk = have_key("wsa", &depot);
+        {
+            let mut st = state.write_ok();
+            st.files.get_mut(&depot).unwrap().head_rev = 2;
+            st.have_rev.insert(hk.clone(), 1);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.clone(),
+                action: "edit".to_string(),
+                local_file: local.clone(),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let opened = || {
+            let frames = run(&root, &state, &[cwd_args("user-opened", &ws, &[])]);
+            let row = frames.iter().find(|f| f.get_str("depotFile").is_some()).unwrap();
+            (row.get_str("workRev").unwrap().to_string(), row.get_str("unresolved").is_some())
+        };
+        assert_eq!(opened(), ("#1".to_string(), false));
+        let key = resolve_key("wsa", &depot);
+        let sync = |head: u32, had: u32| {
+            let mut st = state.write_ok();
+            assert!(sync_keeps_opened_file(&mut st, "wsa", &local, &depot, head, had));
+            st.have_rev.insert(hk.clone(), head);
+            st.resolves[&key].base_rev
+        };
+        assert_eq!(sync(2, 1), 1);
+        assert_eq!(opened(), ("#2".to_string(), true));
+        // Not resolved yet, so the file still starts from the first one.
+        assert_eq!(sync(3, 2), 1);
+        {
+            let mut st = state.write_ok();
+            let record = st.resolves[&key].clone();
+            settle_resolve(&mut st, record, "merged");
+        }
+        assert_eq!(opened(), ("#3".to_string(), false));
+        assert_eq!(sync(4, 3), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 

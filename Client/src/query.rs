@@ -354,6 +354,8 @@ pub struct OpenFile {
     pub rev: String,
     pub action: String,
     pub filetype: String,
+    /// Someone submitted it meanwhile, and both versions have to be settled.
+    pub unresolved: bool,
 }
 
 /// A changelist that is not submitted, with its open files.
@@ -429,6 +431,7 @@ pub fn pending(
                 rev: field("workRev"),
                 action: field("action"),
                 filetype: field("type"),
+                unresolved: record["unresolved"].is_string(),
             };
             changes.entry(Reverse(number(record))).or_default().files.push(file);
         },
@@ -742,7 +745,7 @@ mod tests {
                 vec![
                     open("//depot/a", "change 7"),
                     open("//depot/b", "default change"),
-                    open("//depot/c", "change 7"),
+                    [open("//depot/c", "change 7"), vec![("unresolved", "1")]].concat(),
                 ],
             ),
         ];
@@ -766,6 +769,7 @@ mod tests {
             .map(|c| {
                 let files: Vec<_> = c.files.iter().map(|f| f.path.as_str()).collect();
                 assert_eq!(c.shelved, c.number == 8);
+                assert!(c.files.iter().all(|f| f.unresolved == (f.path == "//depot/c")));
                 (c.number, c.description.as_str(), files)
             })
             .collect();
