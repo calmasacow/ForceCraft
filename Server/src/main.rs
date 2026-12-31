@@ -37,6 +37,7 @@ mod hosted_ops;
 #[allow(dead_code)]
 mod hosted_review;
 mod clients;
+mod annotate;
 mod changes;
 mod grep;
 mod integrate;
@@ -18766,11 +18767,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-annotate" => {
-                for pattern in listing_operands(&msg, &[]) {
-                    let pattern = if pattern.is_empty() { pattern } else { depot_for(&cwd, &pattern) };
-                    send_annotate(&mut stream, state, root, &pattern, &user, metadata_store_reads(), wire_charset)?;
-                }
-                send_release(&mut stream)?;
+                annotate::answer(&mut stream, state, root, (&client, &user, &cwd), wire_charset, &msg)?;
             }
 
             "user-opened" => send_opened(&mut stream, state, &client, &cwd, &user, &msg)?,
@@ -29048,9 +29045,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     },
                                 );
                             }
-                            st.opened.remove(&open_key(&client, local));
+                            let opened = st.opened.remove(&open_key(&client, local));
+                            let moved_from = opened
+                                .filter(|open| open.action == "move/add" && !open.moved.is_empty())
+                                .map(|open| open.moved);
                             let merge = st.resolves.remove(&resolve_key(&client, depot));
                             let head_rev = st.files.get(depot).map(|r| r.head_rev).unwrap_or(1);
+                            if let Some(from) = moved_from {
+                                integrate::record_move(&mut st, &from, depot, head_rev, change);
+                            }
                             for took in merge.iter().flat_map(ResolveRecord::credits) {
                                 integrate::record(&mut st, depot, head_rev, took);
                             }
@@ -37190,106 +37193,6 @@ fn send_filelog(
                 let args = [("how", credit.text()), ("fromFile", credit.file), ("fromRev", range)];
                 let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
                 send_message_line(stream, "318904554", "%how% %fromFile%%fromRev%", &args)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn send_annotate(
-    stream: &mut impl Write,
-    state: &Arc<RwLock<State>>,
-    root: &str,
-    pattern: &str,
-    user: &str,
-    use_store: bool,
-    charset: Charset,
-) -> std::io::Result<()> {
-    let rec = record_for_path(state, root, pattern, use_store);
-    let Some(rec) = rec else {
-        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return Ok(());
-    };
-    let allowed = {
-        let st = state.read_ok();
-        has_read_access(&st, user, pattern)
-    };
-    if !allowed {
-        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-        return Ok(());
-    }
-    let rev = format!("#{}", rec.head_rev);
-    let change = format!("change {}", rec.head_change);
-    send_message_line(
-        stream,
-        "352327915",
-        "%depotFile%%depotRev% - %action% %change% (%type%)",
-        &[
-            ("depotFile", pattern),
-            ("depotRev", &rev),
-            ("action", &rec.head_action),
-            ("change", &change),
-            ("type", &rec.head_type),
-        ],
-    )?;
-    let mut revisions = rec.revisions.clone();
-    revisions.sort_by_key(|revision| revision.rev);
-    let binary = rec.head_type.starts_with("binary");
-    let mut attribution: Vec<u32> = Vec::new();
-    let mut previous: Vec<String> = Vec::new();
-    for revision in &revisions {
-        let Some(text) = load_text_content(
-            root,
-            &revision.content,
-            revision.content_size,
-            &revision.content_id,
-            binary,
-        ) else {
-            send_output_text(stream, "Binary file - no annotate.\n")?;
-            return Ok(());
-        };
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        if attribution.is_empty() {
-            attribution = vec![revision.rev; lines.len()];
-        } else {
-            let matched = linediff::matches(&previous, &lines);
-            let mut next = vec![revision.rev; lines.len()];
-            for (old_index, new_index) in matched {
-                next[new_index] = attribution[old_index];
-            }
-            attribution = next;
-        }
-        previous = lines;
-    }
-    let Some(content) = load_text_content(
-        root,
-        &rec.content,
-        rec.content_size,
-        &rec.content_id,
-        binary,
-    ) else {
-        send_output_text(stream, "Binary file - no annotate.\n")?;
-        return Ok(());
-    };
-    let mut annotated = String::new();
-    for (index, line) in content.lines().enumerate() {
-        let rev = attribution.get(index).copied().unwrap_or(rec.head_rev);
-        annotated.push_str(&format!("{rev}: {line}\n"));
-    }
-    if charset.is_utf8() {
-        send_output_text(stream, &annotated)?;
-    } else {
-        match charset.encode_utf8(annotated.as_bytes()) {
-            Ok(encoded) => send_output_text_bytes(stream, &encoded)?,
-            Err(error) => {
-                let error = error.to_string();
-                send_message_line(
-                    stream,
-                    "822220069",
-                    "%message%",
-                    &[("message", &error)],
-                )?;
-                return Ok(());
             }
         }
     }
@@ -53622,11 +53525,10 @@ mod metadata_read_tests {
         assert!(describe_text.contains("//depot/a.txt#2"));
         assert!(describe_text.contains("two"));
 
-        let mut snapshot = Vec::new();
-        send_annotate(&mut snapshot, &state, &root_s, "//depot/a.txt", "alice", false, Charset::Utf8).unwrap();
+        let mut msg = Message::new();
+        msg.put("", "//depot/a.txt");
         let mut stored = Vec::new();
-        send_annotate(&mut stored, &state, &root_s, "//depot/a.txt", "alice", true, Charset::Utf8).unwrap();
-        assert_eq!(snapshot, stored);
+        annotate::answer(&mut stored, &state, &root_s, ("ws", "alice", "/ws"), Charset::Utf8, &msg).unwrap();
         let annotate_text = String::from_utf8_lossy(&stored);
         assert!(annotate_text.contains("2: two"));
         assert!(!annotate_text.contains("1: one"), "changed line keeps its last revision");

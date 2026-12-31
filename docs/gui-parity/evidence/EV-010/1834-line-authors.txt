@@ -1,0 +1,50 @@
+Fork #169: who changed each line, and any two revisions compared
+Date: 2026-12-31
+Linux x86_64. Reference server 2026.2, build 3151160, observed from the outside only.
+
+Before: the native window compared a revision only with the one before it, and
+could not say who changed a line. On our server "annotate" took one file, showed
+its newest revision only, and gave the revision of each line, never the
+changelist, user or date. A move was not remembered, so nothing could be
+followed past it.
+
+Now, in a file's history in the native window:
+- "Who changed each line" shows the text of the revision with the changelist,
+  user and date that brought each line, followed through branches and moves.
+  It is also there for the files of a submitted changelist;
+- "Mark to compare", then another revision and "Compare with #3": the older of
+  the two is always the left side;
+- revisions from before a move carry the old name. The reference server lists
+  them in the same history. Until now the window took them for revisions of the
+  new name, and so opened the wrong text or none. The live run showed this.
+
+On the server:
+- "annotate" takes "-a", "-c", "-i", "-q", "-t", "-u", "-db", "-dl", "-dw",
+  several files, wildcards, and all revision forms;
+- lines are followed only into files the user may read;
+- submitting a move records where the file came from, and "filelog" shows it.
+  It does not count as an integration: planning one from the old name to the
+  new one still offers nothing, and so cannot delete the moved file.
+  Moves submitted before this change are not followed.
+
+Checked in the running window, with scripted key presses and screenshots, on our
+server and on a local reference server: a file edited, moved, edited twice more.
+The authors of all five lines and the comparison of #3 with #1 were the same on
+both; comparing with a revision under the old name was checked on the reference
+server, as ours does not list those. About 100 forms of "annotate" were compared
+on the command line. egui was not run.
+
+Tests, in separate processes, the large server suite in six shards: 1818 passed,
+2 ignored. Server 917, client 332, egui 569. GPUI 54 more.
+parity-server 320 of 355 matched, 35 known differences; parity-client 69/69;
+parity-authz 70/70; parity 42/42.
+
+Still different or open:
+- "-I" and "-T" are answered as not supported here;
+- where equal lines repeat, another of them may count as the new one;
+- the text comes as one message, not one for each line;
+- the file type shown is that of the newest revision;
+- our "filelog" does not go on into the history under the old name;
+- integrating from a file that was moved away is answered with "already
+  integrated"; the reference server says that both halves of a move are needed;
+- an integration back to an old name may be planned as another action.

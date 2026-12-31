@@ -29,7 +29,7 @@ pub struct Summary {
 
 struct Sink<'a> {
     summary: Summary,
-    /// Every record has this field; others are not rows.
+    /// Every record has one of these fields, `|` between them; others are not rows.
     key: &'a str,
     row: &'a mut dyn FnMut(&Value),
     rows: usize,
@@ -55,7 +55,7 @@ impl Ui for Sink<'_> {
         let Ok(record) = serde_json::from_slice::<Value>(data) else {
             return;
         };
-        if record[self.key].is_null() || self.summary.truncated {
+        if self.key.split('|').all(|key| record[key].is_null()) || self.summary.truncated {
             return;
         }
         self.bytes += data.len();
@@ -211,16 +211,63 @@ pub fn file(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Body, String> {
+    text(cfg, "user-print", &["-q", spec], max, cancel, proxy)
+}
+
+/// The lines of `spec`, as in [`file`], each behind the changelist that brought
+/// it, with its user and date. Lines are followed to where they came from.
+pub fn authors(
+    cfg: &Config,
+    spec: &str,
+    max: usize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Body, String> {
+    let args = ["-q", "-i", "-u", spec];
+    let mut body = text(cfg, "user-annotate", &args, max, cancel, proxy)?;
+    body.bytes = in_columns(&String::from_utf8_lossy(&body.bytes)).into();
+    Ok(body)
+}
+
+/// Lines up `change: user date text`.
+fn in_columns(text: &str) -> String {
+    let split = |line: &str| {
+        let (change, rest) = line.split_once(": ")?;
+        let (user, rest) = rest.split_once(' ')?;
+        let (date, text) = rest.split_once(' ').unwrap_or((rest, ""));
+        Some([change, user, date, text].map(String::from))
+    };
+    let rows: Vec<_> = text.lines().map(|line| split(line).ok_or(line)).collect();
+    let widest = |ix: usize| {
+        let cells = rows.iter().flatten().map(|row| row[ix].chars().count());
+        cells.max().unwrap_or(0)
+    };
+    let (a, b) = (widest(0), widest(1));
+    let shown = rows.iter().map(|row| match row {
+        Ok([change, user, date, text]) => format!("{change:>a$}  {user:<b$}  {date}  {text}\n"),
+        Err(line) => format!("{line}\n"),
+    });
+    shown.collect()
+}
+
+fn text(
+    cfg: &Config,
+    func: &str,
+    args: &[&str],
+    max: usize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Body, String> {
     let mut sink = BodySink {
         body: Body::default(),
         notice: None,
         max,
         cancel: cancel.clone(),
     };
-    let args = ["-q".to_string(), spec.to_string()];
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     let result =
         Session::open_with_proxy_and_cancel_report(cfg, &mut sink, Some(cancel.clone()), proxy)
-            .and_then(|session| session.run_cancellable("user-print", &args));
+            .and_then(|session| session.run_cancellable(func, &args));
     if sink.body.truncated {
         return Ok(sink.body);
     }
@@ -301,6 +348,8 @@ pub fn workspaces(
 /// One submitted revision of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Revision {
+    /// Another than asked for if the file was moved.
+    pub path: String,
     /// Such as `#3`.
     pub rev: String,
     pub action: String,
@@ -323,17 +372,27 @@ pub fn history(
     proxy: Option<&ProxyConfig>,
 ) -> Result<(Vec<Revision>, Summary), String> {
     let mut revisions = Vec::new();
-    let summary = records(
+    let (mut name, mut over) = (display(path), false);
+    // The name of a file comes before its revisions, so twice as many at most.
+    let mut summary = records(
         cfg,
         "user-filelog",
         &["-m", &(max + 1).to_string(), path],
-        "depotRev",
-        max,
+        "depotRev|depotFile",
+        2 * max + 2,
         cancel,
         proxy,
         &mut |record| {
             let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            if record["depotRev"].is_null() {
+                return name = field("depotFile");
+            }
+            over |= revisions.len() == max;
+            if over {
+                return;
+            }
             revisions.push(Revision {
+                path: name.clone(),
                 rev: field("depotRev"),
                 action: field("action"),
                 change: field("change"),
@@ -344,6 +403,7 @@ pub fn history(
             });
         },
     )?;
+    summary.truncated |= over;
     Ok((revisions, summary))
 }
 
@@ -723,6 +783,14 @@ mod tests {
             ];
             send(stream, &head);
             revision(stream, "#2", " 'it's\ttwo'");
+            // It had another name before.
+            let head = [
+                ("code0", "285219047"),
+                ("fmt0", "%depotFile%"),
+                ("depotFile", "//depot/old"),
+                ("func", "client-Message"),
+            ];
+            send(stream, &head);
             // Its workspace and changelist may be gone.
             revision(stream, "#1", "");
         });
@@ -730,6 +798,7 @@ mod tests {
         server.join().unwrap();
         assert!(!summary.truncated && summary.notice.is_none());
         let two = Revision {
+            path: "//depot/a b".into(),
             rev: "#2".into(),
             action: "edit".into(),
             change: "change 12".into(),
@@ -739,6 +808,7 @@ mod tests {
             description: "it's\u{fffd}two".into(),
         };
         let one = Revision {
+            path: "//depot/old".into(),
             rev: "#1".into(),
             description: String::new(),
             ..two.clone()
@@ -850,6 +920,13 @@ mod tests {
                 (7, "fix the", vec!["//depot/a", "//depot/c"]),
             ]
         );
+    }
+
+    #[test]
+    fn authors_stand_in_columns() {
+        let text = "9: ann 2026/12/31 a: b c\n10: bo 2026/12/30 \ncut";
+        let shown = " 9  ann  2026/12/31  a: b c\n10  bo   2026/12/30  \ncut\n";
+        assert_eq!(super::in_columns(text), shown);
     }
 
     #[test]

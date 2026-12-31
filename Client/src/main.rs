@@ -3927,8 +3927,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "annotate",
         summary: "show a revision per file line",
-        usage: "annotate FILE ...",
-        detail: "Attributes each line of the head revision to the revision that introduced it. Binary content is reported instead of annotated.",
+        usage: "annotate [-a] [-c | -i] [-q] [-t] [-u] [-db | -dl | -dw] FILE[REVISIONS] ...",
+        detail: "Puts before each line the revision it came with. `-c` shows the changelist instead, and `-i` does so across branches and moves of the file. `-u` adds the user and date, `-a` also shows lines that are gone, with the last revision that had them. `-db` and `-dw` pay no attention to changed blanks, `-dl` to line ends. `-q` leaves out the header and `-t` also shows binary files.",
     },
     CommandDoc {
         topic: "filelog",

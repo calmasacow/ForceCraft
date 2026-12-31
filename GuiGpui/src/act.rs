@@ -1106,11 +1106,29 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             browser.running.is_none(),
         )
         .on_click(cx.listener(|this, _, _, cx| this.show_revision_changes(cx)));
+        let authors = button(
+            "authors",
+            "Who changed each line",
+            browser.running.is_none(),
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.show_authors(cx)));
+        let row = browser.listing.rows.get(browser.cursor);
+        let marked = browser.marked().map(|marked| {
+            let other = row.is_some_and(|row| row != marked);
+            let words = format!("Compare with {}", marked.rev);
+            button("compare-marked", words, other && browser.running.is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.compare_marked(cx)))
+        });
+        let mark = button("mark", "Mark to compare", browser.running.is_none())
+            .on_click(cx.listener(|this, _, _, cx| this.mark(cx)));
         return bar.child(
             div()
                 .flex()
                 .gap_3()
                 .child(compare)
+                .when(browser.past(), |s| s.child(mark))
+                .children(marked)
+                .child(authors)
                 .when(!browser.past(), |s| s.child(history))
                 .child(back.on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.files.clone(), cx);

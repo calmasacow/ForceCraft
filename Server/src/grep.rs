@@ -257,7 +257,7 @@ fn asked(args: &[String]) -> Result<(Asked, Regex), Wrong> {
     Ok((asked, regex))
 }
 
-fn open(root: &str, revision: &Revision, kind: &str) -> std::io::Result<Box<dyn BufRead>> {
+pub(super) fn open(root: &str, revision: &Revision, kind: &str) -> std::io::Result<Box<dyn BufRead>> {
     let mut body: Box<dyn BufRead> = if !revision.content.is_empty() || revision.content_id.is_empty() {
         Box::new(Cursor::new(revision.content.clone()))
     } else {

@@ -150,6 +150,46 @@ impl Browser {
         .detach();
     }
 
+    /// Asks who last changed each line of the current revision.
+    pub fn show_authors(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(row) = row.filter(|row| matches!(row.kind, Kind::Past | Kind::Depot)) else {
+            return;
+        };
+        if self.running.is_some() {
+            return;
+        }
+        self.preview = None;
+        let title = format!("{}{} with authors", row.path, row.rev);
+        let spec = match text_of(row) {
+            Ok(spec) => spec,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        let cfg = match self.fields.read(cx).config(&self.cfg) {
+            Ok(cfg) => cfg,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        let (cancel, proxy) = (self.occupy("Reading…", cx), self.proxy.clone());
+        let work = cx.background_spawn(async move {
+            let proxy = proxy.as_ref();
+            let body = forcecraft_client::query::authors(&cfg, &spec, MAX_BYTES, &cancel, proxy)?;
+            if body.bytes.is_empty() {
+                return Err(format!("{spec} has no lines of text"));
+            }
+            let (lines, cut) = lines(&body.bytes)?;
+            Ok((lines, cut || body.truncated))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((lines, cut)) = this.settle(result, cx) {
+                    this.show_lines(title, lines, cut, false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Puts the revisions of the current file in the place of the list.
     pub fn show_history(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.listing.rows.get(self.cursor) else {
@@ -271,16 +311,59 @@ impl Browser {
             let reason = "The revision before this one is not in the list; use fcc diff2";
             return self.refuse(reason.into(), cx);
         }
+        let title = match old {
+            Some(old) => against(new, old),
+            None if past => format!("{}{}, the first revision", new.path, new.rev),
+            None => format!("{}{}, a new file", new.path, new.rev),
+        };
+        let (old, new) = (old.cloned(), new.clone());
+        self.compare(title, old.as_ref(), &new, cx);
+    }
+
+    /// The marked revision, if the list is the history it is from.
+    pub fn marked(&self) -> Option<&Row> {
+        let marked = self.marked.as_ref()?;
+        self.listing.rows.contains(marked).then_some(marked)
+    }
+
+    /// Marks the current revision for [`Self::compare_marked`].
+    pub fn mark(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        if let Some(row) = row.filter(|row| row.kind == Kind::Past) {
+            let status = format!(
+                "{} is marked. Choose a revision to compare it with",
+                row.rev
+            );
+            self.marked = Some(row.clone());
+            self.say(status, cx);
+        }
+    }
+
+    /// Compares the current revision with the marked one, the older one first.
+    pub fn compare_marked(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let (Some(row), Some(marked)) = (row.cloned(), self.marked().cloned()) else {
+            return;
+        };
+        if self.running.is_some() || row == marked {
+            return;
+        }
+        self.preview = None;
+        // The revision numbers start again when a file is moved.
+        let number = |row: &Row| row.change.trim_start_matches("change ").parse::<u32>().ok();
+        let (old, new) = match number(&row) < number(&marked) {
+            true => (row, marked),
+            false => (marked, row),
+        };
+        self.compare(against(&new, &old), Some(&old), &new, cx);
+    }
+
+    fn compare(&mut self, title: String, old: Option<&Row>, new: &Row, cx: &mut Context<Self>) {
         let there = |row: &Row| !row.action.ends_with("delete");
         let spec = |row: Option<&Row>| row.filter(|row| there(row)).map(text_of).transpose();
         let (before, after) = match (spec(old), spec(Some(new))) {
             (Ok(before), Ok(after)) => (before, after),
             (Err(reason), _) | (_, Err(reason)) => return self.refuse(reason, cx),
-        };
-        let title = match old {
-            Some(old) => format!("{}{} against {}", new.path, new.rev, old.rev),
-            None if past => format!("{}{}, the first revision", new.path, new.rev),
-            None => format!("{}{}, a new file", new.path, new.rev),
         };
         let cfg = match self.fields.read(cx).config(&self.cfg) {
             Ok(cfg) => cfg,
@@ -408,6 +491,11 @@ impl Browser {
             preview.scroll.scroll_to_item_strict(ix.min(last), strategy);
         }
     }
+}
+
+fn against(new: &Row, old: &Row) -> String {
+    let name = if new.path == old.path { "" } else { &old.path };
+    format!("{}{} against {name}{}", new.path, new.rev, old.rev)
 }
 
 /// The revision before that of `row`, unless the file was new with it.

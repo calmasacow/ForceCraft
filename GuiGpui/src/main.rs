@@ -94,6 +94,8 @@ struct Browser {
     /// What was listed, its rows and the chosen one while `listing` is the history
     /// of a file or has the files of a changelist.
     behind: Vec<(Option<String>, Listing, usize)>,
+    /// The revision another one of the same file is compared with.
+    marked: Option<Row>,
     status: SharedString,
     failed: bool,
     /// Set while the single worker is alive. A cancelled worker keeps the slot
@@ -177,6 +179,7 @@ impl Browser {
             listed: None,
             listing: Listing::default(),
             behind: Vec::new(),
+            marked: None,
             status: "Not loaded".into(),
             failed: false,
             running: None,
@@ -1397,13 +1400,18 @@ mod tests {
                     command.args(),
                     [&b"-m"[..], max.as_bytes(), b"//depot/2.txt"]
                 );
-                for (rev, action) in [("#3", "delete"), ("#2", "edit"), ("#1", "add")] {
+                let revisions = [
+                    ("#3", "delete", "change 9"),
+                    ("#2", "edit", "change 7"),
+                    ("#1", "add", "change 6"),
+                ];
+                for (rev, action, change) in revisions {
                     let row = [
                         ("code0", "402725097"),
                         ("fmt0", "%depotRev%"),
                         ("depotRev", rev),
                         ("action", action),
-                        ("change", "change 7"),
+                        ("change", change),
                         ("date", "2026/12/31"),
                         ("user", "ann"),
                         ("client", "ws"),
@@ -1422,6 +1430,20 @@ mod tests {
             print("//depot/2.txt#2", "new\n"),
             print("//depot/2.txt#2", "new\n"),
             print("//depot/2.txt#1", "old\n"),
+            print("//depot/2.txt#1", "one\n"),
+            print("//depot/2.txt#2", "two\n"),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-annotate"));
+                assert_eq!(
+                    command.args(),
+                    [&b"-q"[..], b"-i", b"-u", b"//depot/2.txt#1"]
+                );
+                let text = [
+                    ("data", "9: ann 2026/12/31 one\n10: bo 2026/12/31 two\n"),
+                    ("func", "client-OutputText"),
+                ];
+                send(stream, &message(&text));
+            }),
             // A refused history leaves the files alone.
             Box::new(|_, stream| {
                 let row = [
@@ -1492,6 +1514,23 @@ mod tests {
             let said = "//depot/2.txt#1, the first revision: lines added 1, removed 0";
             assert_eq!(this.status, said);
         });
+
+        // Any two, the older one first whichever was marked.
+        assert!(cx.debug_bounds("compare-marked").is_none());
+        view.update(cx, |this, _| this.cursor = 1);
+        press(cx, "mark");
+        view.update(cx, |this, _| this.cursor = 2);
+        press(cx, "compare-marked");
+        view.read_with(cx, |this, _| {
+            let said = "//depot/2.txt#2 against #1: lines added 1, removed 1";
+            assert_eq!(this.status, said);
+        });
+        press(cx, "authors");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "//depot/2.txt#1 with authors, 2 lines");
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(tree.contains("10  bo   2026/12/31  two"), "{tree}");
 
         // First the text goes, then the history.
         cx.simulate_keystrokes("escape");

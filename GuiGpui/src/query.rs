@@ -425,17 +425,24 @@ pub fn history(
         let reason = summary.notice;
         return Err(reason.unwrap_or_else(|| format!("{path} has no history")));
     }
-    let row = |past: query::Revision| Row {
-        kind: Kind::Past,
-        path: path.into(),
-        rev: past.rev,
-        action: past.action,
-        change: past.change,
-        filetype: past.date,
-        note: match past.description.as_str() {
-            "" => format!("{}@{}", past.user, past.workspace),
-            text => format!("{}@{}: {text}", past.user, past.workspace),
-        },
+    let newest = revisions[0].path.clone();
+    let row = |past: query::Revision| {
+        let mut note = format!("{}@{}", past.user, past.workspace);
+        if !past.description.is_empty() {
+            note = format!("{note}: {}", past.description);
+        }
+        if past.path != newest {
+            note = format!("{}: {note}", past.path);
+        }
+        Row {
+            kind: Kind::Past,
+            path: past.path,
+            rev: past.rev,
+            action: past.action,
+            change: past.change,
+            filetype: past.date,
+            note,
+        }
     };
     Ok(Listing {
         rows: revisions.into_iter().map(row).collect(),

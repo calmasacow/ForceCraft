@@ -9,7 +9,7 @@ use super::*;
 /// One recorded integration, seen from the file it is stored under.
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
 pub(super) struct Credit {
-    /// `branch`, `copy`, `merge`, `edit`, `delete` or `ignored`.
+    /// `branch`, `copy`, `merge`, `edit`, `delete`, `ignored` or `moved`.
     pub how: String,
     /// The stored file is the source; otherwise it is the target.
     #[serde(default)]
@@ -58,6 +58,16 @@ pub(super) fn record(st: &mut State, to: &str, rev: u32, took: Credit) {
     st.credits.entry(took.file.clone()).or_default().push(back);
     let took = Credit { into: false, start: rev, end: rev, ..took };
     st.credits.entry(to.to_string()).or_default().push(took);
+}
+
+/// Stores that `to`#`rev` is what `from` was before change `change`.
+pub(super) fn record_move(st: &mut State, from: &str, to: &str, rev: u32, change: u32) {
+    let Some(file) = st.files.get(from) else { return };
+    let mut revs = revisions(file).into_iter().rev().skip_while(|(_, action, at)| *at >= change || deletes_file(action));
+    let Some((end, ..)) = revs.next() else { return };
+    let start = revs.take_while(|(_, action, _)| !deletes_file(action)).last().map_or(end, |rev| rev.0);
+    let took = Credit { how: "moved".into(), file: from.into(), file_start: start, file_end: end, ..Default::default() };
+    record(st, to, rev, took);
 }
 
 /// Forgets the integrations of `depot`, or of its revision `rev` alone.
@@ -381,7 +391,8 @@ fn links(st: &State, client: &str, from: &str, to: &str) -> Vec<Link> {
     for (taker, other, back) in [(to, from, false), (from, to, true)] {
         let file = st.files.get(taker);
         for credit in st.credits.get(taker).into_iter().flatten() {
-            if credit.into || credit.file != other {
+            // A move is no integration: the one file took the place of the other.
+            if credit.into || credit.file != other || credit.how == "moved" {
                 continue;
             }
             let taken = file.and_then(|file| revisions(file).into_iter().find(|rev| rev.0 == credit.end));
@@ -1126,6 +1137,21 @@ pub(super) fn whole_span(st: &State, from: &str, limits: Limits) -> Option<(u32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_move_is_remembered_but_not_integrated() {
+        let mut st = default_state();
+        for (depot, revs) in [("//d/a", [(1, "edit"), (2, "move/delete")]), ("//d/b", [(2, "move/add"), (3, "edit")])] {
+            let revision =
+                |((change, action), rev)| Revision { rev, change, action: String::from(action), ..Default::default() };
+            let revisions: Vec<Revision> = revs.into_iter().zip(1..).map(revision).collect();
+            st.files.insert(depot.into(), FileRecord { head_rev: 2, revisions, ..Default::default() });
+        }
+        record_move(&mut st, "//d/a", "//d/b", 1, 2);
+        let credit = &st.credits.get("//d/b").unwrap()[0];
+        assert_eq!((credit.text().as_str(), &*credit.file, credit.file_end), ("moved from", "//d/a", 1));
+        assert!(links(&st, "ws", "//d/a", "//d/b").is_empty());
+    }
 
     #[test]
     fn paths_and_revisions_are_told_apart() {
