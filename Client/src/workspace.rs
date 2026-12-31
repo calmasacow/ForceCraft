@@ -398,6 +398,8 @@ struct Synced<'a> {
 impl Ui for Synced<'_> {
     fn line(&mut self, text: &str, error: bool) {
         let known = text.ends_with(" - can't add existing file")
+            || text.contains(" - can't add (already opened for ")
+            // Servers before fork #128.
             || text.contains(" - can't add (already open for ");
         if error && self.only_new && known {
             self.known += 1;
@@ -1839,7 +1841,7 @@ mod tests {
             let names = [&b"./sub/b c"[..], b"./sub/deep/z", b"./sub/k"];
             assert_eq!(command.args(), names);
             say(stream, "318773544", "//depot/sub/b c#1 - opened for add");
-            let open = "//depot/sub/deep/z - can't add (already open for edit)";
+            let open = "//depot/sub/deep/z - can't add (already opened for edit)";
             say(stream, "805379477", open);
             let there = "//depot/sub/k - can't add existing file";
             say(stream, "805379477", there);

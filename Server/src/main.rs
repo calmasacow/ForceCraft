@@ -19785,7 +19785,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_message_line(
                             &mut stream,
                             "805379477",
-                            "%depotFile% - can't add (already open for %action%)",
+                            "%depotFile% - can't add (already opened for %action%)",
                             &[("depotFile", &depot), ("action", &action)],
                         )?;
                         continue;
@@ -19996,15 +19996,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &[("depotFile", &depot), ("place", &place)],
                     )?;
                 }
-                // Another action would forget that the file is new or moved.
-                let kept = had.as_ref().map(|open| open.action.as_str()).filter(|had| {
-                    !matches!(*had, "edit" | "delete")
-                });
+                // Another action would lose the edit, or forget that the file is
+                // new or moved.
+                let kept = had.as_ref().map(|open| open.action.as_str()).filter(|had| *had != action);
                 if let Some(kept) = kept {
-                    let already = action == "edit" && kept != "move/delete";
+                    let already = action == "edit" && !matches!(kept, "delete" | "move/delete");
                     let (code, text) = match already {
                         true => ("318773544", "%depotFile% - currently opened for %had%"),
-                        false => ("805379477", "%depotFile% - can't %action% (already open for %had%)"),
+                        false => ("805379477", "%depotFile% - can't %action% (already opened for %had%)"),
                     };
                     let args = [("depotFile", depot.as_str()), ("action", action), ("had", kept)];
                     send_message_line(&mut stream, code, text, &args)?;
@@ -20071,13 +20070,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                     continue;
                 }
-                let rev_str = format!("#{}", head_rev);
+                let held = state.read_ok().have_rev.get(&have_key(&client, &depot)).copied();
+                let held = held.filter(|rev| *rev > 0).unwrap_or(head_rev);
+                let (code, text) = match had {
+                    Some(_) => ("318773541", "%depotFile%%workRev% - currently opened for %action%"),
+                    None => ("318773544", "%depotFile%%workRev% - opened for %action%"),
+                };
                 send_message_line(
                     &mut stream,
-                    "318773544",
-                    "%depotFile%%workRev% - opened for %action%",
-                    &[("depotFile", &depot), ("workRev", &rev_str), ("action", action)],
+                    code,
+                    text,
+                    &[("depotFile", &depot), ("workRev", &format!("#{held}")), ("action", action)],
                 )?;
+                if had.is_none() && action == "edit" && held < head_rev {
+                    send_message_line(
+                        &mut stream,
+                        "302061865",
+                        "%depotFile% - must sync/resolve %workRev% before submitting",
+                        &[("depotFile", &depot), ("workRev", &format!("#{head_rev}"))],
+                    )?;
+                }
                 if !preview {
                     {
                         let mut st = state.write_ok();
@@ -20430,11 +20442,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                         continue;
                     }
-                    {
-                        let mut st = state.write_ok();
-                        ensure_history_for_write(&mut st, root, &depot);
-                    }
-                    let rec = { state.read_ok().files.get(&depot).cloned() };
+                    let rec = held_record(&mut state.write_ok(), root, &client, &depot);
                     let action = opened_entry.action.clone();
                     let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
                     if unchanged_only {
@@ -20606,7 +20614,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     key.and_then(|k| revert_targets.remove(&k))
                 };
                 if let Some((depot, action)) = target {
-                    let rec = { state.write_ok().files.get(&depot).cloned() };
+                    let rec = held_record(&mut state.write_ok(), root, &client, &depot);
                     if let Some(rec) = rec {
                         if !has_read_access(&state.read_ok(), &user, &depot) {
                             send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -20691,7 +20699,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send(&mut stream, &ack)?;
                         revert_restored += 1;
                         let hk = have_key(&client, &depot);
-                        state.write_ok().have.insert(hk.clone(), path.clone());
+                        let mut st = state.write_ok();
+                        st.have.insert(hk.clone(), path.clone());
+                        st.have_rev.insert(hk, rec.head_rev);
+                        drop(st);
                     }
                     fseq += 1;
                     let mut fl = Message::new();
@@ -29271,12 +29282,28 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .collect()
                 };
                 if opened.is_empty() {
-                    send_message_line(
-                        &mut stream,
-                        "805379471",
-                        "No files to submit.",
-                        &[],
-                    )?;
+                    let text = match requested_change {
+                        Some(_) => "No files to submit.",
+                        None => "No files to submit from the default changelist.",
+                    };
+                    send_message_line(&mut stream, "805379471", text, &[])?;
+                    // Files may wait in a numbered change instead.
+                    let waiting: BTreeSet<u32> = match requested_change {
+                        Some(_) => BTreeSet::new(),
+                        None => {
+                            let st = state.read_ok();
+                            let mine = st.opened.values().filter(|o| o.client == client);
+                            mine.map(|o| o.change).filter(|change| *change > 0).collect()
+                        }
+                    };
+                    for change in waiting {
+                        send_message_line(
+                            &mut stream,
+                            "301996371",
+                            "Use 'p4 submit -c %change%' to submit file(s) in pending change %change%.",
+                            &[("change", &change.to_string())],
+                        )?;
+                    }
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -32328,6 +32355,28 @@ fn format_resolve_merge_lines(
         stats.reference_line()
     };
     vec![format_resolve_preview(rec, binary), stats_line, action]
+}
+
+/// The depot file as the workspace has it: a revert restores that revision, not
+/// a newer one. The newest if the workspace has none.
+fn held_record(st: &mut State, root: &str, client: &str, depot: &str) -> Option<FileRecord> {
+    ensure_history_for_write(st, root, depot);
+    let mut rec = st.files.get(depot)?.clone();
+    let held = st.have_rev.get(&have_key(client, depot)).copied();
+    let held = held.filter(|rev| *rev != rec.head_rev);
+    let old = rec.revisions.iter().find(|old| Some(old.rev) == held).cloned();
+    if let Some(old) = old.filter(|old| !deletes_file(&old.action)) {
+        rec.head_rev = old.rev;
+        rec.head_action = old.action;
+        rec.head_change = old.change;
+        rec.head_time = old.time;
+        rec.head_mod_time = old.time;
+        rec.content = old.content;
+        rec.content_id = old.content_id;
+        rec.content_size = old.content_size;
+        rec.content_digest = old.content_digest;
+    }
+    Some(rec)
 }
 
 /// Open files whose depot file has a newer revision than the workspace, with
@@ -35394,7 +35443,7 @@ fn fstat_emit_record(
             if o.change == 0 {
                 "default".to_string()
             } else {
-                format!("change {}", o.change)
+                o.change.to_string()
             },
         ));
         fields.push((
@@ -35406,7 +35455,8 @@ fn fstat_emit_record(
             },
         ));
         fields.push(("actionOwner".to_string(), user.to_string()));
-        fields.push(("workRev".to_string(), rec.head_rev.to_string()));
+        let held = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev);
+        fields.push(("workRev".to_string(), held.unwrap_or(rec.head_rev).to_string()));
     }
     if open.our_lock {
         fields.push(("ourLock".to_string(), "1".to_string()));
@@ -43498,8 +43548,9 @@ mod stream_creation_tests {
         seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
         for (had, func, now, refused) in [
             ("edit", "user-edit", "edit", false),
-            ("delete", "user-edit", "edit", false),
-            ("edit", "user-delete", "delete", false),
+            ("delete", "user-edit", "delete", true),
+            ("edit", "user-delete", "edit", true),
+            ("delete", "user-delete", "delete", false),
             ("add", "user-edit", "add", false),
             ("branch", "user-edit", "branch", false),
             ("move/add", "user-edit", "move/add", false),
@@ -43521,7 +43572,7 @@ mod stream_creation_tests {
                 file_type: "binary".to_string(),
             });
             let frames = run(&root, &state, &[cwd_args(func, &ws, &["//depot/x.txt"])]);
-            assert_eq!(has_fmt(&frames, "already open for"), refused, "{case}: {frames:?}");
+            assert_eq!(has_fmt(&frames, "already opened for"), refused, "{case}: {frames:?}");
             // Without a question to answer, the client waits for this.
             let got = |func: &str| frames.iter().filter(|f| f.func() == Some(func)).count();
             assert_eq!(got("client-Ack") + got("release"), 1, "{case}: {frames:?}");
@@ -43530,6 +43581,69 @@ mod stream_creation_tests {
             assert_eq!(st.opened.len(), 1, "{case}");
             assert_eq!((open.action.as_str(), open.change, open.locked), (now, 9, true), "{case}");
             assert_eq!(open.file_type, "binary", "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_names_the_held_revision_and_what_to_do_about_it() {
+        let (root, state, ws) = case_workspace("open-held");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.files.get_mut(&"//depot/x.txt".to_string()).unwrap().head_rev = 2;
+            st.have_rev.insert(have_key("wsa", "//depot/x.txt"), 1);
+        }
+        let go = |func: &str, args: &[&str]| run(&root, &state, &[cwd_args(func, &ws, args)]);
+        let revs = |frames: &[Message]| -> Vec<String> {
+            frames.iter().filter_map(|f| f.get_str("workRev").map(str::to_string)).collect()
+        };
+        let first = go("user-edit", &["//depot/x.txt"]);
+        assert_eq!(revs(&first), ["#1", "#2"], "{first:?}");
+        assert!(has_fmt(&first, "must sync/resolve"), "{first:?}");
+        let again = go("user-edit", &["//depot/x.txt"]);
+        assert!(has_fmt(&again, "currently opened for"), "{again:?}");
+
+        state.write_ok().opened.values_mut().for_each(|open| open.change = 7);
+        let info = go("user-fstat", &["//depot/x.txt"]);
+        assert_eq!(revs(&info), ["1"], "{info:?}");
+        assert!(info.iter().any(|f| f.get_str("change") == Some("7")), "{info:?}");
+        let empty = go("user-submit", &["-d", "x"]);
+        assert!(has_fmt(&empty, "from the default changelist"), "{empty:?}");
+        assert!(has_fmt(&empty, "pending change"), "{empty:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_revert_restores_the_revision_the_workspace_had() {
+        let (root, state, ws) = case_workspace("revert-held");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let old = state.read_ok().files.get(&depot).unwrap().revisions[0].clone();
+        seed_source_file(&root, &state, &depot, b"two\n", "edit");
+        {
+            let mut st = state.write_ok();
+            let rec = st.files.get_mut(&depot).unwrap();
+            rec.head_rev = 2;
+            rec.revisions[0].rev = 2;
+            rec.revisions.push(old);
+        }
+        for (had, digest) in [(1, md5_hex(b"one\n")), (2, md5_hex(b"two\n"))] {
+            state.write_ok().have_rev.insert(have_key("wsa", &depot), had);
+            run(&root, &state, &[cwd_args("user-edit", &ws, &["x.txt"])]);
+            let mut answer = Message::new();
+            answer
+                .put("path", format!("{ws}/x.txt"))
+                .put("status", "modified")
+                .put("func", "server-ReleaseFile");
+            let frames = run(&root, &state, &[cwd_args("user-revert", &ws, &["x.txt"]), answer]);
+            let said = |func: &str, key: &str| {
+                let found = frames.iter().find(|f| f.func() == Some(func));
+                found.and_then(|f| f.get_str(key)).unwrap_or_default().to_string()
+            };
+            assert_eq!(said("client-CheckFile", "digest"), digest, "{frames:?}");
+            assert_eq!(said("client-OpenFile", "digest"), digest, "{frames:?}");
+            assert_eq!(state.read_ok().have_rev.get(&have_key("wsa", &depot)), Some(&had));
         }
         let _ = std::fs::remove_dir_all(&root);
     }
