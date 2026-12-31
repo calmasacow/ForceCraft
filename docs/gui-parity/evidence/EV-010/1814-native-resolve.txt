@@ -1,0 +1,39 @@
+EV-010 1814 — Fork #124 at 1fae47c
+
+The native window resolves conflicts. Release build on a private display, driven
+by keyboard against a live local server. a and c were open while another
+workspace submitted them; a differs in other lines, c in the same line.
+
+chosen   step                         result
+a        list                         "edit, resolve" in the Action column
+a        Merge both changes           asks for the folder first, once
+a        Allow this folder            both changes in the file, mark gone
+c        Merge both changes           refused: the same lines; file untouched
+c        Take theirs                  asks; file untouched
+c        Merge with conflict marks    both versions between marks, mark gone
+
+A window test covers Keep mine and Take theirs with their confirmation, a file
+that is not text, an answer without a result, and that the buttons are only
+offered for a file that needs them. Keep mine and the confirmed Take theirs were
+not done by hand.
+
+Two server faults, before and after on a live server:
+
+                                          c6a2711               1fae47c
+opened, with #1 here and #2 submitted     c#2                   c#1
+a conflict settled by hand, then another  the settled lines     merged
+revision with a change elsewhere          conflict again
+
+"opened" also sends an "unresolved" field with such files. It is not part of the
+printed line.
+
+Gate at 1fae47c: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1772 passed, 2 ignored. Server 890, client 316,
+egui 566. cargo build --release --locked --workspace passed. GPUI: 45 passed.
+
+Limits: one file at a time. Nothing stops a submit of a file that still has
+conflict marks. Their change is not shown beside yours; History has it. An older
+server does not mark the files, so the window offers nothing there.
+
+Not tried: a mouse, the reference server, replicas, the reference parity suites,
+macOS, a Windows window, screen readers.
