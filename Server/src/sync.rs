@@ -348,19 +348,14 @@ pub(super) fn sync(
             match step.gone {
                 true => remove_file(stream, state, asker, step, clobber, quiet, flight)?,
                 false => {
-                    if !send_file(stream, deferred, state, asker, step, clobber, flight)? {
+                    if !send_file(stream, deferred, state, asker, &step, clobber)? {
                         return send_release(stream);
                     }
+                    let rev = step.want.unwrap_or(step.record.head_rev);
+                    ask_arrived(stream, asker, (step.depot, step.local, rev, step.over.map(|(old, _)| old)), flight)?;
                 }
             }
-            deferred.retain(|reply| {
-                let done = matches!(reply.func(), Some("dm-TookFile" | "dm-SkippedFile"));
-                if done {
-                    confirm_synced(state, asker.client, flight.sent, reply);
-                    *flight.pending -= 1;
-                }
-                !done
-            });
+            take_answers(deferred, state, asker, flight);
         }
     }
     *fseq += 1;
@@ -485,6 +480,43 @@ fn took_ack(client: &str, depot: &str, local: &str, rev: u32, action: &str) -> M
     ack
 }
 
+/// Sends revision `rev` again over whatever is at `local`, writable when the
+/// file is `open`. False when it cannot be told in the client's character set.
+pub(super) fn send_again(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &Arc<RwLock<State>>,
+    asker: &Asker,
+    (depot, local, rev): (&str, &str, u32),
+    open: bool,
+) -> std::io::Result<bool> {
+    let Some(record) = state.read_ok().files.get(depot).cloned() else { return Ok(true) };
+    let step = Step {
+        depot: depot.to_string(),
+        local: local.to_string(),
+        record,
+        want: Some(rev),
+        gone: false,
+        had: Some(rev),
+        open: open.then(String::new),
+        over: None,
+        forget: false,
+    };
+    send_file(stream, deferred, state, asker, &step, true)
+}
+
+/// Counts answers that came while a file was being sent.
+pub(super) fn take_answers(deferred: &mut Vec<Message>, state: &Arc<RwLock<State>>, asker: &Asker, flight: &mut Flight) {
+    deferred.retain(|reply| {
+        let done = matches!(reply.func(), Some("dm-TookFile" | "dm-SkippedFile"));
+        if done {
+            confirm_synced(state, asker.client, flight.sent, reply);
+            *flight.pending -= 1;
+        }
+        !done
+    });
+}
+
 /// Sends one file. False when its text cannot be told in the client's character
 /// set, which ends the command.
 fn send_file(
@@ -492,9 +524,8 @@ fn send_file(
     deferred: &mut Vec<Message>,
     state: &Arc<RwLock<State>>,
     asker: &Asker,
-    step: Step,
+    step: &Step,
     clobber: bool,
-    flight: &mut Flight,
 ) -> std::io::Result<bool> {
     let Step { depot, local, record, want, had, over, .. } = step;
     let want = want.unwrap_or(record.head_rev);
@@ -509,9 +540,11 @@ fn send_file(
         }
     }
     let (size, digest) = stored_size_digest(&revision.content, revision.content_size, &revision.content_digest);
+    let perms = filetype_download_perms(kind);
+    let perms = if step.open.is_some() { perms.replace("ro", "rw") } else { perms.to_string() };
     let mut open = Message::new();
     open.put("path", local.as_str())
-        .put("perms", filetype_download_perms(kind))
+        .put("perms", perms)
         .put("fileType", kind)
         .put("mtime", record.head_mod_time.to_string())
         .put("type", wire_file_type(kind))
@@ -527,7 +560,7 @@ fn send_file(
         });
         let had = match &other {
             Some((record, old, rev)) => synced_digest(state, asker.root, record, old, *rev, asker.charset),
-            None => synced_digest(state, asker.root, &record, &depot, had.unwrap_or(0), asker.charset),
+            None => synced_digest(state, asker.root, record, depot, had.unwrap_or(0), asker.charset),
         };
         open.put("haveDigest", had);
         guard_local_copy(&mut open, asker.prog);
@@ -545,10 +578,20 @@ fn send_file(
         asker.resume,
         asker.charset,
     )?;
-    send(stream, &took_ack(asker.client, &depot, &local, want, &revision.action))?;
-    flight.sent.push_back((depot, local, want, over.map(|(old, _)| old)));
-    *flight.pending += 1;
     Ok(true)
+}
+
+/// Asks whether the file sent last arrived, and counts on an answer.
+pub(super) fn ask_arrived(
+    stream: &mut impl Write,
+    asker: &Asker,
+    (depot, local, rev, over): SentFile,
+    flight: &mut Flight,
+) -> std::io::Result<()> {
+    send(stream, &took_ack(asker.client, &depot, &local, rev, "edit"))?;
+    flight.sent.push_back((depot, local, rev, over));
+    *flight.pending += 1;
+    Ok(())
 }
 
 #[cfg(test)]

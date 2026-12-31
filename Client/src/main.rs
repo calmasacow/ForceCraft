@@ -3968,9 +3968,9 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "clean",
-        summary: "remove or refresh untracked files",
-        usage: "clean [-n] [FILE ...]",
-        detail: "Deletes files at and below the current folder that the client does not track, or only those that FILE names. `-n` previews the deletion. Hidden entries and symbolic links are skipped.",
+        summary: "make the folder match what was synchronized",
+        usage: "clean [-n] [-a] [-e] [-d] [-l] [FILE ...]",
+        detail: "Undoes all work at and below the current folder that is not opened: changed and missing files are fetched again and files that the client does not track are deleted. FILE limits it to those files. `-n` previews this; `-a`, `-e` and `-d` keep to new, changed or missing files; `-l` shows paths from the current folder. Hidden entries and symbolic links are skipped.",
     },
     CommandDoc {
         topic: "flush",
@@ -4011,7 +4011,7 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "describe",
         summary: "show a changelist and its files",
-        usage: "describe [-s] [-d[FLAGS]] CHANGE",
+        usage: "describe [-s] [-d[FLAGS]] CHANGE ...",
         detail: "Prints a changelist header, its files and, with `-d`, a diff. `-s` shortens the form and `-ds` requests only diff statistics.",
     },
     CommandDoc {
@@ -4383,8 +4383,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "protects",
         summary: "show protection entries",
-        usage: "protects [PATH]",
-        detail: "Prints the protection table and the entries that apply to the optional path.",
+        usage: "protects [-a | -g GROUP | -u USER] [-h HOST | -H] [-m] [FILE ...]",
+        detail: "Prints the protection entries about you, or only those about FILE. `-m` prints just the highest access level. `-h` and `-H` keep to entries for one address, or for this computer. A super user can ask for all entries with `-a`, or for another user or a group with `-u` and `-g`.",
     },
     CommandDoc {
         topic: "typemap",

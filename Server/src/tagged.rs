@@ -93,9 +93,11 @@ const RULES: &[(&str, &str)] = &[
     ("285219968 285220241 285220252", ""),
     ("285219965", "change=+change locked=unlockedCount"),
     ("318773583", "change=+change depotFile rev=depotRev action"),
+    ("301996368", "refreshFile=depotFile refreshRev=depotRev"),
     ("285219966", "submittedChange=change"),
     ("318773759", "depotFile=+depotFile rev=+rev action=+action"),
-    ("369105336", "line=+line perm isgroup=+isgroup user host=ipaddr unmap=+unmap depotFile=+path"),
+    ("285219268", "permMax=perm"),
+    ("369105336", "line=+line perm isgroup=@flag:+isgroup user host=ipaddr unmap=@flag:+unmap depotFile=+path"),
     ("301996304 301996305 301996307", "depotFile rev=haveRev action=@word"),
     ("318773484", "job change status action='fixed"),
     ("301996270", "job change action='unfixed"),
@@ -132,7 +134,7 @@ pub(super) fn ends(range: &str) -> (String, String) {
 
 /// Numbers come without the words and marks around them.
 fn plain(name: &str, value: &str) -> String {
-    let number = ["rev", "rev2", "haveRev", "workRev", "change", "Change", "submittedChange"].contains(&name);
+    let number = ["rev", "refreshRev", "rev2", "haveRev", "workRev", "change", "Change", "submittedChange"].contains(&name);
     let value = value.strip_prefix('#').filter(|_| number).unwrap_or(value);
     match value.split_once(' ') {
         Some(("change" | "Change", rest)) if number => rest.to_string(),
@@ -179,7 +181,7 @@ fn translate(msg: &Message) -> Option<Message> {
     }
     for (at, field) in rule.split_whitespace().enumerate() {
         let (name, source) = field.split_once('=').unwrap_or((field, field));
-        let value = value(msg, source).filter(|value| !value.is_empty() || source == "'");
+        let value = value(msg, source).filter(|value| !value.is_empty() || source == "'" || source.starts_with("@flag:"));
         match value {
             Some(value) => {
                 m.put(name, plain(name, &value));
@@ -203,6 +205,9 @@ fn value(msg: &Message, source: &str) -> Option<String> {
     };
     if let Some(text) = source.strip_prefix('\'') {
         return Some(text.to_string());
+    }
+    if let Some(name) = source.strip_prefix("@flag:") {
+        return msg.get_str(name).filter(|set| !set.is_empty()).map(|_| String::new());
     }
     if source == "@word" {
         return msg.get_str("fmt0")?.split_whitespace().last().map(str::to_string);
@@ -424,8 +429,7 @@ pub(super) fn describe(
             out.push((format!("jobstat{at}"), status));
         }
     }
-    whole(stream, out)?;
-    send_release(stream)
+    whole(stream, out)
 }
 
 /// `filelog`: one record for each file.

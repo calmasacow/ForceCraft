@@ -114,6 +114,32 @@ fn asked(args: &[String]) -> Result<Asked, (Refusal, bool)> {
     Ok(asked)
 }
 
+/// The changelists `describe` is asked about, as typed.
+pub(super) fn to_describe(stream: &mut impl Write, msg: &Message) -> std::io::Result<Vec<String>> {
+    const USAGE: (&str, &str) = ("805379297", "Usage: %'describe [ -d<flags> -m max -s -S ] changelist# ...'%");
+    let args: Vec<String> = msg.args().iter().map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
+    let mut rest = args.iter();
+    while let Some(options) = rest.as_slice().first().and_then(|arg| arg.strip_prefix('-')) {
+        rest.next();
+        match options.find(|option| !"asSfOIA".contains(option)).map(|at| options.split_at(at).1) {
+            None => {}
+            Some("m") => drop(rest.next()),
+            Some(own) if own.starts_with(['m', 'd']) => {}
+            Some(own) => {
+                let option = own.chars().take(1).collect();
+                let refusal = ("822150148", "Invalid option: -%option%.", vec![("option", option)]);
+                protects::say(stream, &refusal, &[USAGE], &[])?;
+                return Ok(Vec::new());
+            }
+        }
+    }
+    if rest.as_slice().is_empty() {
+        let refusal = ("805372935", "Missing/wrong number of arguments.", Vec::new());
+        protects::say(stream, &refusal, &[USAGE], &[])?;
+    }
+    Ok(rest.cloned().collect())
+}
+
 fn submitted(change: &ChangeRecord) -> bool {
     matches!(change.status.as_str(), "" | "submitted")
 }

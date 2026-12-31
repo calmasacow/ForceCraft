@@ -3125,7 +3125,8 @@ impl AdminSection {
             AdminSection::Server => ("user-admin", &["sysinfo"]),
             AdminSection::Topology => ("user-topology", &[]),
             AdminSection::Quotas => ("user-admin", &["quota", "--list"]),
-            AdminSection::Protections => ("user-protects", &[]),
+            // Without `-a` the answer is only about the person who asks.
+            AdminSection::Protections => ("user-protects", &["-a"]),
             AdminSection::Users => ("user-users", &[]),
             AdminSection::Groups => ("user-groups", &[]),
             AdminSection::Triggers => ("user-triggers", &[]),
@@ -3138,7 +3139,7 @@ impl AdminSection {
             AdminSection::Server => "fcc admin sysinfo",
             AdminSection::Topology => "fcc topology",
             AdminSection::Quotas => "fcc admin quota --list",
-            AdminSection::Protections => "fcc protects",
+            AdminSection::Protections => "fcc protects -a",
             AdminSection::Users => "fcc users",
             AdminSection::Groups => "fcc groups",
             AdminSection::Triggers => "fcc triggers",
@@ -106358,7 +106359,7 @@ mod admin_panel_tests {
         let text = panel.diagnostics_text("ssl:server:1666", "admin", "accept-ws");
         assert!(text.contains("ForceCraft Server Administration"));
         assert!(text.contains("== Protections =="));
-        assert!(text.contains("Command: fcc protects"));
+        assert!(text.contains("Command: fcc protects -a"));
         assert!(text.contains("super group * //..."));
         assert!(text.contains("== Quotas =="));
         assert!(text.contains("Not read"));

@@ -1,0 +1,82 @@
+Fork #175: protections that did not protect; clean, describe and protects
+Date: 2026-12-31   Linux x86_64. Reference server 2026.2, build 3151160,
+observed from the outside only.
+
+1. Protections (security)
+
+Found while comparing "protects". Each line was put in a table as
+"list user v * -PATH" after "write user * * //...", and v then asked for the
+files. "Before" is the server from round 56.
+
+  line                       reference      before          now
+  -//depot/a...              hidden         visible         hidden
+  -//depot/...x              hidden         visible         hidden
+  -//...x                    hidden         visible         hidden
+  -//depot/a...x             hidden         visible         hidden
+  -//depot/a/b/c...          hidden         visible         hidden
+  -//depot/%%1/x             hidden         visible         hidden
+  "-//depot/a b/..."         hidden         visible         hidden
+  host 127.0.*, 127.*, *.1   hidden         visible         hidden
+  host 127.0.0.1/33          hidden         visible         hidden
+  user v* or ...             hidden         visible         hidden
+  user "v"                   hidden         visible         hidden
+  group g*                   hidden         visible         hidden
+
+Forms that worked before and still do: "//depot/a/...", "//depot/*",
+"//depot/a*/x", one address, "127.0.0.0/8".
+
+Corrected the other way, also as the reference server does it: "group X" no
+longer means a user named X, "group *" no longer means users without a group,
+"//depot/a/.../x" does not cover "//depot/a/x", "?" is an ordinary character,
+and "none" gives nothing and takes nothing away.
+
+A table with a line that cannot be read, or without a super entry for "//...",
+is now refused with the number of the line. Before, it was saved and the line
+did nothing.
+
+2. "protects"
+
+Shows the rules about the person who asks. Options -a, -g, -u, -h, -H, -m and
+files. Only a super user may ask about others; before, everyone saw the whole
+table. About 160 commands compared.
+
+3. "clean"
+
+Brings back files changed or deleted without being opened, then deletes new
+ones; -a, -e and -d keep to one kind, -l shows short paths. Before, only new
+files were deleted. Compared for text, keyword, executable, writable, binary
+and empty files, links, names with a space and with an accent, a file replaced
+by a folder, an older revision, and open files, which stay as they are.
+
+4. "describe"
+
+Takes several numbers and -m. Before, only the last number was answered.
+
+5. After a submit
+
+Files with keywords come back with the new words in them, and stay writable
+with "submit -r". Before, the workspace kept the old text, so that "status"
+and "clean" took the file for changed. Links were taken for changed as well.
+
+Known differences:
+- a file that is hidden is "no such file" here; the reference server names it
+  and says that access is denied;
+- "protects -m -u X FILE" on the reference server leaves out lines that hide
+  the file and answers "write"; here the answer is "none";
+- "proxy-" before an address also counts for direct connections here;
+- in a list of addresses such as "10.0.0.0/8,127.*" the pattern counts here;
+  on the reference server it did not;
+- "protects -s", "-A", "-S" and "clean -I", "-K" are refused;
+- a rule that takes away "=read" also takes away the right to open a file;
+- "clean" for a name outside the current folder is refused;
+- quotes in a table are kept as typed;
+- another user's workspace name is refused before any command, so "protects"
+  needs a workspace of one's own.
+
+Old and new server gave the same answers to 13 older scripts, apart from times
+and the changes above. Our own "fcc" was run through sections 2 to 5.
+
+Tests, in separate processes, the large server suite in six shards: 1831 passed,
+2 ignored. Server 928, client 334, egui 569. GPUI 55 more.
+parity-server 325 of 355 matched, 30 known differences; parity-client 69/69;
+parity-authz 70/70; parity 42/42.
