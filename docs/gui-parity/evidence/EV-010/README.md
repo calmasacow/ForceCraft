@@ -5032,3 +5032,4 @@ ships in both 17-entry release archives.
 | [`1810-native-history.txt`](1810-native-history.txt) | fork #116 | The native window shows the revisions of a file and the text of each. |
 | [`1811-line-differences.txt`](1811-line-differences.txt) | fork #118 | Small changes in long files give small differences; `diff2` compares the revisions it is asked for. |
 | [`1812-native-differences.txt`](1812-native-differences.txt) | fork #120 | The native window compares a revision with the one before it and an open file with its base. |
+| [`1813-resolve-merges.txt`](1813-resolve-merges.txt) | fork #122 | `resolve -am`, `-as` and `-af` merge both sides for a client that owns its files. |

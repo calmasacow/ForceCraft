@@ -1,0 +1,52 @@
+EV-010 1813 — Fork #122 at bea6875
+
+Resolving merges for a client whose files the server cannot read.
+
+Release build, a live local server, two workspaces of one user. Each file has
+nine lines. "theirs" was submitted from the second workspace while the first
+had the file open.
+
+command        both sides                    before              now
+-am            different lines               refused, exit 1     merged, both changes kept
+-am            the same edit                 refused, exit 1     merged
+-am            the same line, two ways       refused, exit 1     skipped, file untouched
+-am            different lines, CRLF         -                   merged, CRLF kept
+-am            different lines, executable   -                   merged, mode kept
+-am            200,000 lines                 -                   merged, both changes kept
+-am            workspace file is missing     -                   refused, exit 1, unresolved
+-am, -af       binary, both changed          -                   skipped, file untouched
+-as            only theirs changed           copied              copied
+-as            different lines               skipped, counts     skipped, 1 yours + 1 theirs
+                                             said 1 conflicting
+-af            the same line, two ways       marked resolved,    conflict markers written
+                                             nothing merged
+"-" was not run on the old build.
+
+The old -af answer meant that submitting dropped the other change silently.
+
+Between branches: src was copied to dst, then both were edited and submitted.
+integrate src dst and resolve -am kept both edits. A second round after that
+merge, and the way back from dst to src, also kept everything. Two files that
+never had the same text conflict. An interim build of this change, which still
+used the target's own newest revision as the start, took src and dropped the
+submitted edit of dst; the start is now the newest text of the source that the
+target has also held.
+
+How: the server asks for the workspace copy, merges it in memory and sends the
+result with the digest of that copy. Tests cover a file saved while the merge
+ran (kept, stays unresolved), a client that does not confirm the write (stays
+unresolved), and -af from a client that cannot merge (refused). The egui
+editor still writes its own merged text and has -af accept it.
+
+Gate at bea6875: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1771 passed, 2 ignored. Server 889, client 316,
+egui 566. cargo build --release --locked --workspace passed. GPUI: 44 passed.
+
+Limits: the start is found by content, because integrations are not recorded.
+After a merge edited by hand an older start is found, and settled conflicts can
+come back. Files over the text size limit are refused. The native window cannot
+resolve yet.
+
+Not tried: the reference client and server, so exact output and exit codes are
+unconfirmed; the egui window by hand, replicas, the reference parity suites,
+macOS, Windows.
