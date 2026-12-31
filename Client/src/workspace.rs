@@ -1103,6 +1103,119 @@ impl Ui for Lines {
     }
 }
 
+/// What an integration opens, or would open.
+#[derive(Debug, Default)]
+pub struct Integrated {
+    pub new: usize,
+    pub deleted: usize,
+    pub resolve: usize,
+    /// The first refusal, or why there is nothing to do.
+    pub note: Option<String>,
+    /// Files the server refused.
+    pub failed: usize,
+    /// What the server said about each file, up to a limit.
+    pub lines: String,
+}
+
+impl Integrated {
+    /// How many files of each kind; empty if there are none.
+    pub fn count(&self) -> String {
+        let parts = [
+            files(self.new, "new"),
+            files(self.deleted, "deleted"),
+            files(self.resolve, "to be resolved"),
+            files(self.failed, "refused"),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+}
+
+impl Ui for Integrated {
+    fn line(&mut self, text: &str, error: bool) {
+        let text = crate::query::display(text.strip_prefix("fcc: ").unwrap_or(text));
+        let what = text.split_once(" - ").map_or("", |(_, what)| what);
+        match what.split_once(" from //") {
+            Some((how, _)) if !error && !how.contains("can't") => match how {
+                how if how.starts_with("delete") => self.deleted += 1,
+                how if how.starts_with("branch") => self.new += 1,
+                _ => self.resolve += 1,
+            },
+            _ => {
+                self.failed += usize::from(error || what.contains("can't"));
+                self.note.get_or_insert_with(|| text.clone());
+            }
+        }
+        if self.lines.len() < 1 << 20 {
+            self.lines.push_str(&text);
+            self.lines.push('\n');
+        }
+    }
+
+    fn text(&mut self, _data: &[u8]) {}
+
+    fn debug(&mut self, _text: &str) {}
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        Reply::default().password(prompt)
+    }
+}
+
+/// Opens at `to` what `from` has and `to` never took. Both are files, or both
+/// folders that end in `/...`. With `try_only` nothing changes anywhere. `root`
+/// is as for [`act`]. Never tries twice.
+// ponytail: what is submitted between a trial and the real run is taken along;
+// name a changelist in `from` if that matters.
+pub fn integrate(
+    cfg: &Config,
+    root: &str,
+    from: &str,
+    to: &str,
+    try_only: bool,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Integrated, String> {
+    let name = |path: &'_ str| path.strip_suffix("/...").unwrap_or(path).to_string();
+    let safe = |path: &str| path.starts_with("//") && path.len() > 2 && plain(path);
+    if !safe(&name(from)) || !safe(&name(to)) {
+        return Err("This name cannot be requested safely; use fcc".into());
+    }
+    if from.ends_with("/...") != to.ends_with("/...") {
+        return Err("A folder goes into a folder and a file into a file".into());
+    }
+    let mut args = vec![from.to_string(), to.to_string()];
+    if try_only {
+        args.insert(0, "-n".into());
+    }
+    let mut cfg = cfg.clone();
+    cfg.cwd = root.to_string();
+    let mut ui = Integrated::default();
+    let outcome =
+        Session::open_with_proxy_and_cancel_report(&cfg, &mut ui, Some(cancel.clone()), proxy)
+            .map_err(RunFailure::message)?
+            .run_cancellable("user-integrate", &args)
+            .map_err(|failure| match try_only {
+                true => failure.message(),
+                false => format!(
+                    "{}. Some files may be open now; look at the open files",
+                    failure.message()
+                ),
+            })?;
+    if ui.new + ui.deleted + ui.resolve == 0 || outcome.error || ui.failed > 0 {
+        let done = ui.count();
+        let note = ui.note.take();
+        let note = note.unwrap_or_else(|| "the server gave no answer".into());
+        // A trial still shows the rest.
+        if !try_only || ui.new + ui.deleted + ui.resolve == 0 {
+            return Err(match done.is_empty() {
+                true => note,
+                false => format!("{note} · {done}"),
+            });
+        }
+        ui.note = Some(note);
+    }
+    Ok(ui)
+}
+
 /// What to do with the shelf of a changelist: the copies the server keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shelf {
@@ -1886,6 +1999,52 @@ mod tests {
         assert!(said.is_err());
         let said = try_it(Edit::Move("//depot/...".into(), 7), vec![]);
         assert!(said.unwrap_err().contains("safely"));
+    }
+
+    #[test]
+    fn an_integration_is_tried_before_it_is_done() {
+        let try_it = |from: &str, to: &str, try_only, steps: Vec<Step>| {
+            let (port, server) = serve(steps);
+            let cancel = CancelToken::new();
+            let said = integrate(&config(port), "/w", from, to, try_only, &cancel, None);
+            server.join().unwrap();
+            said
+        };
+        let some: Step = |command, stream| {
+            assert_eq!(command.func(), Some("user-integrate"));
+            assert_eq!(command.args().last().unwrap(), b"//depot/r/...");
+            assert_eq!(command.args().len(), 3);
+            for text in [
+                "//depot/r/a#1 - branch/sync from //depot/m/a#1",
+                "//depot/r/b#1 - delete from //depot/m/b#2",
+                "//depot/r/c#1 - integrate from //depot/m/c#2",
+                "//depot/r/d - can't integrate from //depot/m/d#1",
+            ] {
+                say(stream, "318773544", text);
+            }
+        };
+        let said = try_it("//depot/m/...", "//depot/r/...", true, vec![some]).unwrap();
+        assert_eq!(
+            said.count(),
+            "1 file new, 1 file deleted, 1 file to be resolved, 1 file refused"
+        );
+        assert_eq!(said.lines.lines().count(), 4);
+        assert!(said.note.unwrap().contains("r/d - can't"));
+        let none: Step = |command, stream| {
+            assert_eq!(command.args(), [b"//depot/m/a", b"//depot/r/a"]);
+            let text = "//depot/m/a - all revision(s) already integrated.";
+            say(stream, "318773544", text);
+        };
+        let said = try_it("//depot/m/a", "//depot/r/a", false, vec![none]);
+        assert!(said.unwrap_err().contains("already integrated"));
+        for (from, to) in [
+            ("//depot/m/...", "//depot/r/a"),
+            ("//depot/m/a#1", "//depot/r/a"),
+            ("-f", "//depot/r/a"),
+            ("//depot/m/...", "//..."),
+        ] {
+            assert!(try_it(from, to, false, vec![]).is_err(), "{from} {to}");
+        }
     }
 
     #[test]

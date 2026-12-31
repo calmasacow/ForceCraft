@@ -118,6 +118,8 @@ struct Browser {
     choosing: bool,
     /// The open file that waits for its new changelist.
     moving: Option<String>,
+    /// The file or folder that waits for the place to integrate it into.
+    from: Option<String>,
     /// Text of a listed file. It goes when the rows go.
     preview: Option<preview::Preview>,
     focus: FocusHandle,
@@ -177,6 +179,7 @@ impl Browser {
             acting: false,
             choosing: false,
             moving: None,
+            from: None,
             preview: None,
             focus,
         }
@@ -195,6 +198,7 @@ impl Browser {
         if matches!(event, PathEvent::Edited) {
             // Rows of one identity must never show under another.
             self.clear_rows();
+            self.from = None;
             self.tree.reset();
             // Choosing one of the found workspaces keeps the others on offer.
             let now = self.fields.read(cx);
@@ -383,6 +387,8 @@ impl Browser {
             cx.notify();
         } else if self.moving.take().is_some() {
             self.say("Not moved", cx);
+        } else if self.from.take().is_some() {
+            self.stop_integration(cx);
         } else if self.preview.take().is_some() {
             cx.notify();
         } else {
@@ -589,7 +595,7 @@ impl Browser {
                 let (path, action) = match kind {
                     Kind::Past => (note, action),
                     _ if note.is_empty() => (path, action),
-                    _ => (path, format!("{action}, {note}")),
+                    _ => (path, format!("{note}, {action}")),
                 };
                 cells([path, rev, action, change, filetype].map(SharedString::from))
                     .id(ix)
@@ -1781,6 +1787,92 @@ mod tests {
         says("1 file opened for add", false, cx);
         std::fs::remove_dir_all(&base).unwrap();
         server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn a_folder_is_integrated_after_a_look_at_the_plan(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-from-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n", base.display());
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |_, stream| {
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let integrate = |args: Vec<&'static str>| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-integrate"));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", "//new/7.txt#1 - branch/sync from //depot/7.txt#3"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let (port, server) = serve_all(vec![
+            Box::new(|_, stream| send(stream, &file(7))),
+            workspace(),
+            workspace(),
+            integrate(vec!["-n", "//depot/...", "//new/..."]),
+            workspace(),
+            integrate(vec!["-n", "//depot/...", "//newer/..."]),
+            workspace(),
+            integrate(vec!["//depot/...", "//newer/..."]),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+            Box::new(|_, _| ()),
+        ]);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/...".into(), window, cx)
+        });
+        let click = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let says = |text: &str, failed: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                assert!(this.status.contains(text), "{}", this.status);
+                assert_eq!((this.failed, this.acting), (failed, false));
+            });
+        };
+        let target = |to: &'static str, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |this, window, cx| {
+                let path = this.path.clone();
+                path.update(cx, |path, cx| path.set_text(to, window, cx));
+            });
+            cx.run_until_parked();
+        };
+        click("load", cx);
+        click("integrate-all", cx);
+        says("Put the target of //depot/...", false, cx);
+        click("integrate-here", cx);
+        says("Put another file or folder", true, cx);
+        target("//new", cx);
+        click("integrate-here", cx);
+        says("The server says this workspace is in", false, cx);
+        click("act", cx);
+        says("1 file new. Integrate into //new/...?", false, cx);
+        assert!(cx.debug_bounds("line-0").is_some());
+        // Another target gets a look of its own.
+        target("//newer/*", cx);
+        click("integrate-here", cx);
+        says("1 file new. Integrate into //newer/...?", false, cx);
+        click("integrate-here", cx);
+        says("1 file new. Look at the open files", false, cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.listed.is_none() && this.from.is_none() && this.preview.is_none());
+        });
+        server.join().unwrap();
+        std::fs::remove_dir(&base).unwrap();
     }
 
     #[gpui::test]

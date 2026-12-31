@@ -5046,3 +5046,4 @@ ships in both 17-entry release archives.
 | [`1824-integration-history.txt`](1824-integration-history.txt) | fork #143 | Folders and branch views integrate, merge and copy; history is kept, so only missing revisions are offered. |
 | [`1825-sync-revision-marks.txt`](1825-sync-revision-marks.txt) | fork #149 | `sync`, `files`, `print` and `tag` take a label, change, date or `#none` for whole folders. |
 | [`1826-native-long-descriptions.txt`](1826-native-long-descriptions.txt) | fork #151 | The native window edits descriptions with several lines and adds files to a numbered changelist; our server keeps every line. |
+| [`1827-native-integrate.txt`](1827-native-integrate.txt) | fork #153 | The native window integrates a file or folder after listing what would happen; result compared on both servers. |

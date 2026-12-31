@@ -1,0 +1,42 @@
+Fork #153: integrate a file or folder in the native window
+Date: 2026-12-31   Linux x86_64
+Reference server and client 2026.2, build 3151160, observed from outside only.
+
+Before: integrating a file or folder needed fcc.
+
+Now, in a list of files:
+- "Integrate file" and "Integrate whole folder" take the source along. The
+  target goes into the Depot path field and may be a new folder or file; a file
+  keeps its name in a folder;
+- "Integrate here" asks the server what would happen and lists each file. Only
+  "Confirm integrate" changes anything. Another target gets a list of its own;
+- afterwards the open files are shown. Files that need it are resolved with the
+  same buttons as before, then submitted;
+- such files now say "resolve" first in the action column, which was cut off.
+
+The whole of //... cannot be a source, and names with @ # % * or ... inside are
+refused, as for the other actions of this window.
+
+Checked by hand in the window, against our own server and a local reference
+server 2026.2: a folder with one changed file, one changed on both sides, one
+deleted and one new was integrated, resolved and submitted. Open files, file
+list, history and recorded integrations came out the same on both.
+One command sequence of 14 integrations, trials and refusals also gave the same
+messages from both servers.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1800 passed, 2 ignored. Server 902, client 330, egui 568. GPUI 49
+more. cargo build --release --locked --workspace passed.
+parity-server 320 of 355 matched, 35 known differences; parity-client 69/69;
+parity-authz 70/70; parity 42/42.
+
+Still open:
+- a file submitted at the source between the list and the confirmation is taken
+  along without being shown;
+- single revisions or changes of the source, branch specifications and streams
+  still need fcc;
+- the files always open in the default changelist; they can be moved afterwards;
+- the list shows the server's own lines and at most 1 MiB of them;
+- a single file was integrated only in automated tests, not by hand.
+
+Not tried: a very large folder, Windows by hand, macOS.

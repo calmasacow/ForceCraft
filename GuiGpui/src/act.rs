@@ -7,9 +7,9 @@ use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
-use forcecraft_client::workspace::{self, Action, Edit, Resolve, Shelf, Submission};
+use forcecraft_client::workspace::{self, Action, Edit, Integrated, Resolve, Shelf, Submission};
 use gpui::{
-    actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions,
+    actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions, Window,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -36,6 +36,8 @@ pub enum Task {
     Rename(String, PathBuf),
     /// Shows what the user did to an open file since this revision of it.
     Changes(String, String),
+    /// From one file or folder into another. Only a trial if `true`.
+    Integrate(String, String, bool),
     Submit(Submission),
 }
 
@@ -49,6 +51,8 @@ pub enum Ask {
     Shelf(Shelf),
     /// One of two versions is lost.
     Resolve(Resolve),
+    /// From and into; what would happen is on show.
+    Integrate(String, String),
     Submit,
     /// Closing the window while the server still has to answer.
     Close,
@@ -62,6 +66,8 @@ enum Step {
     Text(String),
     /// What a [`Task::Changes`] found.
     Changes(String),
+    /// What a trial [`Task::Integrate`] would do.
+    Plan(Integrated),
     /// What the server said, and the list as it is afterwards. `None` if it is
     /// still the same.
     Done(Result<String, String>, Option<Result<Listing, String>>),
@@ -180,7 +186,11 @@ impl Browser {
         let Some(path) = unresolved(self) else {
             return self.refuse("This file needs no resolving".into(), cx);
         };
+        let integrated = self.listing.rows[self.cursor].action == "integrate";
         let question = match how {
+            Resolve::Mine if integrated => {
+                format!("Keep {path} as it is here? The other changes are then passed over")
+            }
             Resolve::Mine => {
                 format!("Keep {path} as it is here? A submit then undoes their change")
             }
@@ -215,6 +225,41 @@ impl Browser {
         } else {
             self.refuse("Choose a file first".into(), cx);
         }
+    }
+
+    /// Takes a file or folder along until the user has named the target.
+    fn press_from(&mut self, from: String, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path.read(cx).focus().clone();
+        window.focus(&path, cx);
+        self.ask = None;
+        self.say(
+            format!("Put the target of {from} into Depot path, then press Integrate here"),
+            cx,
+        );
+        self.from = Some(from);
+    }
+
+    /// First shows what would happen; the second press does it.
+    fn press_integrate(&mut self, cx: &mut Context<Self>) {
+        let Some(from) = self.from.clone().filter(|_| self.running.is_none()) else {
+            return;
+        };
+        let ask = self.ask.take();
+        self.preview = None;
+        let to = match into(&from, self.path.read(cx).text()) {
+            Ok(to) => to,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        // The path may be another one by now.
+        let trial = ask != Some(Ask::Integrate(from.clone(), to.clone()));
+        self.start(Task::Integrate(from, to, trial), cx);
+    }
+
+    pub fn stop_integration(&mut self, cx: &mut Context<Self>) {
+        self.from = None;
+        self.ask = None;
+        self.preview = None;
+        self.say("Not integrated", cx);
     }
 
     fn press_edit(&mut self, what: fn(u32, String) -> Edit, cx: &mut Context<Self>) {
@@ -442,12 +487,16 @@ impl Browser {
             Task::Place(_) => ("Looking for the file…", false),
             Task::Rename(..) => ("Moving…", false),
             Task::Changes(..) => ("Comparing…", false),
+            Task::Integrate(_, _, true) => ("Looking what is new there…", false),
+            Task::Integrate(..) => ("Integrating…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
         self.acting = true;
         self.moving = None;
         let (doing, listed) = (task.clone(), self.listed.clone());
+        // Its files are shown where they can be resolved and submitted.
+        let integrated = matches!(task, Task::Integrate(_, _, false));
         let seen = Arc::new(AtomicUsize::new(0));
         if counted {
             self.count(status, Arc::downgrade(&seen), cx);
@@ -474,7 +523,15 @@ impl Browser {
             if let Task::Place(path) = &doing {
                 return workspace::locate(&cfg, &root, path, &cancel, proxy).map(Step::Place);
             }
+            let integrate = |from: &str, to: &str, trial| {
+                workspace::integrate(&cfg, &root, from, to, trial, &cancel, proxy)
+            };
+            if let Task::Integrate(from, to, true) = &doing {
+                return integrate(from, to, true).map(Step::Plan);
+            }
             let said = match &doing {
+                Task::Integrate(from, to, _) => integrate(from, to, false)
+                    .map(|done| format!("{}. Look at the open files, then submit", done.count())),
                 Task::Place(_) | Task::Changes(..) | Task::Read(_) => {
                     unreachable!("answered above")
                 }
@@ -503,7 +560,7 @@ impl Browser {
                 return Ok(Step::Done(said, None));
             }
             // Also after a failure: part of it may have been done.
-            let listing = match listed {
+            let listing = match listed.filter(|_| !integrated) {
                 Some(path) => query::list(&cfg, &path, &cancel, proxy),
                 None => query::open_files(&cfg, &cancel, proxy),
             };
@@ -540,11 +597,24 @@ impl Browser {
                             this.show_description(change, text, cx);
                         }
                     }
-                    Some(Step::Folder(_) | Step::Place(_) | Step::Changes(_) | Step::Text(_)) => {
-                        this.say(crate::CONNECTION_CHANGED, cx)
+                    Some(Step::Plan(plan)) if same => {
+                        if let Task::Integrate(from, to, _) = task {
+                            this.show_plan(from, to, plan, cx);
+                        }
                     }
+                    Some(
+                        Step::Folder(_)
+                        | Step::Place(_)
+                        | Step::Changes(_)
+                        | Step::Text(_)
+                        | Step::Plan(_),
+                    ) => this.say(crate::CONNECTION_CHANGED, cx),
                     Some(Step::Done(said, listing)) => {
                         if let Some(listing) = listing.filter(|_| same) {
+                            if integrated {
+                                this.listed = None;
+                                this.from = None;
+                            }
                             this.relist(listing, cx);
                         }
                         let submit = matches!(task, Task::Submit(_));
@@ -583,6 +653,15 @@ impl Browser {
             format!("Edit the description of changelist {change}, then press Save description"),
             cx,
         );
+    }
+
+    fn show_plan(&mut self, from: String, to: String, plan: Integrated, cx: &mut Context<Self>) {
+        self.show_changes(format!("From {from} into {to}"), &plan.lines, cx);
+        // Without the list there is nothing to agree to.
+        if self.preview.is_some() {
+            self.say(format!("{}. Integrate into {to}?", plan.count()), cx);
+            self.ask = Some(Ask::Integrate(from, to));
+        }
     }
 
     /// Shows how many files the worker has seen, until it is gone.
@@ -700,6 +779,23 @@ fn folder(browser: &Browser) -> Option<String> {
     folder.ends_with('/').then(|| format!("{folder}..."))
 }
 
+/// Where `from` goes if the user typed `text`: a file keeps its name in a folder.
+fn into(from: &str, text: &str) -> Result<String, String> {
+    let text = query::depot_path(text.trim())?;
+    let folder = ["/...", "/*", "/"]
+        .iter()
+        .find_map(|end| text.strip_suffix(end));
+    let to = match (from.strip_suffix("/..."), folder) {
+        (Some(_), folder) => format!("{}/...", folder.unwrap_or(&text)),
+        (None, Some(folder)) => format!("{folder}/{}", from.rsplit('/').next().unwrap_or(from)),
+        (None, None) => text,
+    };
+    match to == from {
+        true => Err("Put another file or folder into Depot path; it may be a new one".into()),
+        false => Ok(to),
+    }
+}
+
 /// The buttons for the chosen row and the listed folder.
 pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let kind = browser.listing.rows.get(browser.cursor).map(|row| row.kind);
@@ -744,6 +840,7 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let idle = browser.running.is_none();
     let file = idle && kind == Some(Kind::Depot);
     let folder = folder(browser).filter(|_| idle);
+    let whole = folder.clone().filter(|all| all != "//...");
     let open = browser.listed.is_none() && kind.is_some();
     let change = changelist(browser);
     let filled = change.as_ref().is_some_and(|c| !c.files.is_empty());
@@ -913,6 +1010,41 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
             )
         });
+    let from = button("integrate", "Integrate file…", file).on_click(cx.listener(
+        |this, _, window, cx| {
+            let row = this.listing.rows.get(this.cursor);
+            if let Some(row) = row.filter(|row| row.kind == Kind::Depot) {
+                this.press_from(row.path.clone(), window, cx);
+            }
+        },
+    ));
+    let from_all = button("integrate-all", "Integrate whole folder…", whole.is_some()).on_click(
+        cx.listener(move |this, _, window, cx| {
+            if let Some(folder) = whole.clone() {
+                this.press_from(folder, window, cx);
+            }
+        }),
+    );
+    let here = match browser.ask {
+        Some(Ask::Integrate(..)) => "Confirm integrate",
+        _ => "Integrate here",
+    };
+    let here = button("integrate-here", here, idle).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| {
+            if this.ask.is_none() || event.click_count() < 2 {
+                this.press_integrate(cx);
+            }
+        },
+    ));
+    let stop = button("integrate-stop", "Do not integrate", idle)
+        .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx)));
+    let buttons = match browser.from.is_some() {
+        true => buttons.child(here).child(stop),
+        // An open text needs the room more.
+        false => buttons.when(browser.listed.is_some() && browser.preview.is_none(), |s| {
+            s.child(from).child(from_all)
+        }),
+    };
     // Differences get the room of the lines below; closing them brings it back.
     let reading = browser.preview.as_ref().is_some_and(|text| text.changes) && !moving;
     let settle = open && unresolved(browser).is_some();
@@ -951,4 +1083,22 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
 pub fn bind_keys(cx: &mut App) {
     let context = format!("{SUBMIT} > {}", path_input::CONTEXT);
     cx.bind_keys([KeyBinding::new("ctrl-enter", AskSubmit, Some(&context))]);
+}
+
+#[cfg(test)]
+#[test]
+fn an_integration_target_is_a_file_or_folder_like_its_source() {
+    for (from, text, to) in [
+        ("//d/m/...", " //d/r ", "//d/r/..."),
+        ("//d/m/...", "//d/r/*", "//d/r/..."),
+        ("//d/m/...", "//d/r/...", "//d/r/..."),
+        ("//d/m/a", "//d/r/", "//d/r/a"),
+        ("//d/m/a", "//d/r/...", "//d/r/a"),
+        ("//d/m/a", "//d/r/b", "//d/r/b"),
+    ] {
+        assert_eq!(into(from, text).unwrap(), to);
+    }
+    assert!(into("//d/m/...", "//d/m/*").is_err());
+    assert!(into("//d/m/a", "//d/m/...").is_err());
+    assert!(into("//d/m/a", "-f").is_err());
 }
