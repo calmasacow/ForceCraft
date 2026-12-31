@@ -62,7 +62,7 @@ fn held_rows(st: &State, client: &str) -> HashMap<String, u32> {
 }
 
 /// Seconds since 1970 of `2026/12/31`, with `:12:30:00` or ` 12:30:00` after it.
-fn date_seconds(text: &str) -> Option<i64> {
+pub(super) fn date_seconds(text: &str) -> Option<i64> {
     let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
     let numbers = |text: &str, mark| -> Option<Vec<i64>> {
         text.split(mark).map(|part| part.parse::<u32>().ok().map(i64::from)).collect()

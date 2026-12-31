@@ -6,8 +6,8 @@ use crate::{tree, Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION
 use forcecraft_client::net::ServerAddr;
 use forcecraft_client::session::Config;
 use gpui::{
-    div, prelude::*, px, relative, rgb, App, Context, Div, Entity, FontWeight, Role, Stateful,
-    Window,
+    div, prelude::*, px, relative, rgb, App, Context, Div, Entity, FontWeight, Role, SharedString,
+    Stateful, Window,
 };
 use std::net::IpAddr;
 
@@ -178,14 +178,15 @@ fn found(browser: &Browser, cx: &mut Context<Browser>) -> Vec<Stateful<Div>> {
         .collect()
 }
 
-pub fn button(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+pub fn button(id: &'static str, label: impl Into<SharedString>, enabled: bool) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
         .debug_selector(|| id.into())
         .focusable()
         .tab_stop(true)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .flex_none()
         .px_3()
         .py_2()

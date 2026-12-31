@@ -474,6 +474,131 @@ pub fn tag(
     }
 }
 
+/// A change to a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobEdit {
+    New(String),
+    /// The job, its new description, and the one that was read.
+    Describe(String, String, String),
+    /// The job and its new status.
+    Status(String, &'static str),
+    /// The job and the changelist that fixes it, or does not any more.
+    Fix(String, u32, bool),
+}
+
+fn job_name(name: &str) -> Result<&str, String> {
+    match plain(name) && !name.is_empty() && !name.starts_with('-') {
+        true => Ok(name),
+        false => Err("This job name cannot be requested safely; use fcc".into()),
+    }
+}
+
+/// The form of a stored job without the help.
+fn job_form(
+    cfg: &Config,
+    name: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let args = ["-o", job_name(name)?];
+    let (outcome, _) = run(cfg, "user-job", &args, false, cancel, proxy)?;
+    let form = without_help(&outcome.spec.ok_or("the server sent no job form")?);
+    // The server offers an empty form for a job it does not have.
+    if values(&form, "Job") != [name] || values(&form, "Date").is_empty() {
+        return Err(format!("Job {name} is gone, or has no date; use fcc job"));
+    }
+    Ok(form)
+}
+
+/// The description of a job, to be edited.
+pub fn read_job(
+    cfg: &Config,
+    name: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    Ok(description(&job_form(cfg, name, cancel, proxy)?).join("\n"))
+}
+
+/// All of a job, and the changelists that fix it, to be read.
+pub fn show_job(
+    cfg: &Config,
+    name: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let mut text = job_form(cfg, name, cancel, proxy)?.trim_end().to_string() + "\n\n";
+    let mut fixes = 0;
+    let args = ["-j", name];
+    crate::query::records(
+        cfg,
+        "user-fixes",
+        &args,
+        "job",
+        1_000,
+        cancel,
+        proxy,
+        &mut |fix| {
+            let field = |name: &str| fix[name].as_str().unwrap_or_default().to_string();
+            let (change, date) = (field("change"), field("date"));
+            let (user, status) = (field("user"), field("status"));
+            text += &format!("Fixed by {change} on {date} by {user} ({status})\n");
+            fixes += 1;
+        },
+    )?;
+    if fixes == 0 {
+        text += "No changelist fixes it\n";
+    }
+    Ok(text)
+}
+
+/// Never tries twice. Returns what happened.
+pub fn edit_job(
+    cfg: &Config,
+    what: &JobEdit,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let done = |said: Option<String>, word: &str| match said {
+        Some(said) if said.contains(word) => Ok(said),
+        said => Err(said.unwrap_or_else(|| "the server gave no answer".into())),
+    };
+    let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+    let form = match what {
+        JobEdit::New(text) => {
+            let (outcome, _) = run(cfg, "user-job", &["-o"], false, cancel, proxy)?;
+            let form = without_help(&outcome.spec.ok_or("the server sent no job form")?);
+            replace(&form, "Description", &lines(text), true)
+        }
+        JobEdit::Describe(name, text, read) => {
+            let form = job_form(cfg, name, cancel, proxy)?;
+            if description(&form).join("\n") != *read {
+                let text = format!("Job {name} has another description by now; read it again");
+                return Err(text);
+            }
+            replace(&form, "Description", &lines(text), true)
+        }
+        JobEdit::Status(name, status) => {
+            let form = job_form(cfg, name, cancel, proxy)?;
+            replace(&form, "Status", &[status.to_string()], false)
+        }
+        JobEdit::Fix(name, change, fixes) => {
+            let (change, name) = (change.to_string(), job_name(name)?);
+            let (args, word): (&[&str], _) = match fixes {
+                true => (&["-c", &change, name], " fixed by "),
+                false => (&["-d", "-c", &change, name], "Deleted fix "),
+            };
+            return done(run(cfg, "user-fix", args, true, cancel, proxy)?.1, word);
+        }
+    };
+    let mut cfg = cfg.clone();
+    cfg.input_spec = Some(form);
+    done(
+        run(&cfg, "user-job", &["-i"], true, cancel, proxy)?.1,
+        "Job ",
+    )
+}
+
 /// Moves the workspace `cfg.client` to another stream. Files on disk change with
 /// the next sync. Never forces: the server refuses while files are open.
 pub fn switch(

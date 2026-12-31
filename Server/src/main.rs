@@ -38,6 +38,7 @@ mod hosted_ops;
 mod hosted_review;
 mod clients;
 mod integrate;
+mod jobs;
 mod labels;
 mod lockstat;
 mod metadata;
@@ -1151,6 +1152,9 @@ struct FixRecord {
     user: String,
     client: String,
     time: i64,
+    /// Whether the user named the status. Older fixes do not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asked: bool,
 }
 
 /// A file opened in a client workspace (pending, not yet submitted).
@@ -15903,6 +15907,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut mfa_pending_groups: Vec<String> = Vec::new();
     let mut mfa_pending_ldap = false;
     let mut deferred: Vec<Message> = Vec::new();
+    // The `submit -i` that waits for the change of its form.
+    let mut form_submit: Option<Message> = None;
     let mut scan = Scan::default();
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
     let mut reconcile_expected = 0usize;
@@ -18458,19 +18464,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
-                    let mut st = state.write_ok();
-                    let stored = stored_key(&st.jobs, &name).unwrap_or_else(|| name.clone());
-                    let existed = st.jobs.remove(&stored).is_some();
-                    st.fixes.remove(&stored);
-                    drop(st);
-                    if existed {
-                        send_message_line(&mut stream, "285219084", "Job %job% deleted.", &[("job", &name)])?;
-                    } else {
-                        send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &name)])?;
-                    }
+                    let said = { jobs::delete(&mut state.write_ok(), &name) };
+                    pick::refuse(&mut stream, &said)?;
                     send_release(&mut stream)?;
                 } else {
                     let name = last_nonflag_arg(&msg);
+                    let refusal = name.as_ref().and_then(|name| jobs::bad_name(&state.read_ok(), name));
+                    if let Some(why) = refusal {
+                        pick::refuse(&mut stream, &why)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let existing = name
                         .as_ref()
                         .and_then(|n| stored_get(&state.read_ok().jobs, n).cloned());
@@ -18501,104 +18505,37 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
-                    let name = spec_field(&spec, "Job").unwrap_or_else(|| "new".to_string());
-                    let status = spec_field(&spec, "Status").unwrap_or_else(|| "open".to_string());
-                    let job_user = spec_field(&spec, "User").unwrap_or_else(|| user.clone());
-                    let desc = spec_field(&spec, "Description").unwrap_or_default();
-                    let mut st = state.write_ok();
-                    let actual = if name == "new" || name.is_empty() {
-                        let mut n = st.jobs.len() + 1;
-                        loop {
-                            let candidate = format!("job{:06}", n);
-                            if !st.jobs.contains_key(&candidate) {
-                                break candidate;
-                            }
-                            n += 1;
-                        }
-                    } else if let Some(existing) = case_variant_key(&st.jobs, &name) {
-                        drop(st);
-                        send_message_line(
-                            &mut stream,
-                            "822220069",
-                            "Job '%name%' names the existing job '%existing%' and differs only by case.",
-                            &[("name", &name), ("existing", &existing)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue;
-                    } else {
-                        stored_key(&st.jobs, &name).unwrap_or(name)
-                    };
-                    let time = st
-                        .jobs
-                        .get(&actual)
-                        .map(|j| j.time)
-                        .unwrap_or_else(unix_now);
-                    st.jobs.insert(
-                        actual.clone(),
-                        JobRecord {
-                            name: actual.clone(),
-                            status,
-                            user: job_user,
-                            time,
-                            description: desc,
-                        },
-                    );
-                    drop(st);
-                    send_message_line(&mut stream, "285219082", "Job %job% saved.", &[("job", &actual)])?;
+                    let saved = { jobs::save(&mut state.write_ok(), &user, &spec) };
+                    for line in saved.map_or_else(|why| why, |said| vec![said]) {
+                        pick::refuse(&mut stream, &line)?;
+                    }
                 }
                 send_release(&mut stream)?;
             }
 
             "user-jobs" => {
-                let args: Vec<String> = msg
-                    .args()
-                    .iter()
-                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .collect();
-                let max = flag_value(&msg.args(), "-m")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(usize::MAX);
-                let long = args.iter().any(|a| a == "-l");
-                let mut filters: Vec<String> = Vec::new();
-                let mut i = 0;
-                while i < args.len() {
-                    if args[i] == "-e" {
-                        if let Some(v) = args.get(i + 1) {
-                            filters.push(v.clone());
-                        }
-                        i += 2;
+                let args = msg.args();
+                let long = args.contains(&b"-l".as_slice());
+                let foreign = FOREIGN.with(|foreign| foreign.get());
+                let jobs = match jobs::list(state, root, (&client, &user, &cwd), &args) {
+                    Ok(jobs) => jobs,
+                    Err(why) => {
+                        pick::refuse(&mut stream, &why)?;
+                        send_release(&mut stream)?;
                         continue;
                     }
-                    i += 1;
-                }
-                let jobs: Vec<JobRecord> = { state.read_ok().jobs.values().cloned().collect() };
-                let mut jobs: Vec<JobRecord> = jobs
-                    .into_iter()
-                    .filter(|j| {
-                        filters.is_empty()
-                            || filters.iter().any(|f| {
-                                if let Some((field, value)) = f.split_once('=') {
-                                    match field.to_ascii_lowercase().as_str() {
-                                        "status" => j.status == value,
-                                        "user" => j.user == value,
-                                        "description" => j.description.contains(value),
-                                        _ => true,
-                                    }
-                                } else {
-                                    true
-                                }
-                            })
-                    })
-                    .collect();
-                jobs.sort_by(|a, b| a.name.cmp(&b.name));
-                jobs.truncate(max);
+                };
                 for j in jobs {
                     let desc = if j.description.is_empty() {
                         String::new()
                     } else if long {
                         format!("\n\n\t{}\n", text_block(&j.description))
                     } else {
-                        format!(" '{} '", one_line(&j.description))
+                        // Our own window looks for words in the whole text.
+                        match foreign {
+                            true => format!(" '{}'", jobs::start_of(&j.description)),
+                            false => format!(" '{} '", one_line(&j.description)),
+                        }
                     };
                     send_message_line(
                         &mut stream,
@@ -18908,6 +18845,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     "301996234",
                                     "%change% has %count% open file(s) associated with it and can't be deleted.",
                                     &[("change", &format!("Change {}", n)), ("count", &count.to_string())],
+                                )?;
+                            } else if let jobs @ 1.. = jobs::of_change(&st, n).len() {
+                                drop(st);
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "Change %change% has %count% fixes associated with it and can't be deleted.",
+                                    &[("change", &n.to_string()), ("count", &jobs.to_string())],
                                 )?;
                             } else {
                                 st.changes.remove(&n);
@@ -22309,147 +22254,40 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-fixes" => {
-                let args = msg.args();
-                let change_filter = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
-                let job_filter = flag_value(&args, "-j");
-                let (jobs, fixes, changes): (
-                    HashMap<String, JobRecord>,
-                    HashMap<String, Vec<FixRecord>>,
-                    HashMap<u32, ChangeRecord>,
-                ) = {
-                    let st = state.read_ok();
-                    (st.jobs.clone_inner(), st.fixes.clone_inner(), st.changes.clone_inner())
-                };
-                let mut rows: Vec<(String, FixRecord, JobRecord)> = Vec::new();
-                for (job, list) in &fixes {
-                    if let Some(jf) = &job_filter {
-                        if !names_equal(job, jf) {
-                            continue;
+                match jobs::fixes(state, root, (&client, &user, &cwd), &msg.args()) {
+                    Ok(rows) => {
+                        for (job, fix) in rows {
+                            send_message_line(
+                                &mut stream,
+                                "369105135",
+                                "%job% fixed by %change% on %date% by %user%@%client% (%status%)",
+                                &[
+                                    ("job", &job),
+                                    ("change", &format!("change {}", fix.change)),
+                                    ("date", &fmt_date(fix.time)),
+                                    ("user", &fix.user),
+                                    ("client", &fix.client),
+                                    ("status", &fix.status),
+                                ],
+                            )?;
                         }
                     }
-                    let Some(jrec) = jobs.get(job) else { continue };
-                    for f in list {
-                        if let Some(cf) = change_filter {
-                            if f.change != cf {
-                                continue;
-                            }
-                        }
-                        rows.push((job.clone(), f.clone(), jrec.clone()));
-                    }
-                }
-                rows.sort_by_key(|(_, f, _)| f.change);
-                for (job, f, _) in rows {
-                    let change = format!("change {}", f.change);
-                    let date = fmt_date(f.time);
-                    let _ = changes.get(&f.change);
-                    send_message_line(
-                        &mut stream,
-                        "369105135",
-                        "%job% fixed by %change% on %date% by %user%@%client% (%status%)",
-                        &[
-                            ("job", &job),
-                            ("change", &change),
-                            ("date", &date),
-                            ("user", &f.user),
-                            ("client", &f.client),
-                            ("status", &f.status),
-                        ],
-                    )?;
+                    Err(why) => pick::refuse(&mut stream, &why)?,
                 }
                 send_release(&mut stream)?;
             }
 
             "user-fix" => {
-                let args = msg.args();
-                let job = last_nonflag_arg(&msg).unwrap_or_default();
-                let change_num = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
-                if args.iter().any(|a| *a == b"-d".as_slice()) {
-                    let change = change_num.unwrap_or(0);
-                    let job_key = {
-                        let st = state.read_ok();
-                        stored_key(&st.jobs, &job)
-                            .or_else(|| stored_key(&st.fixes, &job))
-                            .unwrap_or_else(|| job.clone())
-                    };
-                    let removed = {
-                        let mut st = state.write_ok();
-                        match st.fixes.get_mut(&job_key) {
-                            Some(list) => {
-                                let before = list.len();
-                                list.retain(|f| f.change != change);
-                                let removed = list.len() != before;
-                                if list.is_empty() {
-                                    st.fixes.remove(&job_key);
-                                }
-                                removed
-                            }
-                            None => false,
-                        }
-                    };
-                    if removed {
-                        send_message_line(
-                            &mut stream,
-                            "301996270",
-                            "Deleted fix %job% by %change%.",
-                            &[("job", &job), ("change", &format!("change {}", change))],
-                        )?;
-                    } else {
-                        send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
-                    }
+                if !has_level_somewhere(&state.read_ok(), &user, 3) {
+                    deny_permission(&mut stream)?;
                     send_release(&mut stream)?;
                     continue;
                 }
-                let job_key = {
-                    let st = state.read_ok();
-                    stored_key(&st.jobs, &job).unwrap_or_else(|| job.clone())
-                };
-                let job_exists = { state.read_ok().jobs.contains_key(&job_key) };
-                if !job_exists {
-                    send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
-                    send_release(&mut stream)?;
-                } else {
-                    let change_num = change_num.or_else(|| {
-                        let st = state.write_ok();
-                        st.changes.iter().find(|(_, c)| c.status == "pending").map(|(n, _)| *n)
-                    });
-                    let Some(change) = change_num else {
-                        send_message_line(&mut stream, "822220069", "No changelist specified.", &[])?;
-                        send_release(&mut stream)?;
-                        continue;
-                    };
-                    let status = {
-                        let st = state.write_ok();
-                        match st.changes.get(&change) {
-                            Some(c) if c.status == "submitted" || c.status.is_empty() => "closed".to_string(),
-                            _ => "open".to_string(),
-                        }
-                    };
-                    {
-                        let mut st = state.write_ok();
-                        let entry = st.fixes.entry(job_key.clone()).or_insert_with(Vec::new);
-                        if !entry.iter().any(|f| f.change == change) {
-                            entry.push(FixRecord {
-                                change,
-                                status: status.clone(),
-                                user: user.clone(),
-                                client: client.clone(),
-                                time: unix_now(),
-                            });
-                        }
-                        if status == "closed" {
-                            if let Some(j) = st.jobs.get_mut(&job_key) {
-                                j.status = "closed".to_string();
-                            }
-                        }
-                    }
-                    send_message_line(
-                        &mut stream,
-                        "318773484",
-                        "%job% fixed by %change% (%status%).",
-                        &[("job", &job), ("change", &format!("change {}", change)), ("status", &status)],
-                    )?;
-                    send_release(&mut stream)?;
+                let said = { jobs::fix(&mut state.write_ok(), &user, &client, &msg.args()) };
+                for line in said.unwrap_or_else(|why| vec![why]) {
+                    pick::refuse(&mut stream, &line)?;
                 }
+                send_release(&mut stream)?;
             }
 
             "user-typemap" => {
@@ -28212,6 +28050,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-submit" => {
                 prune_stale_uploads(root, Duration::from_secs(24 * 60 * 60));
                 let args = msg.args();
+                if args.contains(&b"-i".as_slice()) {
+                    // First the change of the form, then `submit -c` of it.
+                    fseq += 1;
+                    let mut ask = Message::new();
+                    ask.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateChangeSpec")
+                        .put("func2", new_token())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &ask)?;
+                    let mut flush = Message::new();
+                    flush.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &flush)?;
+                    form_submit = Some(msg.clone());
+                    continue;
+                }
                 let desc = submit_description(&args);
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let reopen = args.iter().any(|a| *a == b"-r".as_slice());
@@ -29287,20 +29144,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 open.change = 0;
                             }
                         }
-                        let mut closed_jobs = Vec::new();
-                        for (job, list) in st.fixes.iter_mut() {
-                            for f in list.iter_mut() {
-                                if f.change == change {
-                                    f.status = "closed".to_string();
-                                    closed_jobs.push(job.clone());
-                                }
-                            }
-                        }
-                        for job in closed_jobs {
-                            if let Some(j) = st.jobs.get_mut(&job) {
-                                j.status = "closed".to_string();
-                            }
-                        }
+                        jobs::submitted(&mut st, change);
                         st.counters.insert("change".to_string(), change.to_string());
                         st.counters.insert("maxCommitChange".to_string(), change.to_string());
                     }
@@ -29675,6 +29519,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-UpdateChangeSpec" => {
+                let then = form_submit.take();
+                let submit_now = |change: u32| {
+                    let mut submit = then?;
+                    submit.fields.retain(|(key, value)| !(key.is_empty() && value == b"-i"));
+                    let change = [("", "-c".to_string()), ("", change.to_string())];
+                    submit.fields.splice(0..0, change.map(|(key, value)| (key.into(), value.into())));
+                    Some(submit)
+                };
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let change_field = spec_field(&spec, "Change").unwrap_or_default();
@@ -29682,6 +29534,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let listed = change_form_files(&spec);
                     let mut st = state.write_ok();
                     let new = change_field == "new" || change_field.is_empty();
+                    let fixed = match jobs::in_form(&st, &spec) {
+                        Ok(fixed) => fixed,
+                        Err(why) => {
+                            drop(st);
+                            pick::refuse(&mut stream, &why)?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    };
                     let mut moves = (Vec::new(), Vec::new());
                     let num = if new {
                         let n = st.next_change;
@@ -29758,23 +29619,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                     let count = st.opened.values().filter(|o| o.change == num).count();
+                    let (fixes, unfixed) = fixed.map_or((0, 0), |fixed| {
+                        jobs::set_for_change(&mut st, num, &fixed, (&user, &client))
+                    });
                     drop(st);
+                    let some = |count: usize| match count {
+                        0 => String::new(),
+                        n => n.to_string(),
+                    };
                     if !new {
-                        let some = |keys: &[String]| match keys.len() {
-                            0 => String::new(),
-                            n => n.to_string(),
-                        };
                         send_message_line(
                             &mut stream,
                             "318773448",
-                            "Change %change% updated[, adding %added% file(s)][, removing %removed% file(s)].",
+                            "Change %change% updated[, adding %added% file(s)][, removing %removed% file(s)][, adding %fixes% fix(es)][, removing %unfixed% fix(es)].",
                             &[
                                 ("change", &num.to_string()),
-                                ("added", &some(&joining)),
-                                ("removed", &some(&leaving)),
+                                ("added", &some(joining.len())),
+                                ("removed", &some(leaving.len())),
+                                ("fixes", &some(fixes)),
+                                ("unfixed", &some(unfixed)),
                             ],
                         )?;
-                        send_release(&mut stream)?;
+                        match submit_now(num) {
+                            Some(submit) => deferred.push(submit),
+                            None => send_release(&mut stream)?,
+                        }
                         continue;
                     }
                     let work = if count > 0 { count.to_string() } else { String::new() };
@@ -29785,9 +29654,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &[
                             ("change", &format!("Change {}", num)),
                             ("workCount", &work),
-                            ("jobCount", ""),
+                            ("jobCount", &some(fixes)),
                         ],
                     )?;
+                    if let Some(submit) = submit_now(num) {
+                        deferred.push(submit);
+                        continue;
+                    }
                 }
                 send_release(&mut stream)?;
             }
@@ -35378,6 +35251,9 @@ fn send_change_form(
                 files_for = Some(n);
             }
         }
+    }
+    if let Some(change) = num {
+        data.push_str(&jobs::form_field(&state.read_ok(), change));
     }
     if let Some(change_key) = files_for {
         let st = state.read_ok();
@@ -60845,6 +60721,7 @@ mod admin_surface_tests {
                     user: "alice".to_string(),
                     client: "ws1".to_string(),
                     time: 1,
+                    asked: false,
                 }],
             );
             st.archived_streams.insert(

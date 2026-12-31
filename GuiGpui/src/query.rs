@@ -13,6 +13,18 @@ pub const STREAMS: &str = "streams";
 /// Likewise the labels.
 pub const LABELS: &str = "labels";
 
+/// Likewise the jobs that fit `find`. With a changelist other than 0, those it
+/// fixes are marked.
+pub fn jobs_path(change: u32, find: &str) -> String {
+    format!("jobs\t{change}\t{find}")
+}
+
+/// The changelist and what to find, if `path` stands for jobs.
+pub fn jobs_of(path: &str) -> Option<(u32, &str)> {
+    let (change, find) = path.strip_prefix("jobs\t")?.split_once('\t')?;
+    Some((change.parse().ok()?, find))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     /// A submitted revision.
@@ -32,6 +44,10 @@ pub enum Kind {
     Stream,
     /// A label. The note is its description, the file type its date.
     Label,
+    /// A job. The note is its description, the action its status, the change its
+    /// user, the file type its date, and the revision says so if the changelist
+    /// fixes it.
+    Job,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +107,9 @@ pub fn list(
     if path == LABELS {
         return labels(cfg, cancel, proxy);
     }
+    if let Some((change, find)) = jobs_of(path) {
+        return jobs(cfg, change, find, cancel, proxy);
+    }
     let mut rows = Vec::new();
     // In a `files` pattern the server lets `*` run on into deeper folders. Those
     // rows still count towards the limit, so a big folder may come out cut.
@@ -118,6 +137,67 @@ pub fn list(
                 change: field("change"),
                 filetype: field("type"),
                 note: String::new(),
+            });
+        },
+    )?;
+    Ok(Listing {
+        rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
+}
+
+fn jobs(
+    cfg: &Config,
+    change: u32,
+    find: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Listing, String> {
+    let mut fixed = std::collections::HashSet::new();
+    if change > 0 {
+        let args = ["-c", &change.to_string()];
+        query::records(
+            cfg,
+            "user-fixes",
+            &args,
+            "job",
+            MAX_ROWS,
+            cancel,
+            proxy,
+            &mut |fix| {
+                fixed.insert(fix["job"].as_str().unwrap_or_default().to_string());
+            },
+        )?;
+    }
+    let most = (MAX_ROWS + 1).to_string();
+    let mut args = vec!["-m", &most];
+    if !find.is_empty() {
+        args.extend(["-e", find]);
+    }
+    let mut rows = Vec::new();
+    let summary = query::records(
+        cfg,
+        "user-jobs",
+        &args,
+        "job",
+        MAX_ROWS,
+        cancel,
+        proxy,
+        &mut |record| {
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            let note = field("description");
+            let note = note.trim();
+            let note = note.strip_prefix('\'').unwrap_or(note);
+            let here = fixed.contains(record["job"].as_str().unwrap_or_default());
+            rows.push(Row {
+                kind: Kind::Job,
+                path: field("job"),
+                rev: if here { "yes".into() } else { String::new() },
+                action: field("status"),
+                change: field("user"),
+                filetype: field("date"),
+                note: note.strip_suffix('\'').unwrap_or(note).trim().into(),
             });
         },
     )?;

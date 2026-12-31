@@ -1,0 +1,54 @@
+Fork #162: jobs in the native window
+Date: 2026-12-31
+Linux x86_64
+Reference server 2026.2, build 3151160, observed from the outside only.
+
+Before: the native window could not show jobs. On our server a job search
+understood little, "fixes" and "jobs" ignored several options, the "Jobs:"
+field in a changelist form was ignored, a job with fixes could be deleted, and
+"submit -i" threw the form away.
+
+Now, in the native window:
+- "Jobs" lists them with status, user and date; a field finds them, for
+  example "status=open crash";
+- a job can be made, closed, reopened, and its description edited, also when
+  it has several lines;
+- "Jobs..." on a changelist shows which jobs it fixes, and one button sets or
+  takes away the fix. The job is closed when the changelist is submitted.
+
+On the server:
+- job searches take words, "&", "|", "^", brackets, wildcards, comparisons and
+  dates;
+- "jobs" takes -e, -m, -r and files; "fixes" takes -c, -j, -m and files; "fix"
+  takes -s, -d and several jobs, and needs the right to open files;
+- a job or a changelist with fixes is not deleted before they are taken away;
+- the "Jobs:" field is written into changelist forms and read back;
+- "submit -i" uses the form it is given.
+
+Checked in the running window, with scripted key presses and screenshots, on our
+server and on a local reference server: listing, finding, closing, editing a
+description of several lines, making a job, and tying it to a changelist. After
+the submit the job was closed and listed as fixed on both. Searches, fixes,
+changelist forms and "submit -i" were compared on the command line; there are no
+automated tests for "submit -i" or the "Jobs:" field yet.
+New automated tests: three on the server (searches among them), one in the
+window.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1810 passed, 2 ignored. Server 911, client 331, egui 568.
+GPUI 52 more. parity-server 320 of 355 matched, 35 known differences;
+parity-client 69/69; parity-authz 70/70; parity 42/42.
+
+Still different or open:
+- "jobs -i", "fixes -i" and "jobspec -o" are refused; custom job fields are not
+  stored; "-ztag" output of jobs is not structured;
+- a date that does not exist, such as 2099/13/45, is refused in a search; the
+  reference server takes it;
+- an unknown job in a changelist form refuses the whole form; the reference
+  server makes the changelist anyway;
+- new changelist forms do not suggest jobs from the user's job view, and some
+  messages have other words;
+- a client of ours that sends no "Jobs:" field keeps the fixes as they are;
+- in the window a job cannot be deleted or given a name or another user, and
+  only the statuses open and closed can be set.
+Not tried: very many jobs, Windows by hand, macOS.

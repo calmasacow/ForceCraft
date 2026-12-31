@@ -7,7 +7,9 @@ use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled};
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
-use forcecraft_client::workspace::{self, Action, Edit, Integrated, Resolve, Shelf, Submission};
+use forcecraft_client::workspace::{
+    self, Action, Edit, Integrated, JobEdit, Resolve, Shelf, Submission,
+};
 use gpui::{
     actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions, Window,
 };
@@ -44,6 +46,9 @@ pub enum Task {
     GetLabel(String),
     /// Puts files into a label: its name, then a file with its revision or a folder.
     Tag(String, String),
+    /// Gets the description of this job into the field.
+    ReadJob(String),
+    Job(JobEdit),
     Submit(Submission),
 }
 
@@ -97,7 +102,7 @@ impl Browser {
         };
         let path = row.path.clone();
         match row.kind {
-            Kind::Change | Kind::Past | Kind::Stream | Kind::Label => {
+            Kind::Change | Kind::Past | Kind::Stream | Kind::Label | Kind::Job => {
                 self.refuse("Choose a file first".into(), cx)
             }
             Kind::Depot => self.act(Action::Edit, path, cx),
@@ -355,6 +360,57 @@ impl Browser {
         cx.defer_in(window, |this, _, cx| this.load(cx));
     }
 
+    /// Lists the jobs that fit the field, for this changelist or none.
+    pub fn list_jobs(&mut self, change: u32, cx: &mut Context<Self>) {
+        let find = self.find.read(cx).text().trim().to_string();
+        if find.contains(char::is_control) {
+            return self.refuse("Find jobs: plain text only".into(), cx);
+        }
+        self.fill(Some(query::jobs_path(change, &find)), cx);
+    }
+
+    /// The same for the changelist the list is for already.
+    pub fn find_jobs(&mut self, cx: &mut Context<Self>) {
+        let listed = self.listed.as_deref().and_then(query::jobs_of);
+        let change = listed.map_or(0, |(change, _)| change);
+        self.list_jobs(change, cx);
+    }
+
+    pub fn new_job_text(text: String, cx: &mut Context<Self>) -> Entity<PathInput> {
+        let input = cx.new(|cx| PathInput::new("job", "Job description", text, cx).long());
+        cx.subscribe(&input, |this, input, _: &PathEvent, cx| {
+            if input.read(cx).text().is_empty() {
+                this.job_read = None;
+            }
+        })
+        .detach();
+        input
+    }
+
+    /// Makes a job of the text, or saves the text that was read from one.
+    fn press_job(&mut self, cx: &mut Context<Self>) {
+        let text = self.job.read(cx).text().trim_end().to_string();
+        if text.trim().is_empty() {
+            return self.refuse("Enter a description of the job first".into(), cx);
+        }
+        let edit = match self.job_read.clone() {
+            Some((name, read)) => JobEdit::Describe(name, text, read),
+            None => JobEdit::New(text),
+        };
+        self.start(Task::Job(edit), cx);
+    }
+
+    fn press_read_job(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = job(self) else { return };
+        let name = row.path.clone();
+        let text = self.job.read(cx).text();
+        let read = self.job_read.as_ref().map_or("", |(_, text)| text);
+        if !text.trim().is_empty() && text != read {
+            return self.refuse("Save or empty the description field first".into(), cx);
+        }
+        self.start(Task::ReadJob(name), cx);
+    }
+
     fn press_switch(&mut self, cx: &mut Context<Self>) {
         let row = self.listing.rows.get(self.cursor);
         let Some(row) = row.filter(|row| row.kind == Kind::Stream && row.change.is_empty()) else {
@@ -605,6 +661,8 @@ impl Browser {
             Task::Switch(_) => ("Switching…", false),
             Task::GetLabel(_) => ("Getting the files…", true),
             Task::Tag(..) => ("Labelling…", false),
+            Task::ReadJob(_) => ("Reading the job…", false),
+            Task::Job(_) => ("Changing the job…", false),
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
@@ -621,12 +679,20 @@ impl Browser {
             let proxy = proxy.as_ref();
             let root = match doing {
                 // Touches no file here.
-                Task::Edit(_) | Task::Read(_) | Task::Switch(_) | Task::Tag(..) => String::new(),
+                Task::Edit(_)
+                | Task::Read(_)
+                | Task::Switch(_)
+                | Task::Tag(..)
+                | Task::ReadJob(_)
+                | Task::Job(_) => String::new(),
                 // Read every time: someone may have moved the workspace.
                 _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
             };
             if let Task::Read(change) = &doing {
                 return workspace::read_description(&cfg, *change, &cancel, proxy).map(Step::Text);
+            }
+            if let Task::ReadJob(name) = &doing {
+                return workspace::read_job(&cfg, name, &cancel, proxy).map(Step::Text);
             }
             // Only reads there, and shows it to the user alone.
             if let Task::Changes(path, rev) = &doing {
@@ -648,7 +714,7 @@ impl Browser {
             let said = match &doing {
                 Task::Integrate(from, to, _) => integrate(from, to, false)
                     .map(|done| format!("{}. Look at the open files, then submit", done.count())),
-                Task::Place(_) | Task::Changes(..) | Task::Read(_) => {
+                Task::Place(_) | Task::Changes(..) | Task::Read(_) | Task::ReadJob(_) => {
                     unreachable!("answered above")
                 }
                 Task::Rename(path, to) => workspace::rename(&cfg, &root, path, to, &cancel, proxy),
@@ -668,6 +734,7 @@ impl Browser {
                     workspace::get_label(&cfg, &root, label, &seen, &cancel, proxy)
                 }
                 Task::Tag(label, files) => workspace::tag(&cfg, label, files, &cancel, proxy),
+                Task::Job(what) => workspace::edit_job(&cfg, what, &cancel, proxy),
                 Task::Resolve(how, path) => {
                     workspace::resolve(&cfg, &root, *how, path, &cancel, proxy)
                 }
@@ -715,11 +782,11 @@ impl Browser {
                             this.show_changes(format!("Your changes to {path}{rev}"), &text, cx);
                         }
                     }
-                    Some(Step::Text(text)) if same => {
-                        if let Task::Read(change) = task {
-                            this.show_description(change, text, cx);
-                        }
-                    }
+                    Some(Step::Text(text)) if same => match task {
+                        Task::Read(change) => this.show_description(change, text, cx),
+                        Task::ReadJob(name) => this.show_job_text(name, text, cx),
+                        _ => {}
+                    },
                     Some(Step::Plan(plan)) if same => {
                         if let Task::Integrate(from, to, _) = task {
                             this.show_plan(from, to, plan, cx);
@@ -749,6 +816,13 @@ impl Browser {
                                     this.labelling = None;
                                     this.label = Self::new_label(cx);
                                 }
+                                if matches!(
+                                    task,
+                                    Task::Job(JobEdit::New(_) | JobEdit::Describe(..))
+                                ) {
+                                    this.job_read = None;
+                                    this.job = Self::new_job_text(String::new(), cx);
+                                }
                                 if submit || used {
                                     this.read = None;
                                     this.description = Self::new_description(String::new(), cx);
@@ -768,9 +842,21 @@ impl Browser {
         .detach();
     }
 
+    fn show_job_text(&mut self, name: String, text: String, cx: &mut Context<Self>) {
+        if unusual(&text) {
+            let reason = "This description is too long or unusual for this window; use fcc job";
+            return self.refuse(reason.into(), cx);
+        }
+        self.job = Self::new_job_text(text.clone(), cx);
+        self.say(
+            format!("Edit the description of job {name}, then press Save job"),
+            cx,
+        );
+        self.job_read = Some((name, text));
+    }
+
     fn show_description(&mut self, change: u32, text: String, cx: &mut Context<Self>) {
-        let odd = |ch: char| ch.is_control() && !matches!(ch, '\n' | '\t');
-        if text.len() > path_input::MAX_TEXT || text.contains(odd) {
+        if unusual(&text) {
             let reason = "This description is too long or unusual for this window; use fcc change";
             return self.refuse(reason.into(), cx);
         }
@@ -838,6 +924,12 @@ fn named(browser: &Browser) -> Option<String> {
 fn unresolved(browser: &Browser) -> Option<String> {
     let row = browser.listing.rows.get(browser.cursor)?;
     (row.kind == Kind::Open && !row.note.is_empty()).then(|| row.path.clone())
+}
+
+/// Whether the field cannot hold this description as it is.
+fn unusual(text: &str) -> bool {
+    let odd = |ch: char| ch.is_control() && !matches!(ch, '\n' | '\t');
+    text.len() > path_input::MAX_TEXT || text.contains(odd)
 }
 
 struct Change {
@@ -961,6 +1053,9 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     }
     if browser.listed.as_deref() == Some(query::LABELS) {
         return bar.child(labels(browser, cx));
+    }
+    if let Some((change, _)) = browser.listed.as_deref().and_then(query::jobs_of) {
+        return bar.child(jobs(browser, change, cx));
     }
     let label = match (&browser.ask, kind) {
         (Some(Ask::Folder(..)), _) => "Allow this folder",
@@ -1139,6 +1234,10 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             )
             .children(shelves)
             .child(
+                button("change-jobs", "Jobs…", idle && number > 0)
+                    .on_click(cx.listener(move |this, _, _, cx| this.list_jobs(number, cx))),
+            )
+            .child(
                 button("rename", "Rename or move…", ready)
                     .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
             )
@@ -1225,6 +1324,86 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         )
         .child(line().children([place, create, read, describe, remove]))
     })
+}
+
+fn job(browser: &Browser) -> Option<&query::Row> {
+    let row = browser.listing.rows.get(browser.cursor);
+    row.filter(|row| row.kind == Kind::Job && browser.running.is_none())
+}
+
+/// The buttons for the chosen job, which this changelist may fix if it is not 0.
+fn jobs(browser: &Browser, change: u32, cx: &mut Context<Browser>) -> Div {
+    let idle = browser.running.is_none();
+    let line = || div().flex().items_end().gap_3();
+    let find = button("find-jobs", "Find", idle)
+        .on_click(cx.listener(|this, _, _, cx| this.find_jobs(cx)));
+    let find = line()
+        .child(labelled(
+            "Find jobs, such as: status=open crash",
+            &browser.find,
+        ))
+        .child(find);
+    let row = job(browser);
+    let name = row.map(|row| row.path.clone());
+    let edit = |id, text: String, what: Option<JobEdit>| {
+        button(id, text, what.is_some()).on_click(cx.listener(
+            move |this, event: &gpui::ClickEvent, _, cx| {
+                // The second click of two would undo the first.
+                if let Some(what) = what.clone().filter(|_| event.click_count() < 2) {
+                    this.start(Task::Job(what), cx);
+                }
+            },
+        ))
+    };
+    if change > 0 {
+        let fixed = row.is_some_and(|row| !row.rev.is_empty());
+        let text = match fixed {
+            true => format!("Changelist {change} does not fix it"),
+            false => format!("Changelist {change} fixes it"),
+        };
+        let fix = edit(
+            "job-fix",
+            text,
+            name.map(|name| JobEdit::Fix(name, change, !fixed)),
+        );
+        let back = button("job-back", "Back to open files", idle)
+            .on_click(cx.listener(|this, _, _, cx| this.fill(None, cx)));
+        return div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(find)
+            .child(line().child(fix).child(back));
+    }
+    let closed = row.is_some_and(|row| row.action == "closed");
+    let (text, status) = if closed {
+        ("Reopen job", "open")
+    } else {
+        ("Close job", "closed")
+    };
+    let status = edit(
+        "job-status",
+        text.into(),
+        name.map(|name| JobEdit::Status(name, status)),
+    );
+    let read = button("job-read", "Edit description", row.is_some())
+        .on_click(cx.listener(|this, _, _, cx| this.press_read_job(cx)));
+    let save = match &browser.job_read {
+        Some((name, _)) => format!("Save job {name}"),
+        None => "New job".into(),
+    };
+    let save =
+        button("job-save", save, idle).on_click(cx.listener(|this, _, _, cx| this.press_job(cx)));
+    let text = line()
+        .child(labelled("Job description", &browser.job))
+        .child(save);
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(find)
+        .child(line().child(status).child(read))
+        .child(text)
 }
 
 /// The name of the chosen label.

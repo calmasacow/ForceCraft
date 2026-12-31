@@ -123,6 +123,11 @@ struct Browser {
     /// The files that wait for a label.
     labelling: Option<String>,
     label: Entity<PathInput>,
+    /// Which jobs to list, as `jobs -e` takes it.
+    find: Entity<PathInput>,
+    /// The description of a job, and the job it was read from with that text.
+    job: Entity<PathInput>,
+    job_read: Option<(String, String)>,
     /// Text of a listed file. It goes when the rows go.
     preview: Option<preview::Preview>,
     focus: FocusHandle,
@@ -185,6 +190,9 @@ impl Browser {
             from: None,
             labelling: None,
             label: Self::new_label(cx),
+            find: cx.new(|cx| PathInput::new("find", "Find jobs", String::new(), cx)),
+            job: Self::new_job_text(String::new(), cx),
+            job_read: None,
             preview: None,
             focus,
         }
@@ -433,9 +441,14 @@ impl Browser {
             .filter(|row| row.kind != Kind::Change)
             .count();
         let path = self.listed.as_deref();
+        let jobs = path.is_some_and(|path| query::jobs_of(path).is_some());
         self.status = match (files, listing.truncated, &listing.notice) {
             (n, true, _) if path == Some(query::LABELS) => format!("First {n} labels"),
             (1, ..) if path == Some(query::LABELS) => "1 label".into(),
+            (n, true, _) if jobs => format!("First {n} jobs; find fewer to see the rest"),
+            (0, _, Some(notice)) if jobs => notice.clone(),
+            (1, ..) if jobs => "1 job".into(),
+            (n, ..) if jobs => format!("{n} jobs"),
             (n, ..) if path == Some(query::LABELS) => format!("{n} labels"),
             (n, true, _) if path == Some(query::STREAMS) => format!("First {n} streams"),
             (1, ..) if path == Some(query::STREAMS) => "1 stream".into(),
@@ -528,16 +541,22 @@ impl Browser {
                     cx.listener(|this, _, _, cx| this.fill(Some(query::LABELS.into()), cx)),
                 ),
             )
+            .child(
+                shell::button("jobs", "Jobs", self.running.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.list_jobs(0, cx))),
+            )
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
         let count = self.listing.rows.len();
         let streams = self.listed.as_deref() == Some(query::STREAMS);
         let labels = self.listed.as_deref() == Some(query::LABELS);
+        let jobs = self.listed.as_deref().and_then(query::jobs_of);
         // Rows stay readable while the path is edited, under their own path.
         let file = match (count, &self.listed) {
             _ if streams => "Stream".into(),
             _ if labels => "Label".into(),
+            _ if jobs.is_some() => "Job".into(),
             (0, _) => "File".into(),
             _ if self.behind.is_some() => format!("History of {}", self.listing.rows[0].path),
             (_, Some(path)) => format!("Files in {path}"),
@@ -546,6 +565,8 @@ impl Browser {
         let [rev, action, change, last] = match (streams, self.behind.is_some()) {
             (true, _) => ["", "Kind", "Workspace", "Parent"],
             _ if labels => ["", "", "", "Date"],
+            _ if jobs.is_some_and(|(change, _)| change > 0) => ["Fixed", "Status", "User", "Date"],
+            _ if jobs.is_some() => ["", "Status", "User", "Date"],
             (_, true) => ["Rev", "Action", "Change", "Date"],
             _ => ["Rev", "Action", "Change", "Type"],
         };
@@ -572,6 +593,7 @@ impl Browser {
                             Some(_) => "Waiting for the server…",
                             None if streams => "No streams to show.",
                             None if labels => "No labels to show.",
+                            None if jobs.is_some() => "No jobs to show.",
                             None => "No files to show. Press Ctrl+R to load.",
                         }),
                 )
@@ -620,6 +642,12 @@ impl Browser {
                     Kind::Change => format!("{path}, {action}, {filetype}"),
                     Kind::Past => format!("{rev}, {action}, {change}, {filetype}, {note}"),
                     Kind::Label => format!("{path}, {note}, {filetype}"),
+                    Kind::Job if rev.is_empty() => {
+                        format!("{path}, {note}, {action}, {change}, {filetype}")
+                    }
+                    Kind::Job => {
+                        format!("{path}, {note}, {action}, {change}, {filetype}, fixed here")
+                    }
                     Kind::Stream if change.is_empty() => {
                         format!("{path}, {action}, parent {filetype}")
                     }
@@ -631,7 +659,9 @@ impl Browser {
                 };
                 let (path, action) = match kind {
                     Kind::Past => (note, action),
-                    Kind::Label if !note.trim().is_empty() => (format!("{path}: {note}"), action),
+                    Kind::Label | Kind::Job if !note.trim().is_empty() => {
+                        (format!("{path}: {note}"), action)
+                    }
                     _ if note.is_empty() => (path, action),
                     _ => (path, format!("{note}, {action}")),
                 };
@@ -689,7 +719,12 @@ impl Render for Browser {
             .role(Role::Application)
             .aria_label("ForceCraft depot browser")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Load, _, cx| this.load(cx)))
+            .on_action(cx.listener(|this, _: &Load, window, cx| {
+                match this.find.read(cx).focus().is_focused(window) {
+                    true => this.find_jobs(cx),
+                    false => this.load(cx),
+                }
+            }))
             .on_action(cx.listener(|this, _: &LoadOpen, _, cx| this.fill(None, cx)))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
@@ -1210,7 +1245,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         // Past the button, into the list.
-        cx.simulate_keystrokes("tab tab tab tab tab down down enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab down down enter");
         cx.run_until_parked();
         view.read_with(cx, |this, _| {
             assert_eq!(this.status, "//depot/2.txt#3, 500 lines");
@@ -1474,7 +1509,7 @@ mod tests {
         assert!(tree.contains("Changelist 7: fix, 1 file"), "{tree}");
 
         // Neither a changelist nor a new file has text on the server.
-        cx.simulate_keystrokes("tab tab tab enter down enter");
+        cx.simulate_keystrokes("tab tab tab tab enter down enter");
         view.read_with(cx, |this, _| {
             assert!(this.failed && this.running.is_none(), "{}", this.status);
         });
@@ -2131,6 +2166,175 @@ mod tests {
         server.join().unwrap();
         view.read_with(cx, |this, _| {
             assert_eq!(this.listed.as_deref(), Some("//...@rel"))
+        });
+    }
+
+    #[gpui::test]
+    fn jobs_are_found_made_and_tied_to_a_changelist(cx: &mut TestAppContext) {
+        use forcecraft_client::protocol::decode;
+        use query::tests::{message, serve_all, Reply};
+        const JOB: &str = "Job:\tj1\n\nStatus:\topen\n\nUser:\tann\n\nDate:\tnow\n\nDescription:\n\tone\n\t  two\n";
+        let list = |find: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-jobs"));
+                assert_eq!(command.args().last(), Some(&find.as_bytes()));
+                for name in ["j1", "j2"] {
+                    let row = [
+                        ("code0", "352327949"),
+                        ("fmt0", "%job% on %date% by %user% *%status%*%description%"),
+                        ("job", name),
+                        ("status", "open"),
+                        ("user", "ann"),
+                        ("date", "2026/12/31"),
+                        ("description", " 'one two '"),
+                        ("func", "client-Message"),
+                    ];
+                    send(out, &message(&row));
+                }
+            })
+        };
+        let form = |form: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-job"));
+                assert_eq!(command.args()[0], b"-o");
+                let fields = [("data", form), ("func", "client-OutputData")];
+                send(out, &message(&fields));
+            })
+        };
+        let saved = |part: &'static str| -> Reply {
+            Box::new(move |_, out| {
+                let ask = [
+                    ("confirm", "dm-UpdateJobSpec"),
+                    ("func", "client-InputData"),
+                ];
+                send(out, &message(&ask));
+                let sent = decode(out).unwrap().unwrap();
+                let text = sent.get_str("data").unwrap();
+                assert!(text.contains(part), "{text}");
+                let said = [
+                    ("code0", "285219082"),
+                    ("fmt0", "Job j1 saved."),
+                    ("func", "client-Message"),
+                ];
+                send(out, &message(&said));
+            })
+        };
+        let fixes = |args: &'static [&'static str], some: bool| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-fixes"));
+                assert!(command
+                    .args()
+                    .iter()
+                    .zip(args)
+                    .all(|(a, b)| *a == b.as_bytes()));
+                let row = [
+                    ("code0", "369105135"),
+                    ("fmt0", "%job% fixed by %change%"),
+                    ("job", "j1"),
+                    ("change", "change 7"),
+                    ("func", "client-Message"),
+                ];
+                if some {
+                    send(out, &message(&row));
+                }
+            })
+        };
+        let open = "Job:\tnew\n\nStatus:\topen\n\nDescription:\n\t<enter here>\n";
+        let (port, server) = serve_all(vec![
+            list("5001"),
+            list("status=open one"),
+            // The text of one.
+            form(JOB),
+            fixes(&["-j", "j1"], true),
+            // Closed, then its description changed.
+            form(JOB),
+            saved("Status:\tclosed\n"),
+            list("status=open one"),
+            form(JOB),
+            form(JOB),
+            saved("Description:\n\tone\n\t  two\n\tthree\n"),
+            list("status=open one"),
+            // A new one.
+            form(open),
+            saved("Description:\n\tnew text\n"),
+            list("status=open one"),
+            // For a changelist.
+            fixes(&["-c", "7"], true),
+            list("status=open one"),
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-fix"));
+                assert_eq!(command.args(), [&b"-d"[..], b"-c", b"7", b"j1"]);
+                let said = [
+                    ("code0", "301996270"),
+                    ("fmt0", "Deleted fix j1 by change 7."),
+                    ("func", "client-Message"),
+                ];
+                send(out, &message(&said));
+            }),
+            fixes(&["-c", "7"], false),
+            list("status=open one"),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//depot/...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        press(cx, "jobs");
+        view.update_in(cx, |this, window, cx| {
+            assert_eq!(this.status, "2 jobs");
+            this.find.update(cx, |field, cx| {
+                field.set_text("status=open one", window, cx)
+            });
+            let focus = this.find.read(cx).focus().clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(
+            tree.contains("j1, one two, open, ann, 2026/12/31"),
+            "{tree}"
+        );
+
+        press(cx, "row-0");
+        view.read_with(cx, |this, _| {
+            assert!(this.status.starts_with("Job j1, "), "{}", this.status)
+        });
+
+        press(cx, "job-status");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "Job j1 saved."));
+        press(cx, "job-read");
+        view.update_in(cx, |this, window, cx| {
+            assert_eq!(this.job.read(cx).text(), "one\n  two");
+            this.job.clone().update(cx, |field, cx| {
+                field.set_text("one\n  two\nthree", window, cx)
+            });
+        });
+        press(cx, "job-save");
+        view.update_in(cx, |this, window, cx| {
+            assert!(!this.failed && this.job_read.is_none(), "{}", this.status);
+            this.job
+                .clone()
+                .update(cx, |field, cx| field.set_text("new text", window, cx));
+        });
+        press(cx, "job-save");
+
+        view.update_in(cx, |this, _, cx| this.list_jobs(7, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert_eq!(this.listing.rows[0].rev, "yes"));
+        press(cx, "job-fix");
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.listing.rows[0].rev.is_empty() && !this.failed,
+                "{}",
+                this.status
+            );
         });
     }
 

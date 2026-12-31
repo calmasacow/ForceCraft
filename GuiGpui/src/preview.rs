@@ -98,11 +98,14 @@ impl Browser {
             return;
         }
         self.preview = None;
+        let job = (row.kind == Kind::Job).then(|| row.path.clone());
         let title = match row.kind {
+            Kind::Job => format!("Job {}", row.path),
             Kind::Open => format!("{}{} without your edits", row.path, row.rev),
             _ => format!("{}{}", row.path, row.rev),
         };
         let spec = match text_of(row) {
+            _ if job.is_some() => String::new(),
             Ok(spec) => spec,
             Err(reason) => return self.refuse(reason, cx),
         };
@@ -110,8 +113,13 @@ impl Browser {
             Ok(cfg) => cfg,
             Err(reason) => return self.refuse(reason, cx),
         };
-        let (cancel, proxy) = (self.occupy("Reading the file…", cx), self.proxy.clone());
+        let (cancel, proxy) = (self.occupy("Reading…", cx), self.proxy.clone());
         let work = cx.background_spawn(async move {
+            if let Some(job) = job {
+                let text =
+                    forcecraft_client::workspace::show_job(&cfg, &job, &cancel, proxy.as_ref())?;
+                return Ok(lines(text.as_bytes())?);
+            }
             let read = |cancel: &CancelToken| {
                 forcecraft_client::query::file(&cfg, &spec, MAX_BYTES, cancel, proxy.as_ref())
             };
@@ -303,7 +311,7 @@ pub fn text_of(row: &Row) -> Result<String, String> {
         "add" | "branch" | "move/add" | "import"
     );
     match row.kind {
-        Kind::Change | Kind::Stream | Kind::Label => {
+        Kind::Change | Kind::Stream | Kind::Label | Kind::Job => {
             return Err("Choose a file to see its text".into())
         }
         Kind::Open if new => {
