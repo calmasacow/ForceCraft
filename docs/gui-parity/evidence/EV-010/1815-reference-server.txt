@@ -39,7 +39,8 @@ A request fcc does not know is now an error. Before, the command seemed to have
 succeeded.
 
 Gate at af12345: cargo test --locked, suites in separate processes, the large
-server suite in six shards: @GATE@
+server suite in six shards: 1780 passed, 2 ignored. Server 890, client 324, egui
+566. cargo build --release --locked --workspace passed. GPUI: 45 passed.
 
 Limits: a merge is held in memory, 256 MiB at most. Resolve asks no questions; an
 option has to be given. Submitted text files keep the line endings they have.
