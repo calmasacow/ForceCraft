@@ -24,7 +24,7 @@ Now:
   - the shared client code refuses to edit the form of an older ForceCraft server
   that has such loose lines, instead of cutting the text.
 
-Checked by hand in the window, against our own server and the reference server:
+Checked in the running window, with scripted key presses and screenshots, against our own server and the reference server:
 read a description of four lines (one blank, one indented), added two lines,
 saved. The stored text was complete and identical on both.
 
@@ -39,7 +39,7 @@ parity-authz 70/70; parity 42/42.
 
 Still open:
   - adding into a changelist from the file dialog is covered by a test with a
-  stand-in server and dialog, not by hand;
+  stand-in server and dialog, not in the running window;
   - long lines scroll sideways, they do not wrap;
   - on an older ForceCraft server, a loose line that itself looks like a field
   ("Note: x") is not noticed;

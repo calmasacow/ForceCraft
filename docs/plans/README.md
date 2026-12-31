@@ -219,6 +219,7 @@ See the [native desktop migration](native-desktop.md) for fork scope and gates.
 | Fork 4 | 2026-12-30 | 10 (#80, #81, #83–85, #87, #89, #90, #92, #93) | #82, #86, #88, #91, #94 | 83c01a9, a3b0137, c6415eb, 4c5f3d5, acce39a |
 | Fork 5 | 2026-12-30 | 10 (#97, #98, #101, #102, #104–107, #110, #111) | #99, #100, #103, #108, #109, #112, #113 | 8d58997, f70bcc7, 341b1ff, d6e126a, 60f2b45, 925c662, 392a75a |
 | Fork 6 | 2026-12-31 | 10 (#116, #118, #120, #122, #124, #126, #128, #130, #132, #134) | #117, #119, #121, #123, #125, #127, #129, #131, #133, #135 | d3dd48c, f6413cc, ebd3c8b, c6a2711, 57b57aa, 32ed798, 17a6916, 4644ed2, e698627, fc06838 |
+| Fork 7 | 2026-12-31 | 10 (#136, #140, #142–144, #149, #151, #153, #155, #157) | #139, #141, #145, #147, #148, #150, #152, #154, #156, #158 | 3b1bd1d, c18d12c, 7a4e1f6, 450c5fb, 77e24dd, 94036c3, cd2ef83, fa007c1, 68ecbcf, 9095e72 |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;

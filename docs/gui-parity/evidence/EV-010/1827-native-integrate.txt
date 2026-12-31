@@ -17,7 +17,7 @@ Now, in a list of files:
 The whole of //... cannot be a source, and names with @ # % * or ... inside are
 refused, as for the other actions of this window.
 
-Checked by hand in the window, against our own server and a local reference
+Checked in the running window, with scripted key presses and screenshots, against our own server and a local reference
 server 2026.2: a folder with one changed file, one changed on both sides, one
 deleted and one new was integrated, resolved and submitted. Open files, file
 list, history and recorded integrations came out the same on both.
@@ -37,6 +37,6 @@ Still open:
   still need fcc;
 - the files always open in the default changelist; they can be moved afterwards;
 - the list shows the server's own lines and at most 1 MiB of them;
-- a single file was integrated only in automated tests, not by hand.
+- a single file was integrated only in automated tests, not in the running window.
 
 Not tried: a very large folder, Windows by hand, macOS.

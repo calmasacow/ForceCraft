@@ -1,6 +1,6 @@
 # Native desktop migration
 
-## Fork baseline at fc06838
+## Fork baseline at 9095e72
 
 The shipping client remains egui. The opt-in GPUI window can:
 
@@ -8,22 +8,26 @@ The shipping client remains egui. The opt-in GPUI window can:
 - find the user's workspaces, and create, edit and delete them
 - browse depot folders in a tree, up to 5000 direct subfolders each
 - show open files by pending changelist
-- create, describe, fill and delete changelists
+- create, describe, fill and delete changelists; descriptions may have several
+  lines
 - shelve and unshelve a whole numbered changelist, and delete its shelf
 - check out one file at a time, and revert one after asking
 - get the newest revision of a file or a whole folder, keeping local work
-- add files or whole folders chosen in the system dialog, to the default
-  changelist only
+- add files or whole folders chosen in the system dialog, to the chosen
+  changelist
 - rename or move an open file, and mark a file for delete
 - submit a pending changelist, after asking
 - show the revisions of a file and the text of each
 - compare a revision with the one before it, and an open file with its base
 - mark open files that need resolving, and settle them one at a time: merge,
   keep both with marks, or keep one side
+- integrate a file or folder into another one, after listing what would happen
+- list streams and switch the workspace to one, after asking
 - remember connections, only on request
 
-It cannot yet compare any two revisions, work with streams or edit a description
-of several lines, and it has no editor for merging by hand. See the checks for the
+It cannot yet compare any two revisions, integrate chosen revisions only, create
+or edit streams, or merge and copy between streams where the server demands the
+stream commands. It has no editor for merging by hand. See the checks for the
 [window](../gui-parity/evidence/EV-010/1782-connection-shell.txt),
 [proxy and discovery](../gui-parity/evidence/EV-010/1784-native-proxy-discovery.txt),
 [workspace editor](../gui-parity/evidence/EV-010/1785-native-workspace-editor.txt),
@@ -39,8 +43,11 @@ of several lines, and it has no editor for merging by hand. See the checks for t
 [rename](../gui-parity/evidence/EV-010/1806-native-rename.txt),
 [add a folder](../gui-parity/evidence/EV-010/1808-native-add-folder.txt),
 [history](../gui-parity/evidence/EV-010/1810-native-history.txt),
-[differences](../gui-parity/evidence/EV-010/1812-native-differences.txt)
-and [resolve](../gui-parity/evidence/EV-010/1814-native-resolve.txt).
+[differences](../gui-parity/evidence/EV-010/1812-native-differences.txt),
+[resolve](../gui-parity/evidence/EV-010/1814-native-resolve.txt),
+[long descriptions](../gui-parity/evidence/EV-010/1826-native-long-descriptions.txt),
+[integration](../gui-parity/evidence/EV-010/1827-native-integrate.txt)
+and [streams](../gui-parity/evidence/EV-010/1829-native-streams.txt).
 Neither window mapping nor interaction tests establish visual parity.
 
 Several rounds fixed shared client and server faults that the window's file
@@ -67,8 +74,20 @@ All three clients were then run against a reference server, version 2026.2, and
 the faults that stopped daily work were fixed: [`fcc`](../gui-parity/evidence/EV-010/1815-reference-server.txt),
 [the native window](../gui-parity/evidence/EV-010/1818-window-against-reference.txt) and
 [egui](../gui-parity/evidence/EV-010/1819-egui-against-reference.txt). Both windows were driven by
-their action code, not by hand. Streams, TLS, proxies, Windows and macOS were
-not part of that.
+their action code, not by hand. The native window has since been run
+with scripted key presses against a reference server, for descriptions,
+integration and streams. TLS,
+proxies, Windows and macOS were not part of any of this.
+
+The other way round, the reference client now works against our server for
+[writing and keeping local work](../gui-parity/evidence/EV-010/1821-reference-client-writes.txt),
+[merging](../gui-parity/evidence/EV-010/1822-reference-client-merges.txt),
+[folders and file types](../gui-parity/evidence/EV-010/1823-reference-client-folders.txt),
+[integration history](../gui-parity/evidence/EV-010/1824-integration-history.txt),
+[labels, dates and other revision marks](../gui-parity/evidence/EV-010/1825-sync-revision-marks.txt)
+and [stream workspaces](../gui-parity/evidence/EV-010/1828-stream-workspaces.txt). Each record lists what
+still differs. A [submitted number](../gui-parity/evidence/EV-010/1820-submitted-numbers.txt)
+is no longer used again by a second submit.
 
 Open: [#46](https://github.com/calmasacow/ForceCraft/issues/46) `*` crossing
 folders in listings, needs a decision;
@@ -76,8 +95,8 @@ folders in listings, needs a decision;
 a subfolder, needs a decision;
 [#66](https://github.com/calmasacow/ForceCraft/issues/66) the journal
 follower's check for local opens never matches;
-[#136](https://github.com/calmasacow/ForceCraft/issues/136) submitting part of a
-numbered changelist leaves the rest open under the submitted number.
+[#146](https://github.com/calmasacow/ForceCraft/issues/146) names with `@`, `#`,
+`%` or `*` are not written the way the reference server writes them.
 
 ## Ownership and dependencies
 
@@ -116,14 +135,14 @@ and administration independent of desktop releases.
 Each row starts after its prerequisites pass. Retain the previous working
 path if a gate fails. Individual issues specify files, tests and evidence
 before edits. Serialize manifest, lockfile and evidence index changes. Numbers
-give the order; fault fixes in rounds 7 to 10, 13, 15 to 17, 20, 22, 24, 27, 29, 31, 33 and 35 to 39 move the unfinished rows back.
+give the order; fault fixes in rounds 7 to 10, 13, 15 to 17, 20, 22, 24, 27, 29, 31, 33, 35 to 45 and 48 move the unfinished rows back.
 
 | Rounds | Scope | Exit check | Status |
 |---|---|---|---|
 | 4–5 | Proxy routing, session history, workspace discovery and management | No direct retry, no secrets in history, correct per-user results | Done |
 | 6–7 | Virtual trees, background operations, cancellation and reconnect | Bounded nodes and queues, no stale rows or replay of writes | Folder tree done. Background operations and reconnect pending |
-| 8–11 | Changelists, file operations, submit and shelves | Compare CLI and desktop state on server, test partial failure | Done, except several-line descriptions and adding to a numbered changelist |
-| 12–15 | History, diff, merge, streams and integration | Reject stale revisions, preserve local content on interruption | History, differences and resolve done. Streams and integration pending |
+| 8–11 | Changelists, file operations, submit and shelves | Compare CLI and desktop state on server, test partial failure | Done |
+| 12–15 | History, diff, merge, streams and integration | Reject stale revisions, preserve local content on interruption | History, differences, resolve and integration done. Streams can be listed and switched; editing them and merging between them pending |
 | 16–18 | Specifications, labels, jobs, search and asset previews | Enforce permissions, paging and decoded size limits | Pending |
 | 19–21 | Docking, themes, commands, shortcuts, tools and administration | Restore layouts safely, verify keyboard paths and privilege checks | Pending |
 | 22–24 | Scale, accessibility and full [inventory](../gui-parity/README.md) | Record evidence for every supported action and outstanding gap | Pending |

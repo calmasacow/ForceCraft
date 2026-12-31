@@ -24,14 +24,16 @@ store+lazy mode (`FORCECRAFT_METADATA_STORE=1`,
 `FORCECRAFT_METADATA_LAZY_REVISIONS=1`). The four runs are recorded in EV-010
 [760](docs/gui-parity/evidence/EV-010/760-m8-parity-default.txt) and
 [761](docs/gui-parity/evidence/EV-010/761-m8-parity-store-lazy.txt); all exit
-`0` with no divergence.
+`0` with no divergence. The fork has since extended the server suite to 355 cases
+against version 2026.2; [Server parity](Server/PARITY.md) has that result.
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence | Last recorded |
 |---|---|---|---:|---:|---:|---|
+| Server, with writing | `p4d` `2026.2/3151160` | fork | 355 | **320** | **35 known** | 2026-12-31 |
 | Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-12-07 |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-12-07 |
 
-Both suites exit `0`. The [fork run](docs/gui-parity/evidence/EV-010/1819-egui-against-reference.txt) passed **1791 tests** (server 894, client 329, egui 568), with two ignored. These numbers are a measured status, not a claim of complete
+All suites exit `0`. The [fork run](docs/gui-parity/evidence/EV-010/1829-native-streams.txt) passed **1803 tests** (server 905, client 330, egui 568), with two ignored. These numbers are a measured status, not a claim of complete
 parity. The server suite covers an 81-case read/write-command matrix after an
 identical two-revision write flow; the client suite covers 69 client-focused
 cases. Other harnesses cover commands, authorization, daemons, and topology (see
@@ -117,16 +119,17 @@ wording or unsupported tunables; all of them are now fixed.
 
 | Harness | Cases | What it checks |
 |---|---:|---|
-| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 81 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
+| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 355 | Now also covers writing against version 2026.2: 320 match, 35 are [known differences](scripts/parity-server.known). Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
 | [`scripts/parity-client.sh`](scripts/parity-client.sh) | 69 | Official `p4` vs `fcc` on one ForceCraft server: specs, diffs, binary print, sync bytes/permissions, status/reconcile/clean/revert, aliases, error streams, `FCC*` aliases, ticket interop. |
 | [`scripts/parity.sh`](scripts/parity.sh) | 42 | Broad command/output parity between `p4` and `fcc`. |
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 1791 | Server 894, client 329, egui 568. Two ignored. GPUI adds 45 opt-in checks. |
+| `cargo test --workspace` | 1803 | Server 905, client 330, egui 568. Two ignored. GPUI adds 50 opt-in checks. |
 
-All of the above pass at the recorded heads; the server suite is 81/81 and the
-client suite is 69/69.
+All of the above pass at the recorded heads; the server suite is 81/81 on
+version 2025.2, the longer one matches 320 of 355 on 2026.2, and the client suite
+is 69/69.
 
 ## Running the parity suites
 
@@ -137,7 +140,7 @@ Requirements: a release build of ForceCraft and the official reference server
 ```sh
 cargo build --release
 
-scripts/parity-server.sh            # expected to exit 0 (81/81)
+scripts/parity-server.sh            # expected to exit 0 (320 match, 35 known differences)
 scripts/parity-client.sh            # expected to exit 0
 scripts/parity.sh                   # p4 vs fcc command parity
 scripts/parity-authz.sh             # authorization parity

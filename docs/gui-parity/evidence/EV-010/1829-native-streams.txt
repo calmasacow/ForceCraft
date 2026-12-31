@@ -17,7 +17,7 @@ Now:
 - a workspace with a view of its own is not switched, since that view would be
   lost. The window points to the Stream field of the workspace form.
 
-Checked by hand in the window, on our server and on a local reference server:
+Checked in the running window, with scripted key presses and screenshots, on our server and on a local reference server:
 listing, a switch refused because of an open file, a switch, and getting the
 files of the new stream. Both gave the same messages and files. One new
 automated window test.
