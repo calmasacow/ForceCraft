@@ -1,0 +1,49 @@
+EV-010 1815 — Fork #126 at af12345
+
+fcc against a real reference server, version 2026.2, security level 4. Release
+build, ordinary accounts, two workspaces of two users. Everything was learned
+from the messages on the wire and the server's replies.
+
+                              45d894f              af12345
+any command                   waits forever        works
+login and ticket use          not reached          works
+add, edit, submit, sync       not reached          works
+stored binary files           not reached          same bytes back, +x kept
+modification time of +m       not reached          kept
+diff, revert                  not reached          works
+resolve -am -as -af -at -ay   not reached          works
+shelve, unshelve              not reached          works
+delete, move, revert a move   not reached          works
+integrate, then resolve       not reached          works
+status, reconcile, clean      not reached          works
+
+Also run: opened, files, fstat, filelog, print, describe, changes, have, where,
+resolved, diff2, annotate, grep, sizes, dirs, users, clients, depots, counters.
+
+Merging, one file each, checked in the file and in the server's words:
+
+changes                       option   result
+separate lines                -am      both changes in the file
+theirs only                   -as      theirs
+the same on both sides        -am      file kept
+the same lines, different     -am -as  refused, file untouched
+the same lines, different     -af      both versions between marks
+not text, changed here only   -at      theirs
+
+Causes: the greeting is answered only together with the first command; the
+ticket answer includes the address; the server keeps no state between a request
+and its answer and wants every field back, some of them not text; stored binary
+files arrive as gzip; the client puts merges together from labelled pieces.
+
+A request fcc does not know is now an error. Before, the command seemed to have
+succeeded.
+
+Gate at af12345: cargo test --locked, suites in separate processes, the large
+server suite in six shards: @GATE@
+
+Limits: a merge is held in memory, 256 MiB at most. Resolve asks no questions; an
+option has to be given. Submitted text files keep the line endings they have.
+
+Not tried: streams, jobs, labels, triggers, TLS, a proxy or replica of the
+reference server, a case-insensitive or Unicode server, the native window and
+egui against it, the reference parity suites, macOS, Windows.

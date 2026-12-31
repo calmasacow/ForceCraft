@@ -5034,3 +5034,4 @@ ships in both 17-entry release archives.
 | [`1812-native-differences.txt`](1812-native-differences.txt) | fork #120 | The native window compares a revision with the one before it and an open file with its base. |
 | [`1813-resolve-merges.txt`](1813-resolve-merges.txt) | fork #122 | `resolve -am`, `-as` and `-af` merge both sides for a client that owns its files. |
 | [`1814-native-resolve.txt`](1814-native-resolve.txt) | fork #124 | The native window marks open files that need resolving and settles them; `opened` names the revision the workspace has. |
+| [`1815-reference-server.txt`](1815-reference-server.txt) | fork #126 | `fcc` works against a real reference server: login, daily work, binary files, merging, shelving, moves, reconcile. |
