@@ -1,0 +1,40 @@
+EV-010 1823 — Fork #144 at 3e9df83
+
+The reference client (version 2026.2) working with folders on this server,
+compared with the same commands on the reference server. Before is 7a4e1f6.
+
+  reference client on this server      before                       now
+  edit, delete of a folder             nothing found                the files the workspace has
+  add of a folder                      opened a file named "..."    every file found there
+  lock, unlock of a folder             nothing found                the open files
+  revert -a                            reverted nothing             reverts unchanged edits
+  type of an added file                always text                  text, binary, symlink, +x
+  symlink submitted                    handled as text              handled as a link
+
+The client reports the files of a folder, the type of an added file and whether
+a copy is unchanged; the server now asks for them and reads the answers. It also
+tells the client how to treat each file it sends: text, binary, executable or
+link. Before, that was always "text".
+
+A single file the workspace does not have is now refused by edit and delete for
+the reference client, as on the reference server. A file already open, or an add
+of an existing file, is reported without a failure code, as there.
+
+Our own client, by hand: add, edit, delete, lock and unlock of a folder, and
+revert -a with and without -n, all worked. It now also gets "already locked".
+
+scripts/parity-server.sh: 239 of 305 matched, 66 known differences
+  (before: 208 of 279, 71 known). Five known differences are gone.
+parity-client 69/69, parity-authz 70/70, parity 42/42.
+
+Gate at 3e9df83: cargo test --locked, suites in separate processes, large server
+suite in six shards: 1795 passed, 2 ignored. Server 898, client 329, egui 568.
+GPUI 45 more. cargo build --release --locked --workspace passed.
+
+Different on purpose or still open: wide text (utf16) travels and is stored as
+raw bytes, so printing it differs; +C is refused; names with @ # % * are not
+escaped in the depot; text+x and text+w are not shown with +C. "#0" on a folder
+or file is not understood by sync. Integrating folders is fork #143.
+
+Not tried: Windows, macOS, a proxy, broker or replica, ignore files on every
+kind of folder add.

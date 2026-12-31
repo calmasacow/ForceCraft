@@ -5042,3 +5042,4 @@ ships in both 17-entry release archives.
 | [`1820-submitted-numbers.txt`](1820-submitted-numbers.txt) | fork #136 | A second submit no longer replaces a submitted change; `change -i` moves the files its form lists. |
 | [`1821-reference-client-writes.txt`](1821-reference-client-writes.txt) | fork #140 | The reference client no longer loses local work or hangs here; the server comparison covers writing. |
 | [`1822-reference-client-merges.txt`](1822-reference-client-merges.txt) | fork #142 | The reference client can merge here: automatic, chosen, forced, binary and by answering its questions. |
+| [`1823-reference-client-folders.txt`](1823-reference-client-folders.txt) | fork #144 | The reference client edits, adds, deletes, locks and reverts folders here; file types and unchanged files are read from its answers. |
