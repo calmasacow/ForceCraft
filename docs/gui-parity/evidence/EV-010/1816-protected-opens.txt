@@ -1,0 +1,30 @@
+EV-010 1816 — Fork #128 at 297f132
+
+Opening, deleting and reverting compared with a reference server, version 2026.2:
+the same fcc commands with two workspaces, against it and against this server.
+Another workspace had submitted #2 of the files where "held #1" is written.
+
+                                  32ed798                 297f132 and reference
+delete, file open for edit        turned into a delete    refused, edit kept
+edit, file open for delete        turned into an edit     refused
+edit a second time                "opened for edit"       "currently opened"
+edit, held #1                     says #2, no warning     says #1, resolve #2
+revert, held #1                   content of #2, while    #1
+                                  recorded as #1
+fstat change                      "change 3"              "3"
+fstat workRev, held #1            2                       1
+submit, all files in change 4     "No files to submit."   names change 4
+
+Gate at 297f132: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1782 passed, 2 ignored. Server 892, client 324, egui
+566. cargo build --release --locked --workspace passed. GPUI: 45 passed.
+
+Still different, on purpose: an outdated file open for delete must be resolved
+before the submit; the reference deletes the newer revision unasked.
+
+Still different, not decided: a deleted file stays on disk until the submit. An
+open file without a depot revision or an unknown name gets other wording. An
+empty description is accepted. Files are listed in no fixed order while a submit
+runs. A revert of an older +m revision restores the time of its submit.
+
+Not tried: the reference parity suites, macOS, Windows, the two windows by hand.
