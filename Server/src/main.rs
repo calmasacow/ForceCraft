@@ -36662,12 +36662,19 @@ fn diff_side(
         None => return Err(no_rev()),
     };
     let binary = record.head_type.starts_with("binary");
-    let text = load_text_content(root, content, size, id, binary)
-        .filter(|text| !binary && !text.contains('\0'));
+    let action = past.map_or(&record.head_action, |past| &past.action);
+    // The store keeps the last text with a deletion; the revision has none.
+    let (text, digest) = if deletes_file(action) {
+        (Some(String::new()), md5_hex(b""))
+    } else {
+        let text = load_text_content(root, content, size, id, binary)
+            .filter(|text| !binary && !text.contains('\0'));
+        (text, stored_size_digest(content, size, digest).1)
+    };
     Ok(DiffSide {
         rev: format!("#{number}"),
         kind: record.head_type.clone(),
-        digest: stored_size_digest(content, size, digest).1,
+        digest,
         text,
         path,
     })
@@ -45038,6 +45045,7 @@ mod stream_creation_tests {
         seed_source_file(&root, &state, "//depot/a", b"1\n2\n3\n", "add");
         seed_source_file(&root, &state, "//depot/b", b"1\n3\n4", "add");
         seed_source_file(&root, &state, "//depot/same", b"1\n2\n3\n", "add");
+        seed_source_file(&root, &state, "//depot/gone", b"1\n2\n3\n", "delete");
         let ask = |args: &[&str]| run(&root, &state, &[with_args("user-diff2", args)]);
         let shows = |args: &[&str], text: &str| {
             let frames = ask(args);
@@ -45048,6 +45056,7 @@ mod stream_creation_tests {
             &["-du", "//depot/a", "//depot/b"],
             "@@ -1,3 +1,3 @@\n 1\n-2\n 3\n+4\n\\ No newline at end of file\n",
         );
+        shows(&["//depot/a", "//depot/gone"], "1,3d0\n< 1\n< 2\n< 3\n");
         let same = ask(&["//depot/a", "//depot/same"]);
         assert!(has_fmt(&same, "==== identical"), "{same:#?}");
         let quiet = ask(&["-q", "//depot/a", "//depot/same"]);
