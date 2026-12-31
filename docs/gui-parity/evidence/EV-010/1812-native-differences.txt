@@ -1,0 +1,35 @@
+EV-010 1812 — Fork #120 at 309265d
+
+The native window shows differences. Release build on a private display, driven by
+keyboard against a live local server. b was moved from a and edited once; its open
+copy has another last line and CRLF line ends. long has 3000 lines, one taken out
+and one changed. n was never submitted.
+
+chosen                step                    result
+b#2 in the history    Compare with previous   "+three"; lines added 1, removed 0
+b#1                   Compare with previous   the first revision: all lines added
+                      Escape, Escape          the text closes, then the history
+b, open               Show my changes         "-three", "+mine"; line ends ignored
+long, open            Show my changes         lines added 1, removed 2
+n, open               Show my changes         refused: not submitted yet
+
+The first run showed four lines of a difference at 1100 by 760 and kept it on the
+screen after a refusal for another file. Now the description and changelist lines
+make room while differences are shown, and a refusal clears the old text.
+
+Tests cover a deleted revision (all lines removed), a workspace file outside the
+workspace folder (refused before it is read), files over 1 MiB, binary files, text
+that is not UTF-8, and line ends.
+
+Gate at 2e6a589: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1769 passed, 2 ignored. Server 888, client 315, egui
+566. cargo build --release --locked --workspace passed. Later commits changed only
+the window. GPUI, 1.100.0, at 309265d: 44 passed.
+
+Limits: text up to 1 MiB and 20,000 shown lines. Only a revision with the one
+before it; any two are left for fcc diff2. Changes in line ends alone are not
+shown. A moved file has no comparison with its old name. One column, no words
+marked inside a line.
+
+Not tried: a mouse, the reference client and server, replicas, the reference
+parity suites, macOS, a Windows window, screen readers.
