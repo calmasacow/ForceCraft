@@ -69,7 +69,7 @@ impl Browser {
         };
         let path = row.path.clone();
         match row.kind {
-            Kind::Change => self.refuse("Choose a file first".into(), cx),
+            Kind::Change | Kind::Past => self.refuse("Choose a file first".into(), cx),
             Kind::Depot => self.act(Action::Edit, path, cx),
             // The server would revert one half and leave the other open.
             Kind::Open if row.action.starts_with("move/") => {
@@ -546,6 +546,28 @@ fn folder(browser: &Browser) -> Option<String> {
 /// The buttons for the chosen row and the listed folder.
 pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     let kind = browser.listing.rows.get(browser.cursor).map(|row| row.kind);
+    let bar = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .px_4()
+        .py_2()
+        .bg(rgb(PANEL))
+        .border_t_1()
+        .border_color(rgb(BORDER));
+    // The file actions mean the newest revision, not the chosen one.
+    if browser.behind.is_some() {
+        let back = button("back", "Back to files", browser.running.is_none());
+        return bar.child(
+            div()
+                .flex()
+                .child(back.on_click(cx.listener(|this, _, window, cx| {
+                    window.focus(&this.files.clone(), cx);
+                    this.close_history(cx);
+                }))),
+        );
+    }
     let label = match (&browser.ask, kind) {
         (Some(Ask::Folder(..)), _) => "Allow this folder",
         (Some(Ask::Revert), _) => "Confirm revert",
@@ -665,6 +687,14 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             button("add-folder", "Add folder…", idle && !browser.choosing)
                 .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
         )
+        .child(
+            button("history", "History", ready && !asked && !browser.choosing).on_click(
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.files.clone(), cx);
+                    this.show_history(cx);
+                }),
+            ),
+        )
         .when(open, |s| {
             let ready = idle && !browser.choosing && named(browser).is_some();
             s.children(shelves).child(
@@ -672,46 +702,35 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     .on_click(cx.listener(|this, _, _, cx| this.press_rename(cx))),
             )
         });
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap_2()
-        .px_4()
-        .py_2()
-        .bg(rgb(PANEL))
-        .border_t_1()
-        .border_color(rgb(BORDER))
-        .child(buttons)
-        .when(open, |s| {
-            let label = match number {
-                0 => "Description",
-                _ => "Description (empty: keep the present one)",
-            };
-            s.child(
-                line()
-                    .child(
-                        labelled(label, &browser.description)
-                            .key_context(SUBMIT)
-                            // Never the second answer: a held key would give both.
-                            .on_action(cx.listener(|this, _: &AskSubmit, _, cx| {
-                                if this.ask.is_none() {
-                                    this.press_submit(cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        button("submit", submit, idle && filled).on_click(cx.listener(
-                            |this, event: &gpui::ClickEvent, _, cx| {
-                                if this.ask.is_none() || event.click_count() < 2 {
-                                    this.press_submit(cx);
-                                }
-                            },
-                        )),
-                    ),
-            )
-            .child(line().children([place, create, describe, remove]))
-        })
+    bar.child(buttons).when(open, |s| {
+        let label = match number {
+            0 => "Description",
+            _ => "Description (empty: keep the present one)",
+        };
+        s.child(
+            line()
+                .child(
+                    labelled(label, &browser.description)
+                        .key_context(SUBMIT)
+                        // Never the second answer: a held key would give both.
+                        .on_action(cx.listener(|this, _: &AskSubmit, _, cx| {
+                            if this.ask.is_none() {
+                                this.press_submit(cx);
+                            }
+                        })),
+                )
+                .child(
+                    button("submit", submit, idle && filled).on_click(cx.listener(
+                        |this, event: &gpui::ClickEvent, _, cx| {
+                            if this.ask.is_none() || event.click_count() < 2 {
+                                this.press_submit(cx);
+                            }
+                        },
+                    )),
+                ),
+        )
+        .child(line().children([place, create, describe, remove]))
+    })
 }
 
 pub fn bind_keys(cx: &mut App) {

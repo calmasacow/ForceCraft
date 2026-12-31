@@ -83,6 +83,15 @@ impl Ui for Sink<'_> {
     }
 }
 
+/// The first line of the description in `record`, without the quotes around it.
+fn description(record: &Value) -> String {
+    let text = record["description"].as_str().unwrap_or_default().trim();
+    let text = text.strip_prefix('\'').unwrap_or(text);
+    let text = text.strip_suffix('\'').unwrap_or(text);
+    let first = text.lines().find(|line| !line.trim().is_empty());
+    display(first.unwrap_or_default().trim())
+}
+
 /// Server text is shown on single lines; make control characters visible.
 pub fn display(text: &str) -> String {
     text.trim_end().replace(char::is_control, "\u{fffd}")
@@ -250,6 +259,55 @@ pub fn workspaces(
     Ok((names, summary))
 }
 
+/// One submitted revision of a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revision {
+    /// Such as `#3`.
+    pub rev: String,
+    pub action: String,
+    /// Such as `change 12`.
+    pub change: String,
+    pub date: String,
+    pub user: String,
+    pub workspace: String,
+    pub description: String,
+}
+
+/// The revisions of `path`, one depot path without wildcards, the newest first
+/// and at most `max`. The file type is left out: the server gives that of the
+/// newest revision for all of them.
+pub fn history(
+    cfg: &Config,
+    path: &str,
+    max: usize,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(Vec<Revision>, Summary), String> {
+    let mut revisions = Vec::new();
+    let summary = records(
+        cfg,
+        "user-filelog",
+        &["-m", &(max + 1).to_string(), path],
+        "depotRev",
+        max,
+        cancel,
+        proxy,
+        &mut |record| {
+            let field = |name: &str| display(record[name].as_str().unwrap_or_default());
+            revisions.push(Revision {
+                rev: field("depotRev"),
+                action: field("action"),
+                change: field("change"),
+                date: field("date"),
+                user: field("user"),
+                workspace: field("client"),
+                description: description(record),
+            });
+        },
+    )?;
+    Ok((revisions, summary))
+}
+
 /// One file open in the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenFile {
@@ -302,14 +360,10 @@ pub fn pending(
             proxy,
             &mut |record| {
                 seen += 1;
-                let text = record["description"].as_str().unwrap_or_default().trim();
-                let text = text.strip_prefix('\'').unwrap_or(text);
-                let text = text.strip_suffix('\'').unwrap_or(text);
-                let first = text.lines().find(|line| !line.trim().is_empty());
                 let number = number(record);
                 if number > 0 {
                     let change = changes.entry(Reverse(number)).or_default();
-                    change.description = display(first.unwrap_or_default().trim());
+                    change.description = description(record);
                     change.shelved |= status == "shelved";
                 }
             },
@@ -533,6 +587,65 @@ mod tests {
         server.join().unwrap();
         assert!(summary.truncated);
         assert_eq!(names.len(), MAX_FOLDERS);
+    }
+
+    #[test]
+    fn a_history_has_one_line_per_revision_and_is_bounded() {
+        let revision = |stream: &mut TcpStream, rev: &str, description: &str| {
+            let fields = [
+                ("code0", "402725097"),
+                ("fmt0", "%depotRev% %change%%description%"),
+                ("depotRev", rev),
+                ("change", "change 12"),
+                ("action", "edit"),
+                ("date", "2026/12/31"),
+                ("user", "ann"),
+                ("client", "ws"),
+                ("type", "text"),
+                ("description", description),
+                ("func", "client-Message"),
+            ];
+            send(stream, &fields);
+        };
+        let args = &["-m", "3", "//depot/a b"];
+        let ask = |port| history(&config(port), "//depot/a b", 2, &CancelToken::new(), None);
+        let (port, server) = serve_command("user-filelog", args, move |stream| {
+            let head = [
+                ("code0", "285219047"),
+                ("fmt0", "%depotFile%"),
+                ("depotFile", "//depot/a b"),
+                ("func", "client-Message"),
+            ];
+            send(stream, &head);
+            revision(stream, "#2", " 'it's\ttwo'");
+            // Its workspace and changelist may be gone.
+            revision(stream, "#1", "");
+        });
+        let (rows, summary) = ask(port).unwrap();
+        server.join().unwrap();
+        assert!(!summary.truncated && summary.notice.is_none());
+        let two = Revision {
+            rev: "#2".into(),
+            action: "edit".into(),
+            change: "change 12".into(),
+            date: "2026/12/31".into(),
+            user: "ann".into(),
+            workspace: "ws".into(),
+            description: "it's\u{fffd}two".into(),
+        };
+        let one = Revision {
+            rev: "#1".into(),
+            description: String::new(),
+            ..two.clone()
+        };
+        assert_eq!(rows, [two, one]);
+
+        let (port, server) = serve_command("user-filelog", args, move |stream| {
+            (0..9).for_each(|_| revision(stream, "#9", " '\n\n first \nsecond'"));
+        });
+        let (rows, summary) = ask(port).unwrap();
+        server.join().unwrap();
+        assert!(summary.truncated && rows.len() == 2 && rows[0].description == "first");
     }
 
     #[test]

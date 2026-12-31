@@ -89,6 +89,8 @@ struct Browser {
     /// for the open files of the workspace.
     listed: Option<String>,
     listing: Listing,
+    /// The files and the chosen one while `listing` is the history of it.
+    behind: Option<(Listing, usize)>,
     status: SharedString,
     failed: bool,
     /// Set while the single worker is alive. A cancelled worker keeps the slot
@@ -156,6 +158,7 @@ impl Browser {
             path,
             listed: None,
             listing: Listing::default(),
+            behind: None,
             status: "Not loaded".into(),
             failed: false,
             running: None,
@@ -253,6 +256,7 @@ impl Browser {
 
     fn clear_rows(&mut self) {
         self.moving = None;
+        self.behind = None;
         self.listing = Listing::default();
         self.cursor = 0;
         self.ask = None;
@@ -375,6 +379,8 @@ impl Browser {
             cx.notify();
         } else if self.moving.take().is_some() {
             self.say("Not moved", cx);
+        } else {
+            self.close_history(cx);
         }
     }
 
@@ -492,8 +498,14 @@ impl Browser {
         // Rows stay readable while the path is edited, under their own path.
         let file = match (count, &self.listed) {
             (0, _) => "File".into(),
+            _ if self.behind.is_some() => format!("History of {}", self.listing.rows[0].path),
             (_, Some(path)) => format!("Files in {path}"),
             (_, None) => format!("Open files in workspace {}", self.source.workspace),
+        };
+        let last = if self.behind.is_some() {
+            "Date"
+        } else {
+            "Type"
         };
         div()
             .flex()
@@ -501,7 +513,7 @@ impl Browser {
             .flex_1()
             .min_h_0()
             .child(
-                cells([&file, "Rev", "Action", "Change", "Type"].map(SharedString::new))
+                cells([&file, "Rev", "Action", "Change", last].map(SharedString::new))
                     .text_color(rgb(MUTED))
                     .border_b_1()
                     .border_color(rgb(BORDER)),
@@ -556,13 +568,16 @@ impl Browser {
                     action,
                     change,
                     filetype,
+                    note,
                 } = row.clone();
                 let current = ix == self.cursor;
                 let label = match kind {
                     Kind::Change if filetype.is_empty() => format!("{path}, {action}"),
                     Kind::Change => format!("{path}, {action}, {filetype}"),
+                    Kind::Past => format!("{rev}, {action}, {change}, {filetype}, {note}"),
                     _ => format!("{path}, {rev}, {action}, {change}, {filetype}"),
                 };
+                let path = if kind == Kind::Past { note } else { path };
                 cells([path, rev, action, change, filetype].map(SharedString::from))
                     .id(ix)
                     .debug_selector(|| format!("row-{ix}"))
@@ -1151,7 +1166,7 @@ mod tests {
         );
 
         // The file actions and the close button come first, then the text.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab end");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab end");
         assert!(cx.debug_bounds("line-499").is_some() && cx.debug_bounds("line-0").is_none());
         assert!(cx.debug_bounds("row-2").is_some());
         cx.simulate_keystrokes("home down");
@@ -1177,7 +1192,7 @@ mod tests {
             });
         }
         // The text has the keyboard when the list is loaded again and it goes.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab ctrl-r");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab ctrl-r");
         cx.run_until_parked();
         view.read_with(cx, |this, _| assert!(this.preview.is_none()));
         cx.simulate_keystrokes("ctrl-r");
@@ -1185,6 +1200,102 @@ mod tests {
         server.join().unwrap();
         view.read_with(cx, |this, _| {
             assert!(this.preview.is_none() && this.cursor == 0 && this.listing.rows.len() == 9);
+        });
+    }
+
+    #[gpui::test]
+    fn a_history_takes_the_place_of_the_files_until_it_is_closed(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all};
+        let (port, server) = serve_all(vec![
+            Box::new(|_, stream| (0..9).for_each(|ix| send(stream, &file(ix)))),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-filelog"));
+                let max = (query::MAX_ROWS + 1).to_string();
+                assert_eq!(
+                    command.args(),
+                    [&b"-m"[..], max.as_bytes(), b"//depot/2.txt"]
+                );
+                for (rev, action) in [("#3", "delete"), ("#2", "edit"), ("#1", "add")] {
+                    let row = [
+                        ("code0", "402725097"),
+                        ("fmt0", "%depotRev%"),
+                        ("depotRev", rev),
+                        ("action", action),
+                        ("change", "change 7"),
+                        ("date", "2026/12/31"),
+                        ("user", "ann"),
+                        ("client", "ws"),
+                        ("description", " 'why'"),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            }),
+            Box::new(|command, stream| {
+                assert_eq!(command.args()[1], b"//depot/2.txt#2");
+                let text = [("data", "old\n"), ("func", "client-OutputText")];
+                send(stream, &message(&text));
+            }),
+            // A refused history leaves the files alone.
+            Box::new(|_, stream| {
+                let row = [
+                    ("code0", "822220069"),
+                    ("fmt0", "no such file(s)."),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&row));
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        view.update(cx, |this, _| this.cursor = 2);
+        cx.run_until_parked();
+        let press = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+            let at = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        press(cx, "history");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "3 revisions");
+            assert_eq!((this.listing.rows.len(), this.cursor), (3, 0));
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        for part in [
+            "#2, edit, change 7, 2026/12/31, ann@ws: why",
+            "Back to files",
+        ] {
+            assert!(tree.contains(part), "{part} missing from {tree}");
+        }
+        // The actions of the newest revision are not on offer for an old one.
+        assert!(cx.debug_bounds("act").is_none() && cx.debug_bounds("delete").is_none());
+
+        // The list has the keyboard. A deleted revision has no text.
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.running.is_none(), "{}", this.status)
+        });
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "//depot/2.txt#2, 1 line")
+        });
+
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |this, _| {
+            assert!(this.behind.is_none() && this.preview.is_none());
+            assert_eq!((this.listing.rows.len(), this.cursor), (9, 2));
+        });
+        press(cx, "history");
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert!(this.failed && this.behind.is_none(), "{}", this.status);
+            assert_eq!((this.listing.rows.len(), this.cursor), (9, 2));
         });
     }
 

@@ -128,6 +128,63 @@ impl Browser {
         .detach();
     }
 
+    /// Puts the revisions of the current file in the place of the list.
+    pub fn show_history(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.rows.get(self.cursor) else {
+            return;
+        };
+        let file = matches!(row.kind, Kind::Depot | Kind::Open);
+        // What a dialog starts may need the buttons the history hides.
+        if self.running.is_some() || self.choosing || !file {
+            return;
+        }
+        let path = row.path.clone();
+        if !exact(&path) {
+            let reason = "This name cannot be requested safely; use fcc filelog";
+            return self.refuse(reason.into(), cx);
+        }
+        let cfg = match self.fields.read(cx).config(&self.cfg) {
+            Ok(cfg) => cfg,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        self.moving = None;
+        let (cancel, proxy) = (self.occupy("Reading the history…", cx), self.proxy.clone());
+        let work = cx
+            .background_spawn(async move { query::history(&cfg, &path, &cancel, proxy.as_ref()) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(new) = this.settle(result, cx) else {
+                    return;
+                };
+                let status = match (new.rows.len(), new.truncated) {
+                    (n, true) => format!("Newest {n} revisions; use fcc filelog for all"),
+                    (1, _) => "1 revision".into(),
+                    (n, _) => format!("{n} revisions"),
+                };
+                let files = std::mem::replace(&mut this.listing, new);
+                this.behind = Some((files, std::mem::take(&mut this.cursor)));
+                this.preview = None;
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.say(status, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Goes from a history back to the list it was asked from.
+    pub fn close_history(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        if let Some((files, cursor)) = self.behind.take() {
+            self.listing = files;
+            self.preview = None;
+            self.select(cursor, cx);
+            self.say("Back at the files", cx);
+        }
+    }
+
     fn show_lines(
         &mut self,
         title: String,
@@ -190,15 +247,20 @@ fn text_of(row: &Row) -> Result<String, String> {
         }
         _ => {}
     }
-    if row.kind == Kind::Depot && row.action.ends_with("delete") {
+    if row.kind != Kind::Open && row.action.ends_with("delete") {
         return Err(format!("{path}{rev} is deleted, so it has no text"));
     }
     let number = rev.strip_prefix('#').unwrap_or_default();
-    let odd = |c: char| matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER);
-    if number.parse::<u32>().is_err() || path.contains(odd) || path.contains("...") {
+    if number.parse::<u32>().is_err() || !exact(path) {
         return Err("This name cannot be requested safely; use fcc print".into());
     }
     query::depot_path(path).map(|path| format!("{path}{rev}"))
+}
+
+/// Whether a request for `path` means this one file.
+fn exact(path: &str) -> bool {
+    let odd = |c: char| matches!(c, '#' | '@' | '*' | char::REPLACEMENT_CHARACTER);
+    query::depot_path(path).is_ok() && !path.contains(odd) && !path.contains("...")
 }
 
 /// Makes the file list a place to move and choose with the keyboard.

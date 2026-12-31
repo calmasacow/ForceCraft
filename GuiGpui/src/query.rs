@@ -18,6 +18,9 @@ pub enum Kind {
     /// Heads the open files of one changelist. The action is their number, the
     /// file type is `shelved` if the server keeps copies for the changelist.
     Change,
+    /// One revision in the history of a file. The note says who made it and why,
+    /// the file type is the date.
+    Past,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub struct Row {
     pub action: String,
     pub change: String,
     pub filetype: String,
+    pub note: String,
 }
 
 #[derive(Debug, Default)]
@@ -96,11 +100,44 @@ pub fn list(
                 action: field("action"),
                 change: field("change"),
                 filetype: field("type"),
+                note: String::new(),
             });
         },
     )?;
     Ok(Listing {
         rows,
+        truncated: summary.truncated,
+        notice: summary.notice,
+    })
+}
+
+/// The revisions of one file, the newest first. Blocks on the network, like
+/// [`list`].
+pub fn history(
+    cfg: &Config,
+    path: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Listing, String> {
+    let (revisions, summary) = query::history(cfg, path, MAX_ROWS, cancel, proxy)?;
+    if revisions.is_empty() {
+        let reason = summary.notice;
+        return Err(reason.unwrap_or_else(|| format!("{path} has no history")));
+    }
+    let row = |past: query::Revision| Row {
+        kind: Kind::Past,
+        path: path.into(),
+        rev: past.rev,
+        action: past.action,
+        change: past.change,
+        filetype: past.date,
+        note: match past.description.as_str() {
+            "" => format!("{}@{}", past.user, past.workspace),
+            text => format!("{}@{}: {text}", past.user, past.workspace),
+        },
+    };
+    Ok(Listing {
+        rows: revisions.into_iter().map(row).collect(),
         truncated: summary.truncated,
         notice: summary.notice,
     })
@@ -150,6 +187,7 @@ pub fn open_files(
             action: file.action,
             change: change.clone(),
             filetype: file.filetype,
+            note: String::new(),
         }));
     }
     Ok(Listing {
@@ -254,6 +292,7 @@ pub mod tests {
                 action: "edit".into(),
                 change: "change 12".into(),
                 filetype: "text".into(),
+                note: String::new(),
             }]
         );
     }
