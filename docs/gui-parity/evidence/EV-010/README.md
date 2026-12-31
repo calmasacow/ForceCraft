@@ -5030,3 +5030,4 @@ ships in both 17-entry release archives.
 | [`1808-native-add-folder.txt`](1808-native-add-folder.txt) | fork #110 | The native window opens the new files of a whole folder for add and counts what it leaves out. |
 | [`1809-scan-scope.txt`](1809-scan-scope.txt) | fork #111 | `reconcile`, `status` and `clean` keep to the paths and options they are given; open files keep their changelist. |
 | [`1810-native-history.txt`](1810-native-history.txt) | fork #116 | The native window shows the revisions of a file and the text of each. |
+| [`1811-line-differences.txt`](1811-line-differences.txt) | fork #118 | Small changes in long files give small differences; `diff2` compares the revisions it is asked for. |

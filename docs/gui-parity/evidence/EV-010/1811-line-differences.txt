@@ -1,0 +1,46 @@
+EV-010 1811 — Fork #118 at be63606
+
+One bounded line matcher, shared/linediff.rs, for diff, diff2, describe, annotate,
+merges and the egui time-lapse. fcc against a live local server, release binaries,
+before (d3dd48c) and after. Lines of output:
+
+file and change                       command        before    after
+100 lines, one taken out              diff               3        3
+                                      diff2            383        3
+3000 lines, one out, one changed      diff            5994        7
+                                      diff -du        5997       19
+                                      diff2          11983        7
+100,000 lines, two out, one changed   diff         199,993        9
+                                      diff2        399,981        9
+the five files below as one change    describe -du 286,130   40,081
+annotate, 100,000 lines               right          4 of    all but
+                                                    99,998   the new one
+
+The fifth file is binary, the fourth has 40,000 lines of only five different texts.
+Each command took under 0.1 s. patch turns the old text into the new one with the
+output of diff -du. 200,000 lines in another order: 0.1 s.
+
+diff2                      before                          after
+a#1 a#77                   compared the newest revision    refused, exit 1
+a and a missing file       compared with nothing           refused, exit 1
+-du or -q                  taken for a file                unified; quiet if equal
+-dw, or one file           taken for a file                refused, exit 1
+two equal revisions        "content"                       "identical"
+a deleted revision         its last text                   empty
+binary files               compared as text                "Binary file - no diff."
+a workspace name           not found, compared as empty    works, also #have, #head
+
+Tests: small changes in 30,000 lines, lines that all repeat, swapped blocks, a
+merge of 20,000 lines with edits far apart, which conflicted before.
+
+Gate: cargo test --locked, suites in separate processes, the large server suite
+in six shards: 1768 passed, 2 ignored. Server 888, client 314, egui 566.
+cargo build --release --locked --workspace passed. GPUI, 1.100.0: 43 passed.
+
+Limits: a long stretch in which no line occurs just once is compared by position,
+or counts as replaced, so the fourth file still gives 39,994 lines. The options for
+ignoring space or case, summaries and diff2 of whole folders are refused. A newline
+missing at the end of a file alone is not shown, as before.
+
+Not tried: the reference client and server, the reference parity suites, macOS,
+Windows by hand.
