@@ -941,11 +941,21 @@ impl<'a> Session<'a> {
                 "client-ReconcileEdit" => self.answer_reconcile_edit(&msg)?,
                 "client-ReconcileAdd" => self.answer_reconcile_add(&msg)?,
                 "client-ReconcileFlush" => {}
+                "client-MoveFile" => self.answer_move(&msg)?,
                 other if other.starts_with("dm-") => {
                     // Follow-ups we do not need to answer.
                     if self.cfg.verbose {
                         self.ui.debug(&format!("fcc: ignoring {other}"));
                     }
+                }
+                other if other.starts_with("client-") => {
+                    // Saying nothing would look like success.
+                    self.error = true;
+                    let message = format!(
+                        "fcc: the server asked for '{other}', which is not supported; \
+                         the command may be incomplete"
+                    );
+                    self.report(&message, true);
                 }
                 other => {
                     if self.cfg.verbose {
@@ -1767,6 +1777,29 @@ impl<'a> Session<'a> {
         self.send(&ack)
     }
 
+    /// Lets the server record a move. The caller of the command renames the file
+    /// afterwards, as it does for a server that does not ask.
+    fn answer_move(&mut self, msg: &Message) -> Result<(), String> {
+        let local = |key| {
+            let path = msg.get_str(key).unwrap_or("");
+            self.safe_workspace_path(path)
+                .ok_or_else(|| format!("'{path}' is outside the current folder"))
+        };
+        let ready = local("path").and_then(|from| {
+            // Whether the target may be replaced is for the caller to say.
+            crate::workspace::check_move(&from, &local("path2")?, true)
+        });
+        if let Err(error) = ready {
+            self.error = true;
+            self.report(&format!("fcc: not moved: {error}"), true);
+            return Ok(());
+        }
+        let mut reply = Message::new();
+        reply.put("func", msg.get_str("confirm").unwrap_or("dm-MoveFile"));
+        echo(&mut reply, msg);
+        self.send(&reply)
+    }
+
     fn delete_local(&mut self, msg: &Message) {
         if let Some(path) = msg.get_str("path").and_then(|p| self.safe_workspace_path(p)) {
             let _ = fs::remove_file(path);
@@ -2177,6 +2210,7 @@ impl<'a> Session<'a> {
             .put("func2", msg.get_str("func2").unwrap_or(""))
             .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileFile"))
             .put("func", "server-ReconcileFile");
+        echo(&mut reply, msg);
         self.send(&reply)
     }
 
@@ -2194,6 +2228,7 @@ impl<'a> Session<'a> {
                 .put("func2", msg.get_str("func2").unwrap_or(""))
                 .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileAdds"))
                 .put("func", "server-ReconcileAdds");
+            echo(&mut reply, msg);
             return self.send(&reply);
         };
         let dir = dir_path.to_string_lossy().into_owned();
@@ -2234,6 +2269,7 @@ impl<'a> Session<'a> {
             .put("func2", msg.get_str("func2").unwrap_or(""))
             .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileAdds"))
             .put("func", "server-ReconcileAdds");
+        echo(&mut reply, msg);
         self.send(&reply)
     }
 }
@@ -4989,6 +5025,35 @@ mod tests {
             }
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no parts are left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_is_confirmed_and_an_unknown_request_is_an_error() {
+        let dir = temp_dir("move-confirm").canonicalize().unwrap();
+        fs::write(dir.join("a"), "a").unwrap();
+        let (from, to) = (dir.join("a"), dir.join("sub/b"));
+        let (outcome, _) = against(&dir, "user-move", move |stream| {
+            let mut ask = Message::new();
+            ask.put("path", from.to_str().unwrap())
+                .put("path2", to.to_str().unwrap())
+                .put("workRec2", b"\xff\0".as_slice())
+                .put("confirm", "dm-MoveFile")
+                .put("func", "client-MoveFile");
+            send_message(stream, &ask);
+            let answer = decode(stream).unwrap().unwrap();
+            assert_eq!(answer.func(), Some("dm-MoveFile"));
+            assert_eq!(answer.get(b"workRec2"), Some(b"\xff\0".as_slice()));
+        });
+        assert!(!outcome.error);
+        assert!(dir.join("a").exists(), "the caller renames it");
+        let (outcome, lines) = against(&dir, "user-move", |stream| {
+            let mut ask = Message::new();
+            ask.put("func", "client-Unheard");
+            send_message(stream, &ask);
+        });
+        assert!(outcome.error);
+        assert!(lines[0].0.contains("client-Unheard"), "{lines:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
