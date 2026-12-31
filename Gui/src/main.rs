@@ -91118,7 +91118,7 @@ mod shelf_workflow_tests {
         app.unshelve.as_mut().unwrap().overwrite = true;
         app.apply_unshelve();
         let command = &app.activity.back().unwrap().command;
-        assert_eq!(command, "fcc user-unshelve -s 7 -c 0 -f //depot/a.txt");
+        assert_eq!(command, "fcc user-unshelve -s 7 -c default -f //depot/a.txt");
 
         // A failed unshelve keeps the source shelf, the target and the error.
         app.unshelve.as_mut().unwrap().included = all.clone();
