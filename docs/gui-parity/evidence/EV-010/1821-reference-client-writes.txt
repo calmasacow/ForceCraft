@@ -1,0 +1,44 @@
+EV-010 1821 — Fork #140 at ec1bddc
+
+The reference client (version 2026.2) writing on this server, compared with the
+same commands on the reference server. Before is 3b1bd1d.
+
+  reference client on this server         before              now
+  sync over a changed, unopened file      silently replaced   kept, "Can't clobber"
+  unshelve over a changed, unopened file  silently replaced   kept, "Can't clobber"
+  submit a moved file                     hung                submitted
+  move                                    file stayed put     file moved
+  delete                                  file stayed         file removed
+  revert a move                           new name stayed     new name removed
+  submit or shelve with a missing file    hung                refused, files stay open
+  shelve -d -c N FILE                     whole shelf gone    only FILE gone
+  shelve                                  file read-only      file stays writable
+  delete -k, move -k                      flag not honoured   honoured
+
+The shelf fault concerned every client, not only the reference one.
+
+A delete or move counts as open only after the client says it changed its disk,
+so a refused one leaves nothing open.
+
+Our own clients do these steps themselves and are told apart by the program
+name they send. fcc by hand on this build: add, edit, move, revert of a move,
+delete, revert of a delete, shelve, dropping one shelved file, unshelve, submit,
+and submit with a missing file (refused, file stays open).
+
+scripts/parity-server.sh, now with writing cases and the files left on disk:
+  before the server changes   147 of 242 matched
+  now                         184 of 263 matched, 79 known differences
+The 79 are listed in scripts/parity-server.known. Largest: integrating a folder
+finds nothing; merging with the reference client is refused; sync of a folder
+ignores a label, change number or #none.
+
+Other suites on this build: parity-client 69/69, parity-authz 70/70, parity 42/42.
+
+Gate at ec1bddc: cargo test --locked, suites in separate processes, large server
+suite in six shards: 1793 passed, 2 ignored. Server 896, client 329, egui 568.
+GPUI 45 more. cargo build --release --locked --workspace passed. An earlier full
+run failed in an_operand_with_a_folder_never_selects_a_namesake: it did not hold
+the lock other tests hold while switching the metadata store. It does now.
+
+Not tried: egui and the native window by hand, proxy, broker, replicas, streams,
+Windows and macOS.
