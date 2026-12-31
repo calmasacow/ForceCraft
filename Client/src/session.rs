@@ -150,7 +150,7 @@ fn open_resume_part(
 
 /// Create a fresh, non-resumable download part. Retries around stale names
 /// left by a killed process with a recycled PID.
-fn create_download_temp(parent: &Path) -> std::io::Result<(fs::File, PathBuf)> {
+pub(crate) fn create_download_temp(parent: &Path) -> std::io::Result<(fs::File, PathBuf)> {
     for _ in 0..16 {
         let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_path = parent.join(format!(
@@ -454,6 +454,8 @@ pub struct Session<'a> {
     transferred_bytes: u64,
     /// Files whose upload body was completely sent by this command.
     uploaded: Vec<String>,
+    /// Uploaded files that nobody has open once the submit is done.
+    settled: Vec<PathBuf>,
     uploaded_bytes: u64,
     /// Change whose commit reply was sent; the commit may already be applied.
     commit_requested: Option<u32>,
@@ -580,6 +582,7 @@ impl<'a> Session<'a> {
             transferred: Vec::new(),
             transferred_bytes: 0,
             uploaded: Vec::new(),
+            settled: Vec::new(),
             uploaded_bytes: 0,
             commit_requested: None,
             skipped: false,
@@ -752,6 +755,10 @@ impl<'a> Session<'a> {
             .put("clientCase", "0")
             .put("func", func);
 
+        if func == "user-delete" {
+            // A changed copy is kept, so the server may ask for removal at once.
+            cmd.put("deleteKeepsChanges", "1");
+        }
         if func == "user-resolve" {
             // Ask the server to stream accepted-source content back as a
             // normal download instead of writing a local path server-side, and
@@ -803,6 +810,12 @@ impl<'a> Session<'a> {
         }
         if let Some(sink) = self.print_sink.take() {
             let _ = sink.sync_all();
+        }
+        if self.commit_requested.is_some() && !self.error {
+            // Else a later sync would take them for local work.
+            for path in &self.settled {
+                set_readonly(path, true);
+            }
         }
 
         Ok(Outcome {
@@ -942,6 +955,7 @@ impl<'a> Session<'a> {
                 "client-ReconcileAdd" => self.answer_reconcile_add(&msg)?,
                 "client-ReconcileFlush" => {}
                 "client-MoveFile" => self.answer_move(&msg)?,
+                "client-EditData" => self.edit_data(&msg)?,
                 other if other.starts_with("dm-") => {
                     // Follow-ups we do not need to answer.
                     if self.cfg.verbose {
@@ -1309,9 +1323,7 @@ impl<'a> Session<'a> {
         let file_type = msg.get_str("fileType").unwrap_or("").to_string();
         let (packed, executable) = wire_type(msg.get_str("type").unwrap_or(""));
         let perms = match msg.get_str("perms").filter(|value| !value.is_empty()) {
-            Some("ro") if executable => "rox",
-            Some("rw") if executable => "rwx",
-            Some(perms) => perms,
+            Some(perms) => with_execute(perms, executable),
             None => perms_for_type(&file_type),
         }
         .to_string();
@@ -1371,8 +1383,10 @@ impl<'a> Session<'a> {
         let changed = target.as_deref().filter(|target| {
             // The server says what the last sync put here; anything else is
             // local work. ponytail: a change made during the download is missed.
-            msg.get_str("haveDigest")
-                .is_some_and(|had| has_local_work(target, &[had, expected_digest.as_str()]))
+            // A reference server only says to leave writable files alone.
+            let had = msg.get_str("haveDigest");
+            (had.is_some() || msg.get_str("noclobber").is_some())
+                && has_local_work(target, &[had.unwrap_or(""), expected_digest.as_str()])
         });
         if let Some(target) = changed {
             let advice = match msg.get_str("handle") {
@@ -1777,6 +1791,32 @@ impl<'a> Session<'a> {
         self.send(&ack)
     }
 
+    /// Lets the user fill in a form the server needs, such as a submit without a
+    /// description.
+    fn edit_data(&mut self, msg: &Message) -> Result<(), String> {
+        let form = msg.get_str("data").unwrap_or("");
+        let mut reply = Message::new();
+        match self.ui.edit(form) {
+            Ok(text) if text.trim().is_empty() || text == form => {
+                self.error = true;
+                self.report("fcc: the form was not changed; nothing was done", true);
+                reply.put("func", msg.get_str("decline").unwrap_or("dm-AbortCommand"));
+            }
+            Ok(text) => {
+                reply
+                    .put("data", text)
+                    .put("func", msg.get_str("confirm").unwrap_or(""));
+            }
+            Err(error) => {
+                self.error = true;
+                self.report(&format!("fcc: {error}"), true);
+                reply.put("func", msg.get_str("decline").unwrap_or("dm-AbortCommand"));
+            }
+        }
+        echo(&mut reply, msg);
+        self.send(&reply)
+    }
+
     /// Lets the server record a move. The caller of the command renames the file
     /// afterwards, as it does for a server that does not ask.
     fn answer_move(&mut self, msg: &Message) -> Result<(), String> {
@@ -1801,15 +1841,45 @@ impl<'a> Session<'a> {
     }
 
     fn delete_local(&mut self, msg: &Message) {
-        if let Some(path) = msg.get_str("path").and_then(|p| self.safe_workspace_path(p)) {
-            let _ = fs::remove_file(path);
+        self.skipped = false;
+        let named = msg.get_str("path").unwrap_or("");
+        let failed = match self.safe_workspace_path(named) {
+            None => Some(format!("'{named}' is outside the current folder")),
+            Some(path) if msg.get_str("noclobber").is_some()
+                && has_local_work(&path, &[msg.get_str("digest").unwrap_or("")]) => {
+                Some(format!(
+                    "{} has local changes and was not deleted; move it away to keep them",
+                    path.display()
+                ))
+            }
+            Some(path) => match fs::remove_file(&path).or_else(|error| {
+                // Windows keeps read-only files.
+                match cfg!(windows) && path.is_file() {
+                    true => {
+                        set_perms(&path, "rw");
+                        fs::remove_file(&path)
+                    }
+                    false => Err(error),
+                }
+            }) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Some(format!("cannot delete {}: {error}", path.display()))
+                }
+                _ => None,
+            },
+        };
+        if let Some(message) = failed {
+            self.skipped = true;
+            self.error = true;
+            self.report(&format!("fcc: {message}"), true);
         }
     }
 
     fn chmod_local(&mut self, msg: &Message) {
         if let (Some(path), Some(perms)) = (msg.get_str("path"), msg.get_str("perms")) {
             if let Some(path) = self.safe_workspace_path(path) {
-                set_perms(&path, perms);
+                let (_, executable) = wire_type(msg.get_str("type").unwrap_or(""));
+                set_perms(&path, with_execute(perms, executable));
             }
         }
     }
@@ -1862,8 +1932,18 @@ impl<'a> Session<'a> {
                 .as_deref()
                 .map(|path| detect_add_filetype_with(path, self.cfg.charset))
                 .unwrap_or_else(|| "text".to_string());
-            let meta = safe.and_then(|safe| fs::metadata(safe).ok());
-            let status = if meta.is_some() { "exists" } else { "missing" };
+            let meta = safe.as_ref().and_then(|safe| fs::metadata(safe).ok());
+            let digest = msg.get_str("digest").unwrap_or("");
+            let status = match (&safe, &meta) {
+                // Any other word than these makes the server replace the file.
+                (Some(safe), Some(_))
+                    if !digest.is_empty() && reconcile_status(safe, digest) == "same" =>
+                {
+                    "same"
+                }
+                (_, Some(_)) => "exists",
+                _ => "missing",
+            };
             let size = meta.map(|m| m.len()).unwrap_or(0);
             reply
                 .put("path", path.as_str())
@@ -2015,6 +2095,10 @@ impl<'a> Session<'a> {
         self.send(&done)?;
         self.progress(&format!("{path}: uploaded ({size} bytes)"));
         self.uploaded.push(path);
+        let kept = msg.get_str("perms").is_some_and(|perms| perms.starts_with("ro"));
+        if kept && handle == "submit" {
+            self.settled.push(safe_path);
+        }
         self.uploaded_bytes += size;
         Ok(())
     }
@@ -2084,6 +2168,16 @@ impl<'a> Session<'a> {
             other if other.starts_with("dm-") => other,
             _ => return Ok(()),
         };
+        // A reference server takes silence to mean that it was not done. One that
+        // counts the answers names a `decline` or is a ForceCraft server.
+        let done = matches!(func, "dm-TookFile" | "dm-OpenFile" | "dm-ResolvedFile");
+        if done
+            && !self.download_resume
+            && msg.get_str("decline").is_none()
+            && std::mem::take(&mut self.skipped)
+        {
+            return Ok(());
+        }
         let func = match msg.get_str("decline") {
             Some("dm-SkippedFile") if std::mem::take(&mut self.skipped) => "dm-SkippedFile",
             Some("dm-UnshelveFileFailed") if std::mem::take(&mut self.skipped) => {
@@ -2286,6 +2380,14 @@ fn wire_type(kind: &str) -> (bool, bool) {
     )
 }
 
+fn with_execute(perms: &str, executable: bool) -> &str {
+    match perms {
+        "ro" if executable => "rox",
+        "rw" if executable => "rwx",
+        _ => perms,
+    }
+}
+
 /// Moves what has been unpacked so far into `file`.
 fn take_unpacked(
     unpack: &mut flate2::write::GzDecoder<Vec<u8>>,
@@ -2431,8 +2533,15 @@ fn set_perms(path: &Path, perms: &str) {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
     #[cfg(not(unix))]
-    {
-        let _ = (path, perms);
+    set_readonly(path, !perms.starts_with("rw"));
+}
+
+/// Takes away or gives back only the right to write.
+fn set_readonly(path: &Path, readonly: bool) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut mode = meta.permissions();
+        mode.set_readonly(readonly);
+        let _ = fs::set_permissions(path, mode);
     }
 }
 
@@ -5025,6 +5134,94 @@ mod tests {
             }
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no parts are left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitted_files_become_read_only_unless_kept_open() {
+        let dir = temp_dir("submit-settles").canonicalize().unwrap();
+        for (perms, commits, readonly) in [
+            ("ro", true, true),
+            ("rox", true, true),
+            ("rw", true, false),
+            ("ro", false, false),
+        ] {
+            let path = dir.join("a");
+            let _ = fs::remove_file(&path);
+            fs::write(&path, "body").unwrap();
+            let sent = path.clone();
+            against(&dir, "user-submit", move |stream| {
+                let mut ask = submit_file_message(sent.to_str().unwrap());
+                ask.put("perms", perms);
+                send_message(stream, &ask);
+                for _ in 0..3 {
+                    decode(stream).unwrap().unwrap();
+                }
+                if commits {
+                    send_message(stream, &commit_ack_message(7));
+                    decode(stream).unwrap().unwrap();
+                }
+            });
+            let mode = fs::metadata(&path).unwrap().permissions();
+            assert_eq!(mode.readonly(), readonly, "{perms} {commits}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The reference server does not know about the change; the client has to.
+    #[test]
+    fn a_writable_file_is_kept_and_not_confirmed_when_asked_to() {
+        let dir = temp_dir("noclobber").canonicalize().unwrap();
+        for (name, local, writable, kept) in [
+            ("changed", "mine", true, true),
+            ("newest", "new", true, false),
+            ("plain", "old", false, false),
+        ] {
+            for deleting in [false, true] {
+                let kept = kept || (deleting && writable);
+                let path = dir.join(name);
+                let _ = fs::remove_file(&path);
+                fs::write(&path, local).unwrap();
+                set_perms(&path, if writable { "rw" } else { "ro" });
+                let sent = path.clone();
+                let (outcome, _) = against(&dir, "user-sync", move |stream| {
+                    let mut open = open_file_message(&sent, 3, &md5_hex(b"new"), false);
+                    open.put("noclobber", "true");
+                    if deleting {
+                        let mut delete = Message::new();
+                        delete
+                            .put("path", sent.to_str().unwrap())
+                            .put("noclobber", "true")
+                            .put("func", "client-DeleteFile");
+                        send_message(stream, &delete);
+                    } else {
+                        send_message(stream, &open);
+                        send_message(stream, &write_file_message(b"new"));
+                        send_message(stream, &close_file_message());
+                    }
+                    let mut ack = Message::new();
+                    ack.put("confirm", "dm-TookFile").put("func", "client-Ack");
+                    send_message(stream, &ack);
+                    let mut flush = Message::new();
+                    flush.put("func", "flush1");
+                    send_message(stream, &flush);
+                    if !kept {
+                        let answer = decode(stream).unwrap().unwrap();
+                        assert_eq!(answer.func(), Some("dm-TookFile"));
+                    }
+                    assert_eq!(decode(stream).unwrap().unwrap().func(), Some("flush2"));
+                });
+                let case = format!("{name} deleting={deleting}");
+                assert_eq!(outcome.error, kept, "{case}");
+                let now = fs::read_to_string(&path).ok();
+                let expected = match (kept, deleting) {
+                    (true, _) => Some(local),
+                    (false, true) => None,
+                    (false, false) => Some("new"),
+                };
+                assert_eq!(now.as_deref(), expected, "{case}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -14,7 +14,7 @@ use forcecraft_client::session::{Config, PrintRange, Session};
 use forcecraft_client::ui::Ui;
 use forcecraft_client::utils;
 use forcecraft_client::workspace;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -140,6 +140,16 @@ impl<O: Write, E: Write> Ui for CliUi<O, E> {
                 }
             }
         }
+    }
+
+    fn edit(&mut self, form: &str) -> Result<String, String> {
+        if !std::io::stdin().is_terminal() {
+            return Err("no terminal to edit the form; give the description with -d".to_string());
+        }
+        let set = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        let editor = set("P4EDITOR").or_else(|| set("VISUAL")).or_else(|| set("EDITOR"));
+        let usual = if cfg!(windows) { "notepad" } else { "vi" };
+        forcecraft_client::ui::edit_in(editor.as_deref().unwrap_or(usual), form)
     }
 }
 

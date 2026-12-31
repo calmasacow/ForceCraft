@@ -18901,7 +18901,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-opened" => send_opened(&mut stream, state, &client, &cwd, &user, &msg)?,
 
-            "user-have" => send_have(&mut stream, state, &client)?,
+            "user-have" => {
+                let operands = file_operands(&msg.args(), &[]);
+                send_have(&mut stream, state, &client, &cwd, &operands)?
+            }
 
             "user-where" => {
                 for pattern in listing_operands(&msg, &[]) {
@@ -20109,7 +20112,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         );
                     }
                     let mut cm = Message::new();
-                    cm.put("path", local.as_str())
+                    // Older clients would remove a changed copy too; for them the
+                    // file goes with the submit.
+                    if action == "delete" && msg.get_str("deleteKeepsChanges") == Some("1") {
+                        // The client keeps a copy that differs from the digest.
+                        let rec = held_record(&mut state.write_ok(), root, &client, &depot);
+                        let digest = rec.map_or_else(String::new, |rec| {
+                            synced_digest(state, root, &rec, &depot, held, wire_charset)
+                        });
+                        cm.put("path", local.as_str())
+                            .put("noclobber", "true")
+                            .put("digest", digest)
+                            .put("func", "client-DeleteFile");
+                    } else {
+                        cm.put("path", local.as_str())
                         .put("type", "000")
                         .put(
                             "perms",
@@ -20121,6 +20137,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         )
                         .put("fileType", effective_type.as_str())
                         .put("func", "client-ChmodFile");
+                    }
                     send(&mut stream, &cm)?;
                     fseq += 1;
                     let token = new_token();
@@ -39101,6 +39118,8 @@ fn send_have(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
     client: &str,
+    cwd: &str,
+    operands: &[String],
 ) -> std::io::Result<()> {
     let prefix = format!("{}\u{1}", client);
     let mut have: Vec<(String, String, u32)> = {
@@ -39116,7 +39135,21 @@ fn send_have(
             .collect()
     };
     have.sort();
+    for operand in operands {
+        if !have.iter().any(|(depot, _, _)| operand_names(cwd, operand, depot)) {
+            send_message_line(
+                stream,
+                "805379470",
+                "%path% - file(s) not on client.",
+                &[("path", operand)],
+            )?;
+        }
+    }
+    let named = |depot: &str| operands.iter().any(|operand| operand_names(cwd, operand, depot));
     for (depot, local, rev) in have {
+        if !operands.is_empty() && !named(&depot) {
+            continue;
+        }
         send_message_line(
             stream,
             "318773495",
@@ -43611,6 +43644,51 @@ mod stream_creation_tests {
         let empty = go("user-submit", &["-d", "x"]);
         assert!(has_fmt(&empty, "from the default changelist"), "{empty:?}");
         assert!(has_fmt(&empty, "pending change"), "{empty:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_delete_removes_the_file_for_clients_that_keep_changes() {
+        let (root, state, ws) = case_workspace("delete-now");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        for new in [false, true] {
+            state.write_ok().opened.clear();
+            let mut delete = cwd_args("user-delete", &ws, &["x.txt"]);
+            if new {
+                delete.put("deleteKeepsChanges", "1");
+            }
+            let frames = run(&root, &state, &[delete]);
+            let gone = frames.iter().find(|f| f.func() == Some("client-DeleteFile"));
+            assert_eq!(gone.is_some(), new, "{frames:?}");
+            if let Some(gone) = gone {
+                assert_eq!(gone.get_str("digest"), Some(md5_hex(b"one\n").as_str()));
+                assert_eq!(gone.get_str("noclobber"), Some("true"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn have_lists_only_the_named_files() {
+        let (root, state, ws) = case_workspace("have-named");
+        for name in ["a/x", "a/y", "b"] {
+            let depot = format!("//depot/{name}");
+            seed_source_file(&root, &state, &depot, b"one\n", "add");
+            let mut st = state.write_ok();
+            st.have.insert(have_key("wsa", &depot), format!("{ws}/{name}"));
+            st.have_rev.insert(have_key("wsa", &depot), 1);
+        }
+        for (args, files, missing) in [
+            (vec![], 3, 0),
+            (vec!["b"], 1, 0),
+            (vec!["a/...", "a/x", "none"], 2, 1),
+            (vec!["//depot/none/..."], 0, 1),
+        ] {
+            let frames = run(&root, &state, &[cwd_args("user-have", &ws, &args)]);
+            let listed = frames.iter().filter(|f| f.get_str("depotFile").is_some()).count();
+            let absent = frames.iter().filter(|f| f.get_str("path").is_some()).count();
+            assert_eq!((listed, absent), (files, missing), "{args:?}: {frames:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
