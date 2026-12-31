@@ -1,0 +1,44 @@
+EV-010 1819 — Fork #134 at f6aaf57
+
+The egui client's own action code, driven without a window by a temporary test
+(not committed), against the reference server, version 2026.2, and this server.
+Before is e698627.
+
+egui with the reference server           before              now
+  save a changelist's description        emptied it          files and jobs stay
+  submit a numbered changelist           refused             submitted
+  submit some of its files               refused             submitted; the others go
+                                                             to the default changelist
+  move or unshelve to the default one    refused             done
+  shelve again                           refused             replaced
+  Workspaces and Streams lists           empty, refused      Workspaces listed;
+                                                             Streams request accepted
+
+egui with both servers                   before              now
+  Get Latest over a changed file         forced: replaced    refused, file kept
+  resolve a path with spaces             not possible        merged
+The replacing was seen with this server; the same forced request went to the
+reference server, but there the file was not submitted yet in that run.
+Get Revision still forces, as its purpose is to replace the file.
+
+Accepting a file merged by hand (`resolve -af` from the merged editor)
+  reference server                       conflict marks      text kept as saved
+                                         written over it
+  this server                            text kept           text kept
+
+Native window: submitting a numbered changelist with a new description sent
+`submit -c N -d text`. The description is now saved first, then `submit -c N`.
+Checked on both servers: submitted with the new text.
+
+The test server has no streams, so only the request was checked, not a list.
+
+Known, not changed: submitting some files of a numbered changelist to this
+server leaves the rest open under the number just submitted.
+
+Gate at f6aaf57: cargo test --locked, suites in separate processes, the large
+server suite in six shards: 1790 passed, 1 failed, 2 ignored. The failure was a
+test still expecting `-c 0` for the default changelist. With it adapted in
+48efb45, which changes no other code, the egui suite has 568 passed, 1 ignored.
+Server 894, client 329, GPUI 45. cargo build --release --locked --workspace passed.
+
+Not tried: the window by hand, streams, TLS, proxies, Windows and macOS.
