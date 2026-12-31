@@ -1757,7 +1757,11 @@ impl<'a> Session<'a> {
 
     /// Decide the received merge, put it in place, and tell the server.
     fn close_merge(&mut self, msg: &Message) -> Result<(), String> {
-        let how = msg.get_str("mergeAuto").unwrap_or("");
+        // Some servers send their merge no matter what; it must not replace the user's.
+        let how = match self.already_merged {
+            true => "done",
+            false => msg.get_str("mergeAuto").unwrap_or(""),
+        };
         let done = match self.merge.take() {
             Some((Some(target), merge)) => settle_merge(&target, merge, how)
                 .map_err(|error| format!("cannot resolve {}: {error}", target.display())),

@@ -159,6 +159,7 @@ impl Merge {
             });
             let [yours, from_them, _, conflicts] = self.counts;
             let decision = match how {
+                "done" => Decision::Keep("edit"),
                 "auto" if conflicts > 0 => Decision::Skip,
                 "safe" if conflicts > 0 || (yours > 0 && from_them > 0) => Decision::Skip,
                 "safe" | "auto" | "force" if same(&result, local) => Decision::Keep("yours"),
@@ -261,6 +262,11 @@ mod tests {
             "Diff chunks: 0 yours + 0 theirs + 0 both + 1 conflicting"
         );
         assert_eq!(decision, Decision::Write("edit", marked.to_vec()));
+        // The user has merged it already.
+        assert_eq!(
+            run(&pieces, "done", local).unwrap().1,
+            Decision::Keep("edit")
+        );
     }
 
     #[test]

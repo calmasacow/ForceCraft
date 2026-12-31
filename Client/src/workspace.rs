@@ -1222,6 +1222,35 @@ pub fn edit(
     }
 }
 
+/// The form to save for `edited`, which names a changelist and has its new
+/// `Description`, its new `Files`, or both. All else stays as it is stored: some
+/// servers drop the files and jobs that a form leaves out. A new changelist is
+/// returned as given.
+pub fn change_form(
+    cfg: &Config,
+    edited: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let number = values(edited, "Change").join(" ");
+    if number.parse::<u32>().is_err() {
+        return Ok(edited.to_string());
+    }
+    let (outcome, _) = run(cfg, "user-change", &["-o", &number], false, cancel, proxy)?;
+    let form = outcome.spec.ok_or("the server sent no changelist form")?;
+    let mut form = without_help(&form);
+    if values(&form, "Change") != [&*number] {
+        return Err(format!("Changelist {number} is gone"));
+    }
+    let lines: Vec<&str> = edited.lines().collect();
+    for name in ["Description", "Files"] {
+        if block(&lines, name).is_some() {
+            form = replace(&form, name, &values(edited, name), true);
+        }
+    }
+    Ok(form)
+}
+
 /// One changelist as the user saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Submission {
@@ -1299,10 +1328,17 @@ pub fn submit(
     if what.change > 0 {
         args.extend(["-c".to_string(), what.change.to_string()]);
     }
-    if !text.is_empty() {
+    let mut cfg = cfg.clone();
+    if what.change > 0 && !text.is_empty() && text != stored.trim() {
+        // Not every server takes a description for a numbered changelist.
+        let text = text.replace('\n', "\n\t");
+        let edited = format!("Change:\t{}\n\nDescription:\n\t{text}\n", what.change);
+        cfg.input_spec = Some(change_form(&cfg, &edited, cancel, proxy)?);
+        run(&cfg, "user-change", &["-i"], true, cancel, proxy)?;
+        cfg.input_spec = None;
+    } else if what.change == 0 && !text.is_empty() {
         args.extend(["-d".to_string(), text.to_string()]);
     }
-    let mut cfg = cfg.clone();
     cfg.cwd = root.to_string();
     let mut ui = Submitted {
         seen,
@@ -1626,6 +1662,43 @@ mod tests {
         let said = mapped(&config(1), "//depot/...", None).unwrap_err();
         assert!(said.contains("more than one file"), "{said}");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_changelist_form_keeps_files_and_jobs() {
+        let edit = |edited: &str| {
+            let (port, server) = serve(vec![|command: &Message, stream: &mut TcpStream| {
+                assert_eq!(command.args(), [&b"-o"[..], b"7"]);
+                let form = "# Help.\n\nChange:\t7\n\nStatus:\tpending\n\nDescription:\n\told\n\n\
+                    Jobs:\n\tjob1\t# x\n\nFiles:\n\t//depot/a\t# edit\n\t//depot/b\t# add\n";
+                send(stream, &[("data", form), ("func", "client-OutputData")]);
+            }]);
+            let form = change_form(&config(port), edited, &CancelToken::new(), None);
+            server.join().unwrap();
+            form.unwrap()
+        };
+        let form = edit("Change:\t7\n\nStatus:\tnew\n\nDescription:\n\tnew\n\t\n\ttext\n");
+        assert!(
+            form.contains("\tnew\n\t\n\ttext\n") && !form.contains("old"),
+            "{form}"
+        );
+        assert!(
+            form.contains("Status:\tpending\n") && form.contains("\tjob1"),
+            "{form}"
+        );
+        assert!(
+            form.contains("//depot/a") && form.contains("//depot/b"),
+            "{form}"
+        );
+        let form = edit("Change:\t7\n\nDescription:\n\tnew\n\nFiles:\n\t//depot/b\n");
+        assert!(
+            !form.contains("//depot/a") && form.contains("//depot/b"),
+            "{form}"
+        );
+        assert!(form.contains("\tjob1"), "{form}");
+        let new = "Change:\tnew\n\nDescription:\n\tx\n";
+        let cancel = CancelToken::new();
+        assert_eq!(change_form(&config(1), new, &cancel, None).unwrap(), new);
     }
 
     #[test]
@@ -2045,11 +2118,29 @@ mod tests {
         let mut told = what.clone();
         told.description = " new ".into();
         let refuse: Step = |command, stream| {
-            assert_eq!(command.args(), [&b"-c"[..], b"7", b"-d", b"new"]);
+            assert_eq!(command.args(), [&b"-c"[..], b"7"]);
             say(stream, "318773565", "/ws/a - must resolve //depot/a#3");
             say(stream, "839061543", "Merges still pending.");
         };
-        let error = go(&told, vec![seven, empty, open, refuse]).0.unwrap_err();
+        let form: Step = |command, stream| {
+            assert_eq!(command.args(), [&b"-o"[..], b"7"]);
+            let form = "Change:\t7\n\nDescription:\n\told\n\nFiles:\n\t//depot/a\n";
+            send(stream, &[("data", form), ("func", "client-OutputData")]);
+        };
+        let save: Step = |command, stream| {
+            assert_eq!(command.args(), [&b"-i"[..]]);
+            let ask = [("confirm", "dm-Save"), ("func", "client-InputData")];
+            send(stream, &ask);
+            let form = decode(stream).unwrap().unwrap();
+            let form = form.get_str("data").unwrap();
+            assert!(
+                form.contains("\tnew\n") && form.contains("//depot/a"),
+                "{form}"
+            );
+            say(stream, "285219968", "Change 7 updated.");
+        };
+        let steps = vec![seven, empty, open, form, save, refuse];
+        let error = go(&told, steps).0.unwrap_err();
         assert_eq!(error, "/ws/a - must resolve //depot/a#3. Nothing submitted");
         let hang_up: Step = |_, stream| {
             let _ = stream.shutdown(std::net::Shutdown::Both);

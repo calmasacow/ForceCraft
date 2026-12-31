@@ -3696,6 +3696,35 @@ impl Ui for ChannelUi {
     }
 }
 
+/// Notes that the server does not know the option of a command, without showing
+/// it as a failure.
+struct OptionUi<'a> {
+    ui: &'a mut ChannelUi,
+    refused: bool,
+}
+
+impl Ui for OptionUi<'_> {
+    fn line(&mut self, text: &str, error: bool) {
+        if error && text.starts_with("Invalid option: ") {
+            self.refused = true;
+        } else {
+            self.ui.line(text, error);
+        }
+    }
+
+    fn text(&mut self, data: &[u8]) {
+        self.ui.text(data);
+    }
+
+    fn debug(&mut self, text: &str) {
+        self.ui.debug(text);
+    }
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        self.ui.password(prompt)
+    }
+}
+
 /// Route the core's `dm-Mfa` challenge to the UI thread. The worker blocks
 /// until the dialog submits or cancels, so the existing client session path
 /// stays synchronous and no code is copied into command settings.
@@ -7539,6 +7568,9 @@ struct SubmitState {
     jobs_unavailable: bool,
     error: Option<String>,
     last_submitted: Option<u32>,
+    /// The server took the files over from the saved changelist. It refuses
+    /// files and a description next to `-c`.
+    files_saved: bool,
 }
 
 impl SubmitState {
@@ -7575,6 +7607,9 @@ impl SubmitState {
         let mut args = vec!["-c".to_string(), self.change.to_string()];
         if self.unchanged.reopen() {
             args.push("-r".to_string());
+        }
+        if self.files_saved {
+            return Some(args);
         }
         args.push("-d".to_string());
         args.push(self.description.trim().to_string());
@@ -7905,8 +7940,16 @@ fn pending_move_target_error(
 fn pending_move_args(paths: &[String], target: u32) -> Vec<Vec<String>> {
     paths
         .iter()
-        .map(|path| vec!["-c".to_string(), target.to_string(), path.clone()])
+        .map(|path| vec!["-c".to_string(), change_name(target), path.clone()])
         .collect()
+}
+
+/// How commands name a changelist; not every server takes 0 for the default one.
+fn change_name(change: u32) -> String {
+    match change {
+        0 => "default".to_string(),
+        number => number.to_string(),
+    }
 }
 
 /// Body for `change -i` that creates a numbered changelist from the Pending
@@ -14372,7 +14415,11 @@ fn parse_resolve_record_line(line: &str) -> Option<ResolveRecord> {
     {
         return None;
     }
-    let token = raw.split_whitespace().next()?;
+    // Paths can have spaces.
+    let token = match raw.split_once(" - ") {
+        Some((path, _)) => path,
+        None => raw.split_whitespace().next()?,
+    };
     let (depot, rest) = if raw.starts_with("//") {
         (
             token.split('#').next()?.to_string(),
@@ -14387,11 +14434,9 @@ fn parse_resolve_record_line(line: &str) -> Option<ResolveRecord> {
         return None;
     }
     let rest = rest.as_str();
-    let source = rest
-        .split_whitespace()
-        .find(|part| part.starts_with("//"))
-        .unwrap_or("")
-        .to_string();
+    let source = rest.find("//").map_or("", |at| &rest[at..]);
+    let source = source.split(" using base ").next().unwrap_or("");
+    let source = source.trim().to_string();
     let rest_lower = rest.to_ascii_lowercase();
     let action = if rest_lower.contains("merging") || rest_lower.contains("merge") {
         "merge"
@@ -14482,12 +14527,7 @@ fn parse_resolve_result_line(line: &str) -> Option<(String, String)> {
     if !is_action {
         return None;
     }
-    let depot = raw
-        .split_whitespace()
-        .next()?
-        .split('#')
-        .next()?
-        .to_string();
+    let depot = raw.split(" - ").next()?.split('#').next()?.to_string();
     if depot.is_empty() {
         return None;
     }
@@ -15853,7 +15893,8 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
     };
     let (who, description) = rest
         .split_once(" '")
-        .map(|(who, desc)| (who, desc.trim_end_matches('\'')))
+        // Some servers print the line end as a space.
+        .map(|(who, desc)| (who, desc.trim_end_matches('\'').trim_end()))
         .unwrap_or((rest.as_str(), ""));
     let (user, client) = who.split_once('@').unwrap_or((who, ""));
     let client = client.strip_suffix(" *pending*").unwrap_or(client);
@@ -17597,6 +17638,11 @@ fn parse_created_change(line: &str) -> Option<u32> {
     number.parse::<u32>().ok()
 }
 
+fn parse_updated_change(line: &str) -> Option<u32> {
+    let (number, rest) = line.trim().strip_prefix("Change ")?.split_once(' ')?;
+    rest.starts_with("updated").then(|| number.parse().ok())?
+}
+
 /// Parse a `fixes -c` line: `JOB fixed by change N on ...`.
 fn parse_fixed_job(line: &str) -> Option<String> {
     parse_fixed_change(line).map(|(job, _)| job)
@@ -17621,10 +17667,12 @@ fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
     }
     let name = parts.next()?.to_string();
     let accessed = parts.next().unwrap_or("").to_string();
-    let root = if parts.next() == Some("root") {
-        parts.next().unwrap_or("").to_string()
-    } else {
-        String::new()
+    // The folder can have spaces; the quoted description follows it.
+    let root = match line.split_once(" root ") {
+        Some((_, rest)) if parts.next() == Some("root") => {
+            rest.split(" '").next().unwrap_or("").trim().to_string()
+        }
+        _ => String::new(),
     };
     // `user-clients -h` appends host=<spec Host> after the quoted description.
     let host = line
@@ -29523,14 +29571,40 @@ impl App {
         std::thread::spawn(move || {
             let tx_events = tx.clone();
             let mut ui = ChannelUi { tx: tx_events.clone() };
-            let outcome = Session::open_with_cancel_report(&cfg, &mut ui, Some(token.clone()))
-                .and_then(|session| {
+            let mut cfg = cfg;
+            let mut form = Ok(());
+            if func == "user-change" && args == ["-i"] {
+                let edited = cfg.input_spec.take().unwrap_or_default();
+                form = forcecraft_client::workspace::change_form(&cfg, &edited, &token, None)
+                    .map(|form| cfg.input_spec = Some(form))
+                    .map_err(RunFailure::Transport);
+            }
+            let run = |ui: &mut dyn Ui, args: &[String]| {
+                Session::open_with_cancel_report(&cfg, ui, Some(token.clone())).and_then(|session| {
                     session
                         .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
                         // The merged editor wrote the result itself.
                         .already_merged(args.iter().any(|arg| arg == "-af"))
-                        .run_cancellable(func.as_str(), &args)
-                });
+                        .run_cancellable(func.as_str(), args)
+                })
+            };
+            let outcome = form.and_then(|()| {
+                // Only this server knows these; the lists work without them.
+                let extra = match func.as_str() {
+                    "user-clients" => args == ["-h"],
+                    "user-streams" => args == ["--meta"],
+                    _ => false,
+                };
+                if extra {
+                    let mut ui = OptionUi { ui: &mut ui, refused: false };
+                    let outcome = run(&mut ui, &args);
+                    if ui.refused {
+                        return run(ui.ui, &[]);
+                    }
+                    return outcome;
+                }
+                run(&mut ui, &args)
+            });
             let (error, cancel) = match outcome {
                 Ok(outcome) => {
                     if let Some(spec) = outcome.spec {
@@ -31170,6 +31244,13 @@ impl App {
                         Some(Job::SaveChange) => {
                             if let Some(number) = parse_created_change(&text) {
                                 self.created_change = Some(number);
+                            }
+                            // This server answers "created" to every save and
+                            // ignores the files; the reference server does not.
+                            if parse_updated_change(&text).is_some() {
+                                if let Some(state) = self.submit.as_mut() {
+                                    state.files_saved = true;
+                                }
                             }
                         }
                         Some(Job::Clients) => {
@@ -35175,6 +35256,7 @@ impl App {
             jobs_unavailable: false,
             error,
             last_submitted: None,
+            files_saved: false,
         });
         self.submit_stage = SubmitStage::Idle;
         self.submit_errors.clear();
@@ -35435,7 +35517,8 @@ impl App {
 
     /// Build the change spec used by Save and by the pre-submit description
     /// save. Only included files are listed.
-    fn build_submit_spec(&self, state: &SubmitState, change: &str) -> String {
+    /// `files` only for a submit: the changelist then keeps no others.
+    fn build_submit_spec(&self, state: &SubmitState, change: &str, files: bool) -> String {
         let mut text = format!(
             "Change:\t{change}\n\nDate:\t\n\nClient:\t{}\n\nUser:\t{}\n\nStatus:\tpending\n\nDescription:\n",
             state.client, state.user
@@ -35448,6 +35531,9 @@ impl App {
                 text.push_str(line);
                 text.push('\n');
             }
+        }
+        if !files {
+            return text;
         }
         text.push_str("\nFiles:\n");
         for file in state.included_files() {
@@ -35487,11 +35573,12 @@ impl App {
         } else {
             state.change.to_string()
         };
-        let spec = self.build_submit_spec(state, &change);
+        let spec = self.build_submit_spec(state, &change, then_submit || state.change == 0);
         self.submit_after_save = then_submit;
         self.submit_errors.clear();
         if let Some(state) = self.submit.as_mut() {
             state.error = None;
+            state.files_saved = false;
         }
         self.submit_stage = SubmitStage::Saving;
         self.start_with(
@@ -35969,7 +36056,13 @@ impl App {
             self.begin_shelf_replacement(change);
         }
         self.shelf_stage = ShelfStage::Shelving;
-        let mut args = vec!["-c".to_string(), change.to_string()];
+        // The dialog refused an existing shelf unless it may be replaced. This
+        // server always replaces; others want to be told.
+        let mut args = Vec::new();
+        if self.shelves.contains_key(&change) {
+            args.push(if self.shelve_subset { "-f" } else { "-r" }.to_string());
+        }
+        args.extend(["-c".to_string(), change.to_string()]);
         if self.shelve_subset {
             args.extend(included);
         }
@@ -36182,7 +36275,7 @@ impl App {
             "-s".to_string(),
             source.to_string(),
             "-c".to_string(),
-            target.to_string(),
+            change_name(target),
         ];
         if dialog.overwrite {
             args.push("-f".to_string());
@@ -45443,13 +45536,13 @@ impl App {
                         // command directory so `...` resolves through the
                         // current client view.
                         self.push(
-                            format!("fcc: user-sync -f ... in {root} ({source})"),
+                            format!("fcc: user-sync ... in {root} ({source})"),
                             false,
                         );
                         self.start_with_client_cwd(
                             Job::Sync,
                             "user-sync",
-                            vec!["-f".to_string(), "...".to_string()],
+                            vec!["...".to_string()],
                             None,
                             None,
                             Some(root),
@@ -45482,8 +45575,9 @@ impl App {
                             self.status = "No file or folder selected for Get Latest.".to_string();
                         }
                         None => {
-                            let mut args = vec!["-f".to_string()];
-                            args.extend(paths);
+                            // Never forced: that replaces files changed
+                            // without opening them. Get Revision can force.
+                            let args = paths;
                             if self.busy.is_some() {
                                 self.enqueue_command(QueuedCommand {
                                     job: Job::Sync,
@@ -73116,7 +73210,7 @@ impl App {
             self.status = "Select a Find File result first.".to_string();
             return;
         };
-        self.start(Job::Sync, "user-sync", vec!["-f".to_string(), result.depot.clone()]);
+        self.start(Job::Sync, "user-sync", vec![result.depot.clone()]);
         self.status = format!("Getting latest {}…", result.depot);
     }
 
@@ -90057,6 +90151,7 @@ mod submit_gate_tests {
             jobs_unavailable: false,
             error: None,
             last_submitted: None,
+            files_saved: false,
         }
     }
 
@@ -90142,7 +90237,7 @@ mod submit_gate_tests {
             vec!["//depot/a.txt".to_string(), "//depot/c.txt".to_string()],
             "the server command sends exactly the counted files"
         );
-        let spec = app.build_submit_spec(&state, "7");
+        let spec = app.build_submit_spec(&state, "7", true);
         assert!(spec.contains("//depot/a.txt"));
         assert!(spec.contains("//depot/c.txt"));
         assert!(!spec.contains("//depot/b.txt"), "unchecked file stays out of the spec");
@@ -90152,6 +90247,32 @@ mod submit_gate_tests {
         assert!(state.submit_args().is_none(), "an empty selection cannot be sent");
         state.set_all_included(true);
         assert_eq!(state.included_paths().len(), 3);
+    }
+
+    #[test]
+    fn a_saved_changelist_is_submitted_by_its_number_alone() {
+        let mut state = submit_state(7);
+        state.files = vec![submit_file("//depot/a.txt", 7, true)];
+        state.files_saved = true;
+        assert_eq!(state.submit_args().unwrap(), ["-c", "7"]);
+        assert_eq!(parse_updated_change("Change 7 updated, removing 2 file(s)."), Some(7));
+        assert_eq!(parse_updated_change("Change 7 created with 1 open file(s)."), None);
+        // Saving only the description names no files.
+        assert!(!test_app().build_submit_spec(&state, "7", false).contains("Files:"));
+    }
+
+    #[test]
+    fn paths_with_spaces_are_read_whole() {
+        let record =
+            parse_resolve_record_line("/my ws/a b.txt - merging //depot/c d.txt#5").unwrap();
+        assert_eq!(record.depot, "/my ws/a b.txt");
+        assert_eq!(record.source, "//depot/c d.txt#5");
+        let (depot, _) =
+            parse_resolve_result_line("//ws/a b.txt - copy from //depot/c d.txt").unwrap();
+        assert!(resolve_result_matches_target(&depot, "/my ws/a b.txt"));
+        let entry =
+            parse_workspace_entry("Client ws 2026/12/31 root /my ws 'It''s mine. '").unwrap();
+        assert_eq!(entry.root, "/my ws");
     }
 
     #[test]
@@ -90389,7 +90510,7 @@ mod pending_changelist_tests {
             pending_move_args(&paths[..1], 0),
             vec![vec![
                 "-c".to_string(),
-                "0".to_string(),
+                "default".to_string(),
                 "//depot/a.txt".to_string()
             ]],
             "removing a file moves it back to the default changelist"
@@ -90984,7 +91105,7 @@ mod shelf_workflow_tests {
             .expect("the subset unshelve started")
             .command
             .clone();
-        assert_eq!(command, "fcc user-unshelve -s 7 -c 0 //depot/a.txt");
+        assert_eq!(command, "fcc user-unshelve -s 7 -c default //depot/a.txt");
         assert!(app.unshelve.as_ref().unwrap().error.is_none());
         assert_eq!(
             app.shelves.get(&7).unwrap().files,
@@ -94754,6 +94875,7 @@ mod activity_cancel_tests {
             jobs_unavailable: false,
             error: None,
             last_submitted: None,
+            files_saved: false,
         });
         app.submit_stage = SubmitStage::Submitting;
         // Keep the post-cancel refresh from starting a real worker here.
@@ -99532,6 +99654,7 @@ mod file_ops_tests {
             jobs_unavailable: false,
             error: None,
             last_submitted: None,
+            files_saved: false,
         });
         let (tx, rx) = channel();
         app.rx = Some(rx);
@@ -107524,7 +107647,7 @@ mod multi_selection_tests {
         app.handle_action(Action::GetLatest);
         let command = app.queued.pop_back().unwrap();
         assert_eq!(command.func, "user-sync");
-        assert_eq!(command.args[0], "-f");
+        assert_ne!(command.args[0], "-f", "a changed file must survive");
         assert!(command.args.contains(&"//depot/src/a.txt".to_string()));
         assert!(command.args.contains(&"//depot/src/b.txt".to_string()));
         assert!(!command.args.contains(&"//depot/other/c.txt".to_string()));
@@ -107536,7 +107659,6 @@ mod multi_selection_tests {
         app.handle_action(Action::GetLatest);
         let command = app.queued.pop_back().unwrap();
         assert_eq!(command.args, vec![
-            "-f".to_string(),
             "//depot/src/a.txt".to_string(),
             "//depot/src/b.txt".to_string(),
         ]);
@@ -107632,8 +107754,8 @@ mod multi_selection_additional_tests {
         assert_eq!(paths, vec!["/ws/src/a.txt", "/ws/src/b.txt"]);
         app.handle_action(Action::GetLatest);
         let command = app.queued.pop_back().unwrap();
-        assert_eq!(command.args[0], "-f");
-        assert_eq!(command.args.len(), 3);
+        assert_ne!(command.args[0], "-f", "a changed file must survive");
+        assert_eq!(command.args.len(), 2);
         assert!(app.history_blocks().iter().all(|block| block.mode == HistoryMode::File));
     }
 
@@ -107758,7 +107880,7 @@ mod get_latest_shortcut_tests {
         press_chord(&mut app, None);
         let chord = app.queued.pop_back().expect("the chord queues one sync");
         assert_eq!(chord.func, "user-sync");
-        assert_eq!(chord.args, vec!["-f".to_string(), "//depot/src/a.txt".to_string()]);
+        assert_eq!(chord.args, vec!["//depot/src/a.txt".to_string()]);
 
         app.handle_action(Action::GetLatest);
         let menu = app.queued.pop_back().expect("the menu queues one sync");
@@ -107782,7 +107904,7 @@ mod get_latest_shortcut_tests {
         assert!(!text_edit_has_focus(&ctx));
         let command = app.queued.pop_back().expect("the chord queues one sync");
         assert_eq!(command.func, "user-sync");
-        assert_eq!(command.args, vec!["-f".to_string(), expected]);
+        assert_eq!(command.args, vec![expected]);
     }
 
     #[test]
@@ -107801,7 +107923,7 @@ mod get_latest_shortcut_tests {
 
         press_chord(&mut app, None);
         let command = app.queued.pop_back().expect("the chord queues one sync");
-        assert_eq!(command.args[0], "-f");
+        assert_ne!(command.args[0], "-f", "a changed file must survive");
         assert!(command.args.contains(&"//depot/src/a.txt".to_string()));
         assert!(command.args.contains(&"//depot/src/b.txt".to_string()));
         assert!(!command.args.contains(&"//depot/other/c.txt".to_string()));
