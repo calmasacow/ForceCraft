@@ -44,7 +44,8 @@ Still open:
   - on an older ForceCraft server, a loose line that itself looks like a field
   ("Note: x") is not noticed;
   - text already lost on an older server does not come back;
-  - changes -l with -s pending still differs from the reference in one heading.
+  - on our server, changes without -s leaves out pending changelists; the reference
+    server lists them.
 
 Not tried: Windows by hand, macOS, a screen reader or an input method in the new
 field.
