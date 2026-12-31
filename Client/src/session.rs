@@ -1031,7 +1031,7 @@ impl<'a> Session<'a> {
         // p4 indents history, affected-file, and streamlog continuation records,
         // nested stream fields by two levels.
         let indent = match code {
-            "335694874" => 2,
+            "335694874" | "318904554" => 2,
             "402725097" | "318839001" | "369171432" => 1,
             _ => 0,
         };
@@ -2190,6 +2190,7 @@ impl<'a> Session<'a> {
             Some("dm-UnshelveFileFailed") if std::mem::take(&mut self.skipped) => {
                 "dm-UnshelveFileFailed"
             }
+            Some("dm-IntegFileFailed") if std::mem::take(&mut self.skipped) => "dm-IntegFileFailed",
             _ => func,
         };
 

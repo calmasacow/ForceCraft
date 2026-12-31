@@ -40,6 +40,7 @@ ENTITY_TABLES = {
     "servers": ("servers", True),
     "repos": ("repos", True),
     "resolves": ("resolves", True),
+    "credits": ("credits", True),
     "archived_clients": ("archived_clients", True),
     "archived_labels": ("archived_labels", True),
     "archived_streams": ("archived_streams", True),

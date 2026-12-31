@@ -1399,6 +1399,46 @@ run_case_keep "branch: copy back none" copy //depot/rwb/... //depot/wb/...
 run_case_keep "branch: interchanges" interchanges //depot/wb/... //depot/rwb/...
 run_case_keep "branch: populate" populate -d "populate" //depot/wb/... //depot/qwb/...
 run_case_keep "branch: populate files" files //depot/qwb/...
+printf 'Branch: wbbr\n\nDescription:\n\tboth ways\n\nView:\n\t//depot/wb/... //depot/rwb/...\n' >"$SANDBOX/branch.spec"
+for side in p4d fc; do
+    require_setup_stdin "$side" "branch spec" "$SANDBOX/branch.spec" branch -i
+    require_setup "$side" "both sides" edit wb/b.txt wb/c.txt rwb/b.txt rwb/c.txt rwb/d.txt
+    require_setup "$side" "source deletes" delete wb/d.txt wb/deep/e.txt
+done
+put wb/b.txt 'from the source\n'
+put wb/c.txt 'c\nmore\n'
+put rwb/b.txt 'from the target\n'
+put rwb/c.txt 'less\nc\n'
+put rwb/d.txt 'kept\n'
+run_case_keep "branch: submit both" submit -d "both sides"
+run_case_keep "branch: preview" integrate -n -b wbbr
+run_case_keep "branch: preview back" integrate -n -r -b wbbr
+run_case_keep "branch: one change" integrate -n "//depot/wb/b.txt#2,#2" //depot/rwb/b.txt
+run_case_keep "branch: merge preview" merge -n //depot/wb/... //depot/rwb/...
+run_case_keep "branch: with a branch" integrate -b wbbr
+run_case_keep "branch: again pending" integrate -b wbbr
+run_case_keep "branch: to resolve" resolve -n -o
+run_case_keep "branch: submit unresolved" submit -d "too early"
+run_case_keep "branch: resolve -am" resolve -am
+run_case_keep "branch: resolve -ay" resolve -ay rwb/b.txt
+run_case_keep "branch: resolve delete" resolve -at rwb/d.txt
+run_case_keep "branch: resolve the rest" resolve -at
+run_case_keep "branch: resolved all" resolved
+run_tree "branch: tree resolved" rwb
+run_case_keep "branch: revert one" revert rwb/c.txt
+run_case_keep "branch: all but one" opened
+run_case_keep "branch: submit resolved" submit -d "resolved"
+run_case_keep "branch: histories" filelog //depot/rwb/... //depot/wb/...
+run_case_keep "branch: still missing" integrate -n -b wbbr
+run_case_keep "branch: missing back" integrate -n -r -b wbbr
+run_case_keep "branch: copy" copy //depot/wb/... //depot/rwb/...
+run_case_keep "branch: copy opened" opened
+run_case_keep "branch: copy submit" submit -d "copied"
+run_case_keep "branch: all integrated" integrated -b wbbr
+run_case_keep "branch: edit a new file" integrate //depot/wb/a.txt //depot/swb/a.txt
+run_case_keep "branch: reopen" edit swb/a.txt
+run_case_keep "branch: revert it" revert swb/a.txt
+run_tree "branch: tree at the end" .
 
 section wu
 # Undo, tags and the state at the end.

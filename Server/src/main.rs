@@ -36,6 +36,7 @@ mod hosted_index;
 mod hosted_ops;
 #[allow(dead_code)]
 mod hosted_review;
+mod integrate;
 mod lockstat;
 mod metadata;
 mod mfa;
@@ -714,6 +715,16 @@ fn prepare_write_files(
         ensure_snapshot_files(state, root);
         return;
     }
+    // Which files these name is only known with all of them at hand.
+    let marks: &[u8] = b"*#@%";
+    if matches!(func, "user-integrate" | "user-copy" | "user-merge")
+        && msg.args().iter().any(|arg| {
+            arg.starts_with(b"-b") || arg.windows(3).any(|part| part == b"...") || arg.iter().any(|c| marks.contains(c))
+        })
+    {
+        ensure_snapshot_files(state, root);
+        return;
+    }
     let mut depots: Vec<String> = Vec::new();
     {
         let st = state.read_ok();
@@ -1288,12 +1299,59 @@ struct ResolveRecord {
     base_rev: u32,
     #[serde(default)]
     resolved: bool,
+    /// "source" | "target" | "merged" | "edit", or "branch" | "copy" | "delete"
+    /// for what an integration decided by itself.
     #[serde(default)]
-    accepted: String, // "source" | "target" | "merged" | "edit"
+    accepted: String,
+    /// The first source revision of an integration; 0 for other records.
+    #[serde(default)]
+    source_start: u32,
+    /// The file `base_rev` belongs to, when integrations recorded it.
+    #[serde(default)]
+    base_depot: String,
+    /// "delete" or "branch" when that is the question instead of the text.
+    #[serde(default)]
+    kind: String,
+    /// The workspace did not have the file, so a revert removes it.
+    #[serde(default)]
+    lacked: bool,
+    /// What the open file took before this.
+    #[serde(default)]
+    earlier: Vec<integrate::Credit>,
     #[serde(default)]
     created: i64,
     #[serde(default)]
     note: String,
+}
+
+impl ResolveRecord {
+    /// Whether nobody was or will be asked about it again.
+    fn settled(&self) -> bool {
+        let alone = matches!(self.accepted.as_str(), "branch" | "copy" | "delete");
+        self.resolved && (alone || !self.kind.is_empty())
+    }
+
+    /// The integrations a submit of the open file records.
+    fn credits(&self) -> Vec<integrate::Credit> {
+        let mut all = self.earlier.clone();
+        if self.source_start > 0 {
+            let how = match self.accepted.as_str() {
+                "source" if !self.kind.is_empty() => &self.kind,
+                "source" => "copy",
+                "target" => "ignored",
+                "merged" => "merge",
+                how => how,
+            };
+            all.push(integrate::Credit {
+                how: how.to_string(),
+                file: self.source_depot.clone(),
+                file_start: self.source_start,
+                file_end: self.source_rev,
+                ..Default::default()
+            });
+        }
+        all
+    }
 }
 
 /// A branch mapping spec.
@@ -3485,6 +3543,8 @@ struct State {
     have_rev: DirtyMap<String, u32>, // have_key(client, depot) -> synced revision
     #[serde(default)]
     resolves: DirtyMap<String, ResolveRecord>, // have_key(client, depot) -> conflict
+    #[serde(default)]
+    credits: DirtyMap<String, Vec<integrate::Credit>>, // depot path -> integrations
     #[serde(default)]
     users: DirtyMap<String, String>, // user name -> email
     #[serde(default)]
@@ -7203,6 +7263,7 @@ fn default_state() -> State {
         have: DirtyMap::new(),
         have_rev: DirtyMap::new(),
         resolves: DirtyMap::new(),
+        credits: DirtyMap::new(),
         users: DirtyMap::new(),
         provisioned_users: DirtySet::new(),
         counters,
@@ -8867,6 +8928,7 @@ fn mark_metadata_dirty(state: &mut State) {
     state.have.mark_all_dirty();
     state.have_rev.mark_all_dirty();
     state.resolves.mark_all_dirty();
+    state.credits.mark_all_dirty();
     state.clients.mark_all_dirty();
     state.users.mark_all_dirty();
     state.provisioned_users.mark_all_dirty();
@@ -8942,6 +9004,7 @@ fn mark_replicated_removals(previous: &State, incoming: &mut State) {
         }
     }
     drop_absent_map!(resolves);
+    drop_absent_map!(credits);
     drop_absent_map!(clients);
     drop_absent_map!(users);
     drop_absent_set!(provisioned_users);
@@ -15958,6 +16021,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     // flush that comes after its last answer.
     let mut unsettled: HashMap<String, Unsettled> = HashMap::new();
     let mut settles_at: Option<u32> = None;
+    let mut integrating = integrate::Job::default();
     let mut clean_mode = false;
     let mut passwd_first: Option<String> = None;
     let mut passwd_target: Option<String> = None;
@@ -19968,7 +20032,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     let work_rev = {
                         let st = state.read_ok();
-                        format!("#{}", st.files.get(&depot).map_or(1, |rec| rec.head_rev + 1))
+                        format!("#{}", st.files.get(&depot).map_or(1, |rec| rec.head_rev))
                     };
                     send_message_line(
                         &mut stream,
@@ -20144,6 +20208,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // Another action would lose the edit, or forget that the file is
                 // new or moved.
                 let kept = had.as_ref().map(|open| open.action.as_str()).filter(|had| *had != action);
+                let again = kept.and_then(|kept| match (action, kept) {
+                    ("edit", "integrate") => Some("edit"),
+                    ("edit", "branch") => Some("add"),
+                    _ => None,
+                });
+                if let Some(again) = again {
+                    if !preview {
+                        if let Some(open) = state.write_ok().opened.get_mut(&open_key(&client, &local)) {
+                            open.action = again.to_string();
+                        }
+                        let kind = had.as_ref().map_or("", |open| open.file_type.as_str());
+                        let perms = if filetype_parts(kind).1.contains('x') { "rwx" } else { "rw" };
+                        let mut chmod = Message::new();
+                        chmod.put("path", local.as_str())
+                            .put("type", wire_file_type(kind))
+                            .put("fileType", kind)
+                            .put("perms", perms)
+                            .put("func", "client-ChmodFile");
+                        send(&mut stream, &chmod)?;
+                    }
+                    let head = stored_get(&state.read_ok().files, &depot).map_or(1, |rec| rec.head_rev);
+                    let text = "%depotFile%%workRev% - reopened for %action%";
+                    let args = [("depotFile", depot.as_str()), ("workRev", &format!("#{head}")), ("action", again)];
+                    send_message_line(&mut stream, "318773540", text, &args)?;
+                    continue;
+                }
                 if let Some(kept) = kept {
                     let already = !is_foreign(&prog) && action == "edit" && !matches!(kept, "delete" | "move/delete");
                     let (code, text) = match already {
@@ -20684,10 +20774,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         continue;
                     }
+                    // The workspace got the file with the integration only.
+                    let lacked = {
+                        let st = state.read_ok();
+                        st.resolves.get(&resolve_key(&client, &depot)).is_some_and(|merge| merge.lacked)
+                    };
                     if !preview {
                         let mut st = state.write_ok();
                         st.opened.remove(&open_key(&client, &local));
                         st.resolves.remove(&resolve_key(&client, &depot));
+                        if lacked && !keep {
+                            let hk = have_key(&client, &depot);
+                            st.have.remove(&hk);
+                            st.have_rev.remove(&hk);
+                        }
                     }
                     if keep {
                         send_message_line(
@@ -20699,14 +20799,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         touched = true;
                         continue;
                     }
-                    if action == "add" || action == "branch" || action == "move/add" {
+                    if lacked && action == "delete" {
+                        let text = "%depotFile%%haveRev% - was %action%, cleared";
+                        let args = [("depotFile", depot.as_str()), ("haveRev", "#none"), ("action", &action)];
+                        send_message_line(&mut stream, "318773563", text, &args)?;
+                    } else if lacked || action == "add" || action == "branch" || action == "move/add" {
                         // Revert of an add keeps the local file; it becomes an
                         // untracked file. Only Delete Local File removes it.
                         // A moved file is back under its first name.
-                        let gone = action == "move/add" && is_foreign(&prog);
+                        // One that an integration brought was never the user's.
+                        let gone = lacked || (action == "move/add" && is_foreign(&prog));
                         send_message_line(
                             &mut stream,
-                            "318773565",
+                            if gone { "318773564" } else { "318773565" },
                             match gone {
                                 true => "%depotFile%%haveRev% - was %action%, deleted",
                                 false if is_foreign(&prog) => "%depotFile%%haveRev% - was %action%, abandoned",
@@ -20717,7 +20822,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if gone && !preview {
                             let mut delete = Message::new();
                             let kind = wire_file_type(&opened_entry.file_type);
-                            delete.put("path", local.as_str()).put("type", kind).put("func", "client-DeleteFile");
+                            delete.put("path", local.as_str()).put("type", kind).put("handle", "revert").put("func", "client-DeleteFile");
                             send(&mut stream, &delete)?;
                         }
                     } else if preview {
@@ -21243,6 +21348,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect();
                 let preview = args.iter().any(|arg| arg == "-n");
+                let with_base = args.iter().any(|arg| arg == "-o");
                 let choice = resolve_choice_from_args(&args);
                 let patterns: Vec<String> = args
                     .iter()
@@ -21268,6 +21374,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                         }
                         fseq += 1;
+                        if !rec.kind.is_empty() {
+                            resolve_action_by_client(
+                                &mut stream, &mut deferred, state, root, &client, &rec, choice, wire_charset, fseq,
+                            )?;
+                            continue;
+                        }
                         match resolve_by_client(
                             &mut stream, &mut deferred, state, root, &client, &rec, choice,
                             wire_charset, fseq,
@@ -21284,10 +21396,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .into_iter()
                             .map(|rec| {
                                 let binary = resolve_is_binary(&st, &rec);
+                                let range = resolve_range(&st, &rec);
+                                if !rec.kind.is_empty() {
+                                    return vec![format!("{} - resolving {} from {}{range}", rec.local, rec.kind, rec.source_depot)];
+                                }
                                 if is_foreign(&prog) {
                                     let line = format_resolve_preview(&rec, binary);
                                     let cut = line.rfind('#').unwrap_or(line.len());
-                                    return vec![format!("{}{}", &line[..cut], resolve_range(&st, &rec))];
+                                    let base = resolve_base_name(&st, &rec).filter(|_| with_base);
+                                    let base = base.map_or(String::new(), |base| format!(" using base {base}"));
+                                    return vec![format!("{}{range}{base}", &line[..cut])];
                                 }
                                 format_resolve_preview_lines(&rec, binary)
                             })
@@ -21342,6 +21460,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let merges = !allow_local_io && msg.get_str("resolveMerge") == Some("1");
                         for (rec, binary) in records {
                             let mut choice = choice.unwrap_or(ResolveChoice::Safe);
+                            if !rec.kind.is_empty() {
+                                fseq += 1;
+                                resolve_action_by_client(
+                                    &mut stream, &mut deferred, state, root, &client, &rec, Some(choice), wire_charset, fseq,
+                                )?;
+                                continue;
+                            }
                             let by_merge = matches!(
                                 choice,
                                 ResolveChoice::Safe | ResolveChoice::Merged | ResolveChoice::Force
@@ -21536,141 +21661,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                 }
-                send_release(&mut stream)?;
-            }
-
-            "user-merge" => {
-                let args = msg.args();
-                let change = match open_change(&state.read_ok(), &args, &user, &client) {
-                    Ok(change) => change,
-                    Err(number) => {
-                        refuse_change(&mut stream, &number, &user)?;
-                        continue 'session;
-                    }
-                };
-                let mut files = file_operands(&args, &["-c"]).into_iter();
-                let from = files.next().unwrap_or_default();
-                let to = files.next().unwrap_or_default();
-                let from_depot = depot_for(&cwd, &from);
-                let to_depot = depot_for(&cwd, &to);
-                let local = local_for(&cwd, &to);
-                let in_view = VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd));
-                let local_ok = { workspace_local_allowed(&state.read_ok(), &client, &local) };
-                if !in_view || !local_ok {
-                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
-                    send_message_line(
-                        &mut stream,
-                        "839061543",
-                        "Path '%path%' is not under client's root '%root%'.",
-                        &[("path", &to), ("root", &root)],
-                    )?;
-                    send_release(&mut stream)?;
-                    continue 'session;
-                }
-                let merge_type = {
-                    let st = state.read_ok();
-                    if !has_read_access(&st, &user, &from_depot)
-                        || !has_open_access(&st, &user, &to_depot)
-                    {
-                        drop(st);
-                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    }
-                    let source_type = st
-                        .files
-                        .get(&from_depot)
-                        .map(|rec| rec.head_type.clone())
-                        .unwrap_or_else(|| "text".to_string());
-                    st.files
-                        .get(&to_depot)
-                        .map(|rec| rec.head_type.clone())
-                        .filter(|kind| !kind.is_empty())
-                        .unwrap_or(source_type)
-                };
-                let merge_exclusive = filetype_is_exclusive(&merge_type);
-                let open_conflict = {
-                    let st = state.write_ok();
-                    exclusive_open_conflict(&st, &client, &to_depot)
-                };
-                if let Some((owner, other_client)) = open_conflict {
-                    send_message_line(
-                        &mut stream,
-                        "805379477",
-                        "%depotFile% - can't merge exclusive file already opened",
-                        &[("depotFile", &to_depot)],
-                    )?;
-                    send_message_line(
-                        &mut stream,
-                        "805379478",
-                        "... %depotFile% - also opened by %user%@%client%",
-                        &[
-                            ("depotFile", &to_depot),
-                            ("user", &owner),
-                            ("client", &other_client),
-                        ],
-                    )?;
-                    send_release(&mut stream)?;
-                    continue 'session;
-                }
-                {
-                    let mut st = state.write_ok();
-                    // `p4 merge` always has a base and target; when the target
-                    // depot exists the server owns an unresolved conflict until
-                    // the client accepts a side.
-                    if stored_key(&st.files, &to_depot).is_some() {
-                        record_resolve_conflict(
-                            &mut st,
-                            &client,
-                            &local,
-                            &to_depot,
-                            &from_depot,
-                            "merge",
-                            "merge target exists",
-                        );
-                    }
-                    st.opened.insert(
-                        open_key(&client, &local),
-                        OpenedFile {
-                            moved: String::new(),
-                            epoch: server_epoch(root),
-                            depot_file: to_depot.clone(),
-                            action: "branch".to_string(),
-                            local_file: local,
-                            change: change.unwrap_or(0),
-                            locked: merge_exclusive,
-                            client: client.clone(),
-                            file_type: merge_type,
-                        },
-                    );
-                }
-                send_message_line(
-                    &mut stream,
-                    "402659755",
-                    "%depotFile%%workRev% - %'sync'%/%action% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%][ (remapped from %remappedFrom%)]",
-                    &[
-                        ("depotFile", &to_depot),
-                        ("workRev", "#1"),
-                        ("action", "delete"),
-                        ("fromFile", &from_depot),
-                        ("fromRev", "#1"),
-                        ("baseFile", ""),
-                        ("baseRev", ""),
-                        ("remappedFrom", ""),
-                    ],
-                )?;
-                send_message_line(
-                    &mut stream,
-                    "352393926",
-                    "must resolve %resolveType% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%]",
-                    &[
-                        ("resolveType", "merge"),
-                        ("fromFile", &from_depot),
-                        ("fromRev", "#1"),
-                        ("baseFile", ""),
-                        ("baseRev", ""),
-                    ],
-                )?;
                 send_release(&mut stream)?;
             }
 
@@ -23184,318 +23174,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-integrate" | "user-copy" => {
-                let args = msg.args();
-                let change = match open_change(&state.read_ok(), &args, &user, &client) {
+            "user-integrate" | "user-copy" | "user-merge" => {
+                let change = match open_change(&state.read_ok(), &msg.args(), &user, &client) {
                     Ok(change) => change,
                     Err(number) => {
                         refuse_change(&mut stream, &number, &user)?;
                         continue 'session;
                     }
                 };
-                let branch_name = flag_value(&msg.args(), "-b").unwrap_or_default();
-                let positional = file_operands(&args, &["-b", "-c"]);
-                let (from_depot, to_depot, to) = if branch_name.is_empty() {
-                    let from = positional.first().cloned().unwrap_or_default();
-                    let to = positional.get(1).cloned().unwrap_or_default();
-                    (
-                        depot_for(&cwd, &from),
-                        depot_for(&cwd, &to),
-                        to,
-                    )
-                } else {
-                    let Some(target) = positional.first().cloned() else {
-                        send_message_line(
-                            &mut stream,
-                            "805379416",
-                            "Usage: integrate -b branch [file ...]",
-                            &[],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    };
-                    let view = {
-                        let st = state.write_ok();
-                        stored_get(&st.branches, &branch_name).map(|b| b.view.clone())
-                    };
-                    let Some(view) = view else {
-                        send_message_line(
-                            &mut stream,
-                            "822220069",
-                            "Branch '%branch%' unknown - use 'branch' command to create it.",
-                            &[("branch", &branch_name)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    };
-                    let to_depot = depot_for(&cwd, &target);
-                    let mut source = None;
-                    for line in view.lines() {
-                        let mut parts = line.split_whitespace();
-                        let (Some(src), Some(dst)) = (parts.next(), parts.next()) else {
-                            continue;
-                        };
-                        if let Some(mapped) = map_branch_path(src, dst, &to_depot) {
-                            source = Some(mapped);
-                            break;
-                        }
-                    }
-                    let Some(source) = source else {
-                        send_message_line(
-                            &mut stream,
-                            "822220069",
-                            "%path% - no such file(s).",
-                            &[("path", &to_depot)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    };
-                    (source, to_depot, target)
-                };
-                let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd)) };
-                if !in_view {
-                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
-                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &to), ("root", &root)])?;
-                    send_release(&mut stream)?;
-                    continue 'session;
-                }
-                let (allowed, branch_denied) = {
-                    let st = state.write_ok();
-                    let target = has_open_access(&st, &user, &to_depot);
-                    let source = has_read_access(&st, &user, &from_depot);
-                    let branch = msg.func() == Some("user-integrate")
-                        && right_denied(&st, &user, &from_depot, "branch");
-                    (target && source, branch)
-                };
-                if !allowed || branch_denied {
-                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                    send_release(&mut stream)?;
-                    continue 'session;
-                }
-                {
-                    let mut st = state.write_ok();
-                    ensure_history_for_write(&mut st, root, &from_depot);
-                    if !to_depot.is_empty() {
-                        ensure_history_for_write(&mut st, root, &to_depot);
-                    }
-                }
-                let source = {
-                    let st = state.write_ok();
-                    stored_get(&st.files, &from_depot).cloned()
-                };
-                match source {
-                    Some(source) => {
-                        let local = local_for(&cwd, &to);
-                        if !workspace_local_allowed(&state.read_ok(), &client, &local) {
-                            send_message_line(
-                                &mut stream,
-                                "839061543",
-                                "Path '%path%' is not under client's root.",
-                                &[("path", &to)],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
-                        let resolve_action = if msg.func() == Some("user-copy") {
-                            "integrate"
-                        } else {
-                            "branch"
-                        };
-                        // The target's type decides whether this open is
-                        // exclusive. A new target inherits the source type;
-                        // an existing target keeps its own type even when the
-                        // source is `+l`.
-                        let (target_type, target_head_rev) = {
-                            let st = state.read_ok();
-                            match st.files.get(&to_depot) {
-                                Some(rec) => (
-                                    Some(rec.head_type.clone())
-                                        .filter(|kind| !kind.is_empty()),
-                                    Some(rec.head_rev),
-                                ),
-                                None => (None, None),
-                            }
-                        };
-                        let effective_type =
-                            target_type.unwrap_or_else(|| source.head_type.clone());
-                        let exclusive = filetype_is_exclusive(&effective_type);
-                        let open_conflict = {
-                            let st = state.write_ok();
-                            exclusive_open_conflict(&st, &client, &to_depot)
-                        };
-                        if let Some((owner, other_client)) = open_conflict {
-                            send_message_line(
-                                &mut stream,
-                                "805379477",
-                                "%depotFile% - can't integrate exclusive file already opened",
-                                &[("depotFile", &to_depot)],
-                            )?;
-                            send_message_line(
-                                &mut stream,
-                                "805379478",
-                                "... %depotFile% - also opened by %user%@%client%",
-                                &[
-                                    ("depotFile", &to_depot),
-                                    ("user", &owner),
-                                    ("client", &other_client),
-                                ],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
-                        // Never send source bytes over a workspace file that
-                        // holds local work. Record the conflict instead.
-                        let conflict = {
-                            let mut st = state.write_ok();
-                            create_resolve_if_conflict(
-                                &mut st,
-                                &client,
-                                &local,
-                                &to_depot,
-                                &from_depot,
-                                resolve_action,
-                                allow_local_io,
-                            )
-                        };
-                        if conflict {
-                            let target_rev = {
-                                let st = state.write_ok();
-                                st.files
-                                    .get(&to_depot)
-                                    .map(|rec| rec.head_rev)
-                                    .unwrap_or(1)
-                            };
-                            let work_rev = format!("#{}", target_rev);
-                            send_message_line(
-                                &mut stream,
-                                "352327942",
-                                "%depotFile%%workRev% - must resolve %resolveType% from %fromFile%%fromRev%",
-                                &[
-                                    ("depotFile", &to_depot),
-                                    ("workRev", &work_rev),
-                                    ("resolveType", resolve_action),
-                                    ("fromFile", &from_depot),
-                                    ("fromRev", &format!("#{}", source.head_rev)),
-                                ],
-                            )?;
-                        } else {
-                            let binary = wire_binary_type(&source.head_type);
-                            if !binary && !wire_charset.is_utf8() {
-                                if let Err(error) = check_text_body_encodable(
-                                    wire_charset,
-                                    root,
-                                    &source.content,
-                                    &source.content_id,
-                                ) {
-                                    send_message_line(
-                                        &mut stream,
-                                        "822220069",
-                                        "%message%",
-                                        &[("message", &error)],
-                                    )?;
-                                    send_release(&mut stream)?;
-                                    continue 'session;
-                                }
-                            }
-                            let (size, digest) = stored_size_digest(
-                                &source.content,
-                                source.content_size,
-                                &source.content_digest,
-                            );
-                            let size = size.to_string();
-                            let mut of = Message::new();
-                            of.put("path", local.as_str())
-                                .put("perms", filetype_download_perms(&source.head_type))
-                                .put("fileType", source.head_type.as_str())
-                                .put("mtime", source.head_mod_time.to_string())
-                                .put("type", wire_file_type(&source.head_type))
-                                .put("serverSize", size.as_str())
-                                .put("fileSize", size.as_str())
-                                .put("digest", digest.as_str())
-                                .put("handle", "integ")
-                                .put("func", "client-OpenFile");
-                            prepare_open_for_wire(&mut of, wire_charset, &source.head_type);
-                            send(&mut stream, &of)?;
-                            send_content_file_chunks_wire(
-                                &mut stream,
-                                "integ",
-                                root,
-                                &source.content,
-                                &source.content_id,
-                                wire_charset,
-                                binary,
-                            )?;
-                            let mut cf = Message::new();
-                            cf.put("data", "")
-                                .put("commit", "")
-                                .put("handle", "integ")
-                                .put("func", "client-CloseFile");
-                            send(&mut stream, &cf)?;
-                            let token = new_token();
-                            let integrec = make_integ_rec(&to_depot, &from_depot);
-                            let mut ack = Message::new();
-                            ack.put("func2", token.as_str())
-                                .put("handle", "integ")
-                                .put("integRec", integrec)
-                                .put("confirm", "dm-IntegFile")
-                                .put("decline", "dm-IntegFileFailed")
-                                .put("func", "client-Ack");
-                            send(&mut stream, &ack)?;
-                            let work_rev = format!("#{}", target_head_rev.unwrap_or(1));
-                            let from_rev = format!("#{}", source.head_rev);
-                            send_message_line(
-                                &mut stream,
-                                "352327942",
-                                "%depotFile%%workRev% - %action%/%'sync'% from %fromFile%%fromRev%",
-                                &[
-                                    ("depotFile", &to_depot),
-                                    ("workRev", &work_rev),
-                                    ("action", "branch"),
-                                    ("fromFile", &from_depot),
-                                    ("fromRev", &from_rev),
-                                ],
-                            )?;
-                        }
-                        {
-                            let mut st = state.write_ok();
-                            st.opened.insert(
-                                open_key(&client, &local),
-                                OpenedFile {
-                                    moved: String::new(),
-                                    epoch: server_epoch(root),
-                                    depot_file: to_depot.clone(),
-                                    action: "branch".to_string(),
-                                    local_file: local.clone(),
-                                    change: change.unwrap_or(0),
-                                    locked: exclusive,
-                                    client: client.clone(),
-                                    file_type: effective_type.clone(),
-                                },
-                            );
-                        }
-                        fseq += 1;
-                        let mut fl = Message::new();
-                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
-                        send(&mut stream, &fl)?;
-                        if conflict {
-                            // No client file transfer was requested, so finish
-                            // the command here instead of waiting for dm-IntegFile.
-                            send_release(&mut stream)?;
-                        }
-                    }
-                    None => {
-                        send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &from_depot)])?;
-                        send_release(&mut stream)?;
-                    }
-                }
+                integrating = integrate::start(
+                    &mut stream, state, root, &user, &client, &cwd, &msg, change, wire_charset, &mut fseq,
+                )?;
             }
 
-            "dm-IntegFile" => {
-                send_release(&mut stream)?;
-            }
-
-            "dm-IntegFileFailed" => {
-                send_release(&mut stream)?;
+            "dm-IntegFile" | "dm-IntegFileFailed" => {
+                integrating.answered(state, msg.func() == Some("dm-IntegFile"));
+                integrating.proceed(&mut stream, state, root, wire_charset, &mut fseq)?;
             }
 
             "dm-UnshelveFile" | "dm-UnshelveFileFailed" => {
@@ -24459,7 +24153,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .collect();
                 let target_stream = flag_value(&msg.args(), "-S").unwrap_or_default();
                 let parent_arg = flag_value(&msg.args(), "-P").unwrap_or_default();
-                let branch_name = flag_value(&msg.args(), "-b").unwrap_or_default();
                 let reverse = args.iter().any(|a| a == "-r");
                 let preview = args.iter().any(|a| a == "-n");
                 let force = args.iter().any(|a| a == "-f");
@@ -24467,21 +24160,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let max = flag_value(&msg.args(), "-m")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(usize::MAX);
-                let positional: Vec<String> = {
-                    let mut out = Vec::new();
-                    let mut i = 0;
-                    while i < args.len() {
-                        if ["-S", "-P", "-b", "-d", "-m", "-s", "-t"].contains(&args[i].as_str()) {
-                            i += 2;
-                            continue;
-                        }
-                        if !args[i].starts_with('-') {
-                            out.push(args[i].clone());
-                        }
-                        i += 1;
-                    }
-                    out
-                };
                 let (mut src_root, mut dst_root) = (String::new(), String::new());
                 if !target_stream.is_empty() {
                     let parent = {
@@ -24518,67 +24196,51 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         src_root = target_stream.clone();
                         dst_root = parent;
                     }
-                } else if !branch_name.is_empty() {
-                    let spec = {
-                        let st = state.write_ok();
-                        stored_get(&st.branches, &branch_name).cloned()
-                    };
-                    let Some(spec) = spec else {
-                        send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Branch"), ("name", &branch_name), ("command", "branch")])?;
+                }
+                let request = match target_stream.is_empty() {
+                    false => Ok(integrate::Request::tree(&src_root, &dst_root)),
+                    true => integrate::request(&state.read_ok(), &cwd, &msg.args(), &[integrate::VALUE_FLAGS, &["-d"]].concat()),
+                };
+                let request = match request {
+                    Ok(request) => request,
+                    Err((code, text)) => {
+                        send_message_line(&mut stream, code, "%message%", &[("message", &text)])?;
                         send_release(&mut stream)?;
                         continue;
-                    };
-                    if let Some(line) = spec.view.lines().next() {
-                        let mut parts = line.split_whitespace();
-                        let a = parts.next().unwrap_or("");
-                        let b = parts.next().unwrap_or("");
-                        src_root = a.trim_end_matches("...").trim_end_matches('/').to_string();
-                        dst_root = b.trim_end_matches("...").trim_end_matches('/').to_string();
                     }
-                } else if positional.len() >= 2 {
-                    let (from, _) = split_rev(&positional[0]);
-                    let (to, _) = split_rev(&positional[1]);
-                    src_root = from.trim_end_matches("...").trim_end_matches('/').to_string();
-                    dst_root = to.trim_end_matches("...").trim_end_matches('/').to_string();
-                }
-                if src_root.is_empty() || dst_root.is_empty() {
-                    send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
-                let src_prefix = format!("{}/", src_root);
-                let dst_prefix = format!("{}/", dst_root);
-                let files = {
-                    let st = state.read_ok();
-                    files_metadata(&st)
                 };
+                let pairs = request.pairs(&state.read_ok());
+                hydrate_histories(state, root, &pairs.iter().map(|(from, _)| from.clone()).collect::<Vec<_>>());
                 let mut plan: Vec<(String, String, ContentSnapshot, String)> = Vec::new();
-                for (depot, rec) in &files {
-                    let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
-                    if deletes_file(&rec.head_action) && !force {
-                        continue;
-                    }
-                    plan.push((
-                        depot.clone(),
-                        format!("{}{}", dst_prefix, rel),
-                        ContentSnapshot::from_parts(
-                            rec.content.clone(),
-                            rec.content_id.clone(),
-                            rec.content_size,
-                            rec.content_digest.clone(),
-                        ),
-                        rec.head_type.clone(),
-                    ));
-                    if plan.len() >= max {
-                        break;
+                let mut spans: Vec<(u32, u32)> = Vec::new();
+                {
+                    let st = state.read_ok();
+                    for (from, to) in pairs {
+                        let rec = &st.files[&from];
+                        let deleted = force.then_some((rec.head_rev, rec.head_rev));
+                        let Some((start, end)) = integrate::whole_span(&st, &from, request.limits).or(deleted) else {
+                            continue;
+                        };
+                        let Some(body) = content_ref_at_revision(rec, end) else { continue };
+                        let digest = content_digest_at_revision(rec, end).unwrap_or_default().to_string();
+                        let (content, id) = (body.content.to_vec(), body.content_id.to_string());
+                        let body = ContentSnapshot::from_parts(content, id, body.content_size, digest);
+                        plan.push((from, to, body, rec.head_type.clone()));
+                        spans.push((start, end));
+                        if plan.len() >= max {
+                            break;
+                        }
                     }
                 }
                 if plan.is_empty() {
-                    send_message_line(&mut stream, "805575335", "No files to populate.", &[])?;
+                    let (code, text) = match is_foreign(&prog) {
+                        true => ("554768759", "[%argc% - no|No] such file(s)."),
+                        false => ("805575335", "No files to populate."),
+                    };
+                    send_message_line(&mut stream, code, text, &[("argc", &request.name)])?;
                     send_release(&mut stream)?;
                     continue;
                 }
-                plan.sort_by(|a, b| a.0.cmp(&b.0));
                 let conflict = {
                     let st = state.read_ok();
                     plan.iter().any(|(_, to, _, _)| stored_key(&st.files, to).is_some())
@@ -24655,6 +24317,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     history_lazy: false,
                                 },
                             );
+                        }
+                        for ((from, to, _, _), (start, end)) in plan.iter().zip(&spans) {
+                            let took = integrate::Credit {
+                                how: "branch".to_string(),
+                                file: from.clone(),
+                                file_start: *start,
+                                file_end: *end,
+                                ..Default::default()
+                            };
+                            integrate::record(&mut st, to, 1, took);
                         }
                         st.changes.insert(
                             n,
@@ -24767,6 +24439,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let mut st = state.write_ok();
                     for (depot, _) in &victims {
                         st.files.remove(depot);
+                        integrate::forget(&mut st, depot, None);
                     }
                 } else if count > 0 {
                     send_message_line(&mut stream, "536878134", "This was report mode.  Use %'-y'% to remove files.", &[])?;
@@ -25034,20 +24707,39 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     for rec in records {
                         // `p4 resolved` prints the local path, action and the
                         // accepted source revision.
-                        let mut line = format_resolved_line(&rec);
-                        if is_foreign(&prog) {
+                        let mut lines = vec![format_resolved_line(&rec)];
+                        if rec.source_start > 0 || !rec.earlier.is_empty() {
+                            let mut took = rec.credits();
+                            took.sort_by(|a, b| (&a.file, a.file_start).cmp(&(&b.file, b.file_start)));
+                            let own = lines.pop().filter(|_| rec.source_start == 0);
+                            lines = took
+                                .iter()
+                                .map(|took| {
+                                    let range = integrate::span(took.file_start, took.file_end);
+                                    format!("{} - {} {}{range}", rec.local, took.text(), took.file)
+                                })
+                                .chain(own)
+                                .collect();
+                            if !rec.kind.is_empty() {
+                                let range = integrate::span(rec.source_start, rec.source_rev);
+                                lines.push(format!("{} - resolved {} from {}{range}", rec.local, rec.kind, rec.source_depot));
+                            }
+                        } else if is_foreign(&prog) {
+                            let line = &mut lines[0];
                             line.truncate(line.rfind('#').unwrap_or(line.len()));
-                            line += &resolve_range(&state.read_ok(), &rec);
+                            line.push_str(&resolve_range(&state.read_ok(), &rec));
                         }
-                        send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                        for line in lines {
+                            send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                        }
                     }
                 }
                 send_release(&mut stream)?;
             }
 
             "user-integrated" => {
-                let arg = last_nonflag_arg(&msg).unwrap_or_default();
-                send_message_line(&mut stream, "554768761", "[%argc% - no|No] file(s) integrated.", &[("argc", &arg)])?;
+                ensure_snapshot_files(state, root);
+                integrate::integrated(&mut stream, state, &user, &cwd, &msg)?;
                 send_release(&mut stream)?;
             }
 
@@ -25357,22 +25049,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-interchanges" => {
-                let args = msg.args();
-                let branch = flag_value(&args, "-b").unwrap_or_default();
-                if !branch.is_empty() {
-                    let known = {
-                        let st = state.read_ok();
-                        stored_key(&st.branches, &branch).is_some()
-                    };
-                    if !known {
-                        send_message_line(
-                            &mut stream,
-                            "855775267",
-                            "%type% '%name%' unknown - use '%command%' command to create it.",
-                            &[("type", "Branch"), ("name", &branch), ("command", "branch")],
-                        )?;
-                    }
-                }
+                ensure_snapshot_files(state, root);
+                integrate::interchanges(&mut stream, state, root, &user, &cwd, &msg)?;
                 send_release(&mut stream)?;
             }
 
@@ -25757,6 +25435,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 file_type: file.head_type.clone(),
                                 moved: String::new(),
                             });
+                            integrate::forget(&mut st, depot, Some(rv.rev));
                             let prev = file.revisions.iter().filter(|r| r.rev < rv.rev).max_by_key(|r| r.rev).cloned();
                             match prev {
                                 Some(p) => {
@@ -29788,12 +29467,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         } else {
                             rec.source_depot.clone()
                         };
-                        let line = format!(
-                            "{} - must resolve {}#{}",
-                            resolve_client_path(&rec),
-                            source,
-                            rec.source_rev.max(1)
-                        );
+                        let range = match rec.source_start {
+                            0 => format!("#{}", rec.source_rev.max(1)),
+                            first => integrate::span(first, rec.source_rev),
+                        };
+                        let line = format!("{} - must resolve {source}{range}", resolve_client_path(&rec));
                         // Informational line on stdout, matching the reference;
                         // the summaries below are errors.
                         send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
@@ -30627,8 +30305,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 );
                             }
                             st.opened.remove(&open_key(&client, local));
-                            st.resolves.remove(&resolve_key(&client, depot));
+                            let merge = st.resolves.remove(&resolve_key(&client, depot));
                             let head_rev = st.files.get(depot).map(|r| r.head_rev).unwrap_or(1);
+                            for took in merge.iter().flat_map(ResolveRecord::credits) {
+                                integrate::record(&mut st, depot, head_rev, took);
+                            }
                             let hk = have_key(&client, depot);
                             // A copy out of reach keeps its row; a sync there removes it.
                             let kept = deleted.get(local).and_then(|c| c.as_deref()) == Some("unreadable");
@@ -32348,17 +32029,6 @@ fn content_streams_from_blob(content: &[u8], content_id: &str) -> bool {
     content.is_empty() && !content_id.is_empty()
 }
 
-/// Does an in-memory workspace body match a record that may be lazy?
-fn bytes_match_content(data: &[u8], content: &[u8], digest: &str) -> bool {
-    if !content.is_empty() {
-        data == content
-    } else if !digest.is_empty() {
-        md5_hex(data) == digest
-    } else {
-        data.is_empty()
-    }
-}
-
 /// Compare a workspace file to a possibly-lazy depot body without loading the
 /// depot body when only its digest is available.
 fn local_matches_content(path: &std::path::Path, content: &[u8], digest: &str) -> bool {
@@ -32406,46 +32076,6 @@ fn load_text_content(
     }
 }
 
-/// Whether integrating into `target_depot` would clobber local work.
-///
-/// This is true when the target file exists and the workspace copy differs
-/// from the target head, or when the file is open for edit and its local
-/// content has diverged (including a missing workspace file).
-fn target_blocks_integrate(
-    st: &State,
-    client: &str,
-    local: &str,
-    target_depot: &str,
-    allow_local_io: bool,
-) -> bool {
-    let Some(target) = stored_get(&st.files, target_depot) else {
-        return false;
-    };
-    if !allow_local_io {
-        // A remote workspace cannot be inspected; require an explicit resolve
-        // rather than risk clobbering local edits.
-        return true;
-    }
-    let local_data = std::fs::read(local).ok();
-    let differs = match local_data.as_deref() {
-        Some(data) => !bytes_match_content(data, &target.content, &target.content_digest),
-        None => false,
-    };
-    if differs {
-        return true;
-    }
-    st.opened
-        .get(&open_key(client, local))
-        .map(|opened| {
-            opened.action == "edit"
-                && local_data
-                    .as_deref()
-                    .map(|data| !bytes_match_content(data, &target.content, &target.content_digest))
-                    .unwrap_or(true)
-        })
-        .unwrap_or(false)
-}
-
 /// Insert or refresh an unresolved conflict record.
 ///
 /// Returns `true` when a new record was created. Repeated integrate calls update
@@ -32463,8 +32093,16 @@ fn upsert_resolve(st: &mut State, rec: ResolveRecord) -> bool {
         existing.target_rev = rec.target_rev;
         existing.base_rev = rec.base_rev;
         existing.note = rec.note;
-        existing.resolved = false;
-        existing.accepted.clear();
+        // What was decided before stays part of the open file.
+        if existing.resolved {
+            existing.earlier = existing.credits();
+        }
+        existing.source_start = rec.source_start;
+        existing.base_depot = rec.base_depot;
+        existing.kind = rec.kind;
+        existing.lacked |= rec.lacked;
+        existing.resolved = rec.resolved;
+        existing.accepted = rec.accepted;
         if existing.created == 0 {
             existing.created = rec.created;
         }
@@ -32532,80 +32170,12 @@ fn sync_keeps_opened_file(
                 pending_sources,
                 target_rev: base_rev,
                 base_rev,
-                resolved: false,
-                accepted: String::new(),
                 created: unix_now(),
                 note: "file is open; sync left the workspace copy unchanged".to_string(),
+                ..Default::default()
             },
         );
     }
-    true
-}
-
-/// Record a conflict for `target_depot` using the current source/target heads.
-fn record_resolve_conflict(
-    st: &mut State,
-    client: &str,
-    local: &str,
-    target_depot: &str,
-    source_depot: &str,
-    action: &str,
-    note: &str,
-) -> bool {
-    let source_rev = st
-        .files
-        .get(source_depot)
-        .map(|rec| rec.head_rev)
-        .unwrap_or(0);
-    let target_rev = st
-        .files
-        .get(target_depot)
-        .map(|rec| rec.head_rev)
-        .unwrap_or(0);
-    upsert_resolve(
-        st,
-        ResolveRecord {
-            depot: target_depot.to_string(),
-            client: client.to_string(),
-            local: local.to_string(),
-            action: action.to_string(),
-            source_depot: source_depot.to_string(),
-            source_rev,
-            pending_sources: Vec::new(),
-            target_rev,
-            // Without a stored base revision the target head is the closest
-            // available base reference for the text three-way workflow.
-            base_rev: target_rev,
-            resolved: false,
-            accepted: String::new(),
-            created: unix_now(),
-            note: note.to_string(),
-        },
-    )
-}
-
-/// Detect a conflict and persist the resolve record in one step.
-fn create_resolve_if_conflict(
-    st: &mut State,
-    client: &str,
-    local: &str,
-    target_depot: &str,
-    source_depot: &str,
-    action: &str,
-    allow_local_io: bool,
-) -> bool {
-    if !target_blocks_integrate(st, client, local, target_depot, allow_local_io) {
-        return false;
-    }
-    record_resolve_conflict(
-        st,
-        client,
-        local,
-        target_depot,
-        source_depot,
-        action,
-        "workspace target differs from depot head",
-    );
     true
 }
 
@@ -32631,7 +32201,7 @@ fn resolve_records_for(
         .resolves
         .values()
         .filter(|rec| rec.client == client)
-        .filter(|rec| resolved.map(|want| rec.resolved == want).unwrap_or(true))
+        .filter(|rec| resolved.map_or(!rec.settled(), |want| rec.resolved == want))
         .filter(|rec| resolve_record_matches(rec, patterns, cwd))
         .cloned()
         .collect();
@@ -32719,6 +32289,9 @@ fn resolve_action(accepted: &str) -> &'static str {
         "target" => "ignored",
         "merged" => "merge from",
         "edit" => "edit from",
+        "branch" => "branch from",
+        "copy" => "copy from",
+        "delete" => "delete from",
         _ => "resolved from",
     }
 }
@@ -32858,8 +32431,8 @@ fn outdated_for_submit(
             }
             let head = stored_get(&st.files, depot)?;
             let had = st.have_rev.get(&have_key(client, depot)).copied();
-            let adds = matches!(file.action.as_str(), "add" | "move/add");
-            let changes = matches!(file.action.as_str(), "edit" | "delete" | "move/delete");
+            let adds = matches!(file.action.as_str(), "add" | "branch" | "move/add");
+            let changes = matches!(file.action.as_str(), "edit" | "integrate" | "delete" | "move/delete");
             let old = match had {
                 Some(had) => (adds || changes) && had < head.head_rev,
                 None => adds,
@@ -32874,6 +32447,15 @@ fn outdated_for_submit(
 /// was never submitted leaves nothing behind.
 fn open_move(st: &mut State, from: &str, mut target: OpenedFile, own_change: bool) {
     if let Some(mut source) = st.opened.remove(from) {
+        // What it took from elsewhere goes with the text.
+        let old = resolve_key(&source.client, &source.depot_file);
+        if st.resolves.get(&old).is_some_and(|merge| merge.resolved && merge.source_start > 0) {
+            if let Some(mut merge) = st.resolves.remove(&old) {
+                merge.depot = target.depot_file.clone();
+                merge.local = target.local_file.clone();
+                st.resolves.insert(resolve_key(&merge.client, &merge.depot), merge);
+            }
+        }
         if !own_change {
             target.change = source.change;
         }
@@ -33405,7 +32987,10 @@ fn resolve_base_at<'a>(
         .files
         .get(&rec.depot)
         .ok_or_else(|| format!("{} - target file is no longer available.", rec.depot))?;
-    let (file, rev) = if rec.source_depot == rec.depot {
+    let (file, rev) = if !rec.base_depot.is_empty() {
+        let file = st.files.get(&rec.base_depot);
+        (file.ok_or_else(|| format!("{} - base file is no longer available.", rec.base_depot))?, rec.base_rev)
+    } else if rec.source_depot == rec.depot {
         let rev = if rec.base_rev == 0 { target.head_rev } else { rec.base_rev };
         (target, rev)
     } else {
@@ -34060,6 +33645,11 @@ fn settle_resolve(st: &mut State, mut record: ResolveRecord, accepted: &str) -> 
         // One decision clears the whole skipped-revision history.
         record.pending_sources.clear();
     }
+    if accepted == "source" && !record.kind.is_empty() {
+        if let Some(open) = st.opened.get_mut(&open_key(&record.client, &record.local)) {
+            open.action = record.kind.clone();
+        }
+    }
     let key = resolve_key(&record.client, &record.depot);
     if let Some(slot) = st.resolves.get_mut(&key) {
         *slot = record.clone();
@@ -34200,12 +33790,198 @@ fn settle_unchanged(
     Ok(settle_resolve(st, rec.clone(), accepted))
 }
 
+fn resolve_base_name(st: &State, rec: &ResolveRecord) -> Option<String> {
+    let (_, rev) = resolve_base_at(st, rec).ok()??;
+    let file = if rec.base_depot.is_empty() { &rec.source_depot } else { &rec.base_depot };
+    Some(format!("{file}#{rev}"))
+}
+
 /// `#4`, or `#2,#4` when several revisions come in at once.
 fn resolve_range(st: &State, rec: &ResolveRecord) -> String {
     let last = rec.source_rev.max(1);
+    if rec.source_start > 0 {
+        return integrate::span(rec.source_start, last);
+    }
     match resolve_base_at(st, rec) {
         Ok(Some((_, base))) if base + 1 < last => format!("#{},#{last}", base + 1),
         _ => format!("#{last}"),
+    }
+}
+
+/// One of the texts a client shows when it asks its user itself.
+fn prompt_text(code: u32, text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for number in [1, 0, 1, code, text.len() as u32] {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+    for part in ["errorMarshall2WalkOffset", "0"] {
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
+const ACTION_HELP: &str = "%resolveType%\n\n    at  do what was done to their file\n    ay  leave your file as it is\n    s   decide later\n    h   show this text\n";
+
+/// Settles whether a file goes, or comes back, along with its source. The user
+/// is asked when `choice` is none.
+#[allow(clippy::too_many_arguments)]
+fn resolve_action_by_client(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &RwLock<State>,
+    root: &str,
+    client: &str,
+    rec: &ResolveRecord,
+    choice: Option<ResolveChoice>,
+    charset: Charset,
+    fseq: u32,
+) -> std::io::Result<()> {
+    let range = integrate::span(rec.source_start, rec.source_rev);
+    send_message_line(
+        stream,
+        "369105486",
+        "%localPath% - resolving %resolveType% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%]",
+        &[
+            ("localPath", &rec.local),
+            ("resolveType", &rec.kind),
+            ("fromFile", &rec.source_depot),
+            ("fromRev", &range),
+            ("baseFile", ""),
+            ("baseRev", ""),
+        ],
+    )?;
+    // Nothing is lost when neither the depot nor the user changed the file.
+    let safe = {
+        let st = state.read_ok();
+        let open = st.opened.get(&open_key(client, &rec.local));
+        rec.kind == "delete" && open.is_some_and(|open| open.action == "integrate") && integrate::target_is_base(&st, rec)
+    };
+    let mut accepted = match choice {
+        Some(ResolveChoice::Source) => "source",
+        Some(ResolveChoice::Target) => "target",
+        Some(_) if safe => "source",
+        Some(_) => "",
+        None => {
+            let theirs = if rec.kind == "delete" { "delete" } else { "branch" };
+            let title = if rec.kind == "delete" { "Delete resolve" } else { "Branch resolve" };
+            let mut ask = Message::new();
+            for (name, code, text) in [
+                ("rOptAuto", 0x10001de6, "a"),
+                ("rOptHelp", 0x10001de7, "?"),
+                ("rOptMerge", 0x10001de8, "am"),
+                ("rOptSkip", 0x10001de9, "s"),
+                ("rOptTheirs", 0x10001dea, "at"),
+                ("rOptYours", 0x10001deb, "ay"),
+                ("rPromptMerge", 0x11001dec, "am: %resolveAction%"),
+                ("rPromptTheirs", 0x11001ded, "at: %resolveAction%"),
+                ("rPromptYours", 0x11001def, "ay: %resolveAction%"),
+                ("rPromptType", 0x11001dee, "%resolveType%:"),
+                ("rUserError", 0x11001df0, "'%option%' is not an option."),
+                ("rUserHelp", 0x11002816, ACTION_HELP),
+                ("rActionType", 0x10001a55, title),
+                ("rActionTheirs", 0x10001a56, theirs),
+                ("rActionYours", 0x10001a57, "ignore"),
+                ("rUserPrompt", 0x11001e05, "Accept(at/ay) Skip(s) Help(?) %option%: "),
+            ] {
+                ask.put(name, prompt_text(code, text));
+            }
+            ask.put("rAutoResult", if safe { "rOptTheirs" } else { "rOptSkip" })
+                .put("quiet", "0")
+                .put("confirm", "dm-ResolvedFile")
+                .put("decline", "dm-ResolvedFailed")
+                .put("func2", new_token())
+                .put("func", "client-ActionResolve");
+            send(stream, &ask)?;
+            let reply = resolve_answer(stream, deferred, fseq)?;
+            match reply.as_ref().and_then(|reply| reply.get_str("rUserResult")) {
+                Some("rOptTheirs") => "source",
+                Some("rOptYours") => "target",
+                _ => "",
+            }
+        }
+    };
+    let path = resolve_client_path(rec);
+    if accepted == "source" {
+        if rec.kind == "delete" {
+            let mut delete = Message::new();
+            delete
+                .put("path", rec.local.as_str())
+                .put("handle", "resolve")
+                .put("rmdir", "false")
+                .put("type", "000")
+                .put("func", "client-DeleteFile");
+            send(stream, &delete)?;
+        } else {
+            let content = resolve_stream_content(&state.read_ok(), client, rec);
+            let Some((local, content, content_id, size, digest, kind)) = content else {
+                let text = "%depotFile% - source revision is no longer available.";
+                return send_message_line(stream, "839061543", text, &[("depotFile", &rec.depot)]);
+            };
+            let mut open = Message::new();
+            open.put("path", local.as_str())
+                .put("perms", filetype_download_perms(&kind))
+                .put("fileType", kind.as_str())
+                .put("type", wire_file_type(&kind))
+                .put("serverSize", size.to_string())
+                .put("fileSize", size.to_string())
+                .put("digest", digest)
+                .put("noclobber", "true")
+                .put("handle", "resolve")
+                .put("func", "client-OpenFile");
+            prepare_open_for_wire(&mut open, charset, &kind);
+            send(stream, &open)?;
+            let binary = wire_binary_type(&kind);
+            send_content_file_chunks_wire(stream, "resolve", root, &content, &content_id, charset, binary)?;
+            let mut close = Message::new();
+            close.put("data", "").put("commit", "").put("handle", "resolve").put("func", "client-CloseFile");
+            send(stream, &close)?;
+        }
+        let mut ack = Message::new();
+        ack.put("func2", new_token())
+            .put("handle", "resolve")
+            .put("confirm", "dm-ResolvedFile")
+            .put("decline", "dm-ResolvedFailed")
+            .put("func", "client-Ack");
+        send(stream, &ack)?;
+        if resolve_answer(stream, deferred, fseq)?.is_none() {
+            accepted = "";
+        }
+    }
+    if accepted.is_empty() {
+        return send_message_line(stream, "285219970", "%toFile% - resolve skipped.", &[("toFile", &path)]);
+    }
+    if let Err(message) = settle_unchanged(&mut state.write_ok(), client, rec, accepted) {
+        return send_message_line(stream, "839061543", "%line%", &[("line", &message)]);
+    }
+    let how = if accepted == "source" { resolve_action(&rec.kind) } else { "ignored" };
+    let args = [("toFile", path.as_str()), ("how", how), ("fromFile", &rec.source_depot)];
+    send_message_line(stream, "318774401", "%toFile% - %how% %fromFile%", &args)
+}
+
+/// Waits for the client's `dm-ResolvedFile`; none when it could not do it.
+fn resolve_answer(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    fseq: u32,
+) -> std::io::Result<Option<Message>> {
+    let mark = fseq.to_string();
+    let mut flush = Message::new();
+    flush.put("himark", "0").put("fseq", mark.as_str()).put("func", "flush1");
+    send(stream, &flush)?;
+    let mut answer = None;
+    loop {
+        let Some(msg) = decode(stream)? else {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        };
+        match msg.func() {
+            Some("dm-ResolvedFile") => answer = Some(msg),
+            Some("dm-ResolvedFailed") => {}
+            Some("flush2") if msg.get_str("fseq") == Some(&mark) => return Ok(answer),
+            _ => deferred.insert(0, msg),
+        }
     }
 }
 
@@ -34230,10 +34006,7 @@ fn resolve_by_client(
             return Ok(Err(format!("{} - resolve path is outside the client workspace.", rec.depot)));
         }
         let file = st.files.get(&rec.depot).or_else(|| st.files.get(&rec.source_depot));
-        let base_name = match resolve_base_at(&st, rec) {
-            Ok(Some((_, rev))) => format!("{}#{rev}", rec.source_depot),
-            _ => format!("{}#none", rec.source_depot),
-        };
+        let base_name = resolve_base_name(&st, rec).unwrap_or_else(|| format!("{}#none", rec.source_depot));
         (
             file.map(|file| file.head_type.clone()).unwrap_or_default(),
             resolve_is_binary(&st, rec),
@@ -34248,7 +34021,14 @@ fn resolve_by_client(
         &format!("%localPath% - {} %fromFile%%fromRev%", code.1),
         &[("localPath", &rec.local), ("fromFile", &rec.source_depot), ("fromRev", &range)],
     )?;
-    let perms = if filetype_parts(&kind).1.contains('x') { "rwx" } else { "rw" };
+    // Only a file opened for edit is the user's to change.
+    let taken_over = state.read_ok().opened.get(&open_key(client, &rec.local)).is_some_and(|open| open.action == "integrate");
+    let perms = match (taken_over, filetype_parts(&kind).1.contains('x')) {
+        (true, false) => "ro",
+        (true, true) => "rox",
+        (false, false) => "rw",
+        (false, true) => "rwx",
+    };
     let mut last = Message::new();
     if taken {
         let source = matches!(choice, Some(ResolveChoice::Source));
@@ -34803,17 +34583,6 @@ fn make_depot_rec(depot: &str) -> Vec<u8> {
     v.extend_from_slice(depot.as_bytes());
     v.push(0);
     v.extend_from_slice(&[0u8; 64]);
-    v
-}
-
-/// A minimal "integ record" for a branch/sync operation.
-fn make_integ_rec(to: &str, from: &str) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.extend_from_slice(to.as_bytes());
-    v.push(0);
-    v.extend_from_slice(from.as_bytes());
-    v.push(0);
-    v.extend_from_slice(&[0u8; 16]);
     v
 }
 
@@ -39119,6 +38888,19 @@ fn send_filelog(
                     ("description", &cdesc),
                 ],
             )?;
+            let mut credits: Vec<integrate::Credit> = {
+                let st = state.read_ok();
+                let all = st.credits.get(&depot).into_iter().flatten();
+                let shown = all.filter(|credit| credit.end == rev.rev && has_list_access(&st, user, &credit.file));
+                shown.cloned().collect()
+            };
+            credits.sort_by(|a, b| (&a.file, a.file_end).cmp(&(&b.file, b.file_end)));
+            for credit in credits {
+                let range = integrate::span(credit.file_start, credit.file_end);
+                let args = [("how", credit.text()), ("fromFile", credit.file), ("fromRev", range)];
+                let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
+                send_message_line(stream, "318904554", "%how% %fromFile%%fromRev%", &args)?;
+            }
         }
     }
     Ok(())
@@ -40219,25 +40001,6 @@ fn parse_move_args(args: &[&[u8]]) -> Option<MoveRequest> {
 }
 
 /// Convert a command file argument (client or depot path) to a depot path.
-/// Map a target path through one branch view line (`source target`).
-fn map_branch_path(source: &str, target: &str, path: &str) -> Option<String> {
-    let (src, dst) = (source.trim(), target.trim());
-    if let Some(dst_prefix) = dst.strip_suffix("...") {
-        let dst_prefix = dst_prefix.trim_end_matches('/');
-        if let Some(rest) = path.strip_prefix(dst_prefix) {
-            if rest.is_empty() || rest.starts_with('/') {
-                let src_prefix = src.trim_end_matches("...").trim_end_matches('/');
-                return Some(format!("{src_prefix}{rest}"));
-            }
-        }
-        return None;
-    }
-    if dst == path {
-        return Some(src.to_string());
-    }
-    None
-}
-
 fn depot_for(cwd: &str, arg: &str) -> String {
     if let Some(mapped) = VIEW_CTX.with(|v| v.borrow().local_to_depot(arg, cwd)) {
         return mapped;
@@ -41874,11 +41637,12 @@ mod lock_enforcement_tests {
         let mut integrate = message("user-integrate", "bob", "ws2", &fixture.ws2);
         integrate.put("", "//depot/src.txt").put("", "//depot/new.txt");
 
-        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+        let taken = message("dm-IntegFile", "bob", "ws2", &fixture.ws2);
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate, taken]);
 
         let text = frame_text(&frames);
         assert!(text.contains("//depot/new.txt#1 - branch/"), "{text}");
-        assert!(text.contains("from //depot/src.txt#5"), "{text}");
+        assert!(text.contains("from //depot/src.txt#1,#5"), "{text}");
         let st = fixture.state.read_ok();
         assert!(st
             .opened
@@ -41893,7 +41657,8 @@ mod lock_enforcement_tests {
         let mut integrate = message("user-integrate", "bob", "ws2", &fixture.ws2);
         integrate.put("", "//depot/src.txt").put("", "//depot/dst.bin");
 
-        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+        let taken = message("dm-IntegFile", "bob", "ws2", &fixture.ws2);
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate, taken]);
 
         assert!(!saw(&frames, "can't integrate exclusive"));
         let st = fixture.state.read_ok();
@@ -41916,7 +41681,8 @@ mod lock_enforcement_tests {
         let mut integrate = message("user-integrate", "alice", "ws1", &fixture.ws1);
         integrate.put("", "//depot/a.bin").put("", "//depot/copy.bin");
 
-        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+        let taken = message("dm-IntegFile", "alice", "ws1", &fixture.ws1);
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate, taken]);
 
         assert!(!saw(&frames, "can't integrate exclusive"));
         let st = fixture.state.read_ok();
@@ -41933,7 +41699,8 @@ mod lock_enforcement_tests {
         let mut merge = message("user-merge", "bob", "ws2", &fixture.ws2);
         merge.put("", "//depot/src.txt").put("", "//depot/dst.bin");
 
-        let frames = run(&fixture.root_s, &fixture.state, &[merge]);
+        let taken = message("dm-IntegFile", "bob", "ws2", &fixture.ws2);
+        let frames = run(&fixture.root_s, &fixture.state, &[merge, taken]);
 
         assert!(!saw(&frames, "can't merge exclusive"));
         let st = fixture.state.read_ok();
@@ -44444,7 +44211,8 @@ mod stream_creation_tests {
             ("edit", "user-delete", "edit", true),
             ("delete", "user-delete", "delete", false),
             ("add", "user-edit", "add", false),
-            ("branch", "user-edit", "branch", false),
+            ("branch", "user-edit", "add", false),
+            ("integrate", "user-edit", "edit", false),
             ("move/add", "user-edit", "move/add", false),
             ("move/delete", "user-edit", "move/delete", true),
             ("add", "user-delete", "add", true),
@@ -44726,7 +44494,8 @@ mod stream_creation_tests {
             st.changes.insert(number, rec);
         }
         let open = |func: &str, args: &[&str]| {
-            let frames = run(&root, &state, &[cwd_args(func, &ws, args)]);
+            let taken = cwd_args("dm-IntegFile", &ws, &[]);
+            let frames = run(&root, &state, &[cwd_args(func, &ws, args), taken]);
             let mut now: Vec<(String, u32)> = Vec::new();
             for open in state.read_ok().opened.values() {
                 now.push((open.depot_file.clone(), open.change));
@@ -49714,6 +49483,22 @@ mod resolve_tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// A record as older servers kept it: the base is not known.
+    fn conflict(st: &mut State, local: &str) -> bool {
+        let rec = ResolveRecord {
+            depot: "//depot/target.txt".to_string(),
+            client: "ws1".to_string(),
+            local: local.to_string(),
+            action: "branch".to_string(),
+            source_depot: "//depot/source.txt".to_string(),
+            source_rev: st.files["//depot/source.txt"].head_rev,
+            target_rev: st.files["//depot/target.txt"].head_rev,
+            base_rev: st.files["//depot/target.txt"].head_rev,
+            ..Default::default()
+        };
+        upsert_resolve(st, rec)
+    }
+
     fn conflicted_state(local_content: &str) -> (State, String) {
         let mut st = default_state();
         // The target was once a copy of the source.
@@ -49729,16 +49514,7 @@ mod resolve_tests {
                 format!("Client:\tws1\n\nRoot:\t{}\n", parent.display()),
             );
         }
-        let created = create_resolve_if_conflict(
-            &mut st,
-            "ws1",
-            &local,
-            "//depot/target.txt",
-            "//depot/source.txt",
-            "branch",
-            true,
-        );
-        assert!(created);
+        assert!(conflict(&mut st, &local));
         (st, local)
     }
 
@@ -49752,15 +49528,7 @@ mod resolve_tests {
         let clean = temp_workspace("remote", "target head");
         // Without local I/O the server cannot prove the workspace is clean, so
         // it records a conflict instead of writing source bytes.
-        assert!(create_resolve_if_conflict(
-            &mut st,
-            "ws1",
-            &clean,
-            "//depot/target.txt",
-            "//depot/source.txt",
-            "branch",
-            false,
-        ));
+        assert!(conflict(&mut st, &clean));
         assert_eq!(st.resolves.len(), 1);
         let error = accept_resolve(
             &mut st,
@@ -50312,52 +50080,6 @@ mod resolve_tests {
         let preview = format_resolve_preview(&rec, false);
         assert!(preview.starts_with(&rec.local));
         assert!(preview.contains(" - merging //depot/source.txt#5"));
-
-        // A repeated integrate still reports a conflict so source bytes are
-        // not written, but updates the existing record instead of duplicating.
-        assert!(create_resolve_if_conflict(
-            &mut st,
-            "ws1",
-            &local,
-            "//depot/target.txt",
-            "//depot/source.txt",
-            "branch",
-            true,
-        ));
-        assert_eq!(st.resolves.len(), 1);
-    }
-
-    #[test]
-    fn clean_or_new_target_does_not_create_a_record() {
-        let mut st = default_state();
-        st.files
-            .insert("//depot/target.txt".to_string(), file_record(b"target head", 2));
-        st.files
-            .insert("//depot/source.txt".to_string(), file_record(b"source head", 5));
-
-        let clean = temp_workspace("clean", "target head");
-        assert!(!create_resolve_if_conflict(
-            &mut st,
-            "ws1",
-            &clean,
-            "//depot/target.txt",
-            "//depot/source.txt",
-            "branch",
-            true,
-        ));
-        assert!(st.resolves.is_empty());
-
-        let new = temp_workspace("new", "different local content");
-        assert!(!create_resolve_if_conflict(
-            &mut st,
-            "ws1",
-            &new,
-            "//depot/new-target.txt",
-            "//depot/source.txt",
-            "branch",
-            true,
-        ));
-        assert!(st.resolves.is_empty());
     }
 
     #[test]
@@ -50521,6 +50243,7 @@ mod resolve_tests {
                 accepted: String::new(),
                 created: 0,
                 note: String::new(),
+                ..Default::default()
             },
         );
         (st, local)
@@ -55028,26 +54751,6 @@ mod large_blob_replication_tests {
 mod parity_tests {
     use super::*;
 
-    #[test]
-    fn branch_view_maps_exact_and_wildcard_paths() {
-        assert_eq!(
-            map_branch_path("//depot/a.txt", "//depot/b.txt", "//depot/b.txt"),
-            Some("//depot/a.txt".to_string())
-        );
-        assert_eq!(
-            map_branch_path("//depot/main/...", "//depot/dev/...", "//depot/dev/src/x.c"),
-            Some("//depot/main/src/x.c".to_string())
-        );
-        assert_eq!(
-            map_branch_path("//depot/main/...", "//depot/dev/...", "//depot/dev"),
-            Some("//depot/main".to_string())
-        );
-        assert_eq!(
-            map_branch_path("//depot/main/...", "//depot/dev/...", "//depot/development/x"),
-            None
-        );
-    }
-
     fn view_ctx(rules: &[(&str, &str)], excludes: &[&str]) -> ViewCtx {
         ViewCtx {
             client: "ws".to_string(),
@@ -59009,7 +58712,8 @@ mod lazy_write_tests {
             let mut integrate = message("user-integrate", "alice", "ws1", &workspace_s);
             integrate.put("", source).put("", "dst.txt");
 
-            run(&root_s, &state, &[integrate]);
+            let taken = message("dm-IntegFile", "alice", "ws1", &workspace_s);
+            run(&root_s, &state, &[integrate, taken]);
 
             let loaded = metadata::load(&root_s).expect("integrate persisted");
             let record = loaded.files.get(source).unwrap();

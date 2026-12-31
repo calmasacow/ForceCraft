@@ -5043,3 +5043,4 @@ ships in both 17-entry release archives.
 | [`1821-reference-client-writes.txt`](1821-reference-client-writes.txt) | fork #140 | The reference client no longer loses local work or hangs here; the server comparison covers writing. |
 | [`1822-reference-client-merges.txt`](1822-reference-client-merges.txt) | fork #142 | The reference client can merge here: automatic, chosen, forced, binary and by answering its questions. |
 | [`1823-reference-client-folders.txt`](1823-reference-client-folders.txt) | fork #144 | The reference client edits, adds, deletes, locks and reverts folders here; file types and unchanged files are read from its answers. |
+| [`1824-integration-history.txt`](1824-integration-history.txt) | fork #143 | The reference client edits, adds, deletes, locks and reverts folders here; file types and unchanged files are read from its answers. |

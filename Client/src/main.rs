@@ -4033,20 +4033,20 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "integrate",
         summary: "schedule an integration from one path to another",
-        usage: "integrate [-b BRANCH] [-c CHANGE] FROM TO",
-        detail: "Records an integration open on the target. `-b` selects a branch specification instead of explicit paths, and `-c` one of your pending changelists.",
+        usage: "integrate [-n] [-f] [-c CHANGE] [-m MAX] {FROM[REVISIONS] TO | -b BRANCH [-r] [TO ...]}",
+        detail: "Opens the files at TO for whatever FROM has that they never took: new files are branched, deleted ones deleted, and changed ones wait for `resolve`. Both may be folders with the same wildcards. `-n` only shows what would open, `-f` offers what was integrated before as well, `-m` stops after that many files, and `-c` names one of your pending changelists. `-b` takes the paths from a branch specification, turned around by `-r`.",
     },
     CommandDoc {
         topic: "integrated",
         summary: "report recorded integrations",
-        usage: "integrated FILE",
-        detail: "Reports integration records for a path. This server keeps no merge-history list, so the result is empty.",
+        usage: "integrated [-b BRANCH [-r]] [FILE ...]",
+        detail: "Lists which revisions came from or went into another file, and whether they were branched, copied, merged, edited, deleted or ignored.",
     },
     CommandDoc {
         topic: "interchanges",
         summary: "list changes not yet integrated",
         usage: "interchanges [-b BRANCH] FROM TO",
-        detail: "Compares two paths or a branch pair and reports changes that have no integration record on the target.",
+        detail: "Lists the submitted changes that `integrate` would still take from FROM to TO.",
     },
     CommandDoc {
         topic: "istat",
@@ -4057,14 +4057,14 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "copy",
         summary: "copy a revision to a new path",
-        usage: "copy [-b BRANCH] [-c CHANGE] FROM TO",
-        detail: "Schedules a copy from a source path or branch to the target. `-b` names a branch specification, `-c` one of your pending changelists.",
+        usage: "copy [-n] [-c CHANGE] {FROM TO | -b BRANCH [-r] [TO ...]}",
+        detail: "Makes the files at TO the same as those at FROM and opens them, with nothing left to resolve. `-n` only shows what would open, `-b` takes the paths from a branch specification, and `-c` names one of your pending changelists.",
     },
     CommandDoc {
         topic: "merge",
         summary: "merge two files into an open target",
-        usage: "merge [-c CHANGE] FROM TO",
-        detail: "Records a merge open on the target, with `-c` in one of your pending changelists. A conflict is stored for `resolve` when the target contains local work.",
+        usage: "merge [-n] [-c CHANGE] {FROM TO | -b BRANCH [-r] [TO ...]}",
+        detail: "Like `integrate`, but leaves every change and deletion of an existing file for `resolve`. `-n` only shows what would open, and `-c` names one of your pending changelists.",
     },
     CommandDoc {
         topic: "resolve",

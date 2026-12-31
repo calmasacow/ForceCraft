@@ -2268,6 +2268,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
     restore_map!(archived_labels, "archived_labels");
     restore_map!(archived_streams, "archived_streams");
     restore_map!(resolves, "resolves");
+    restore_map!(credits, "credits");
     restore_map!(attributes, "attributes");
     restore_map!(undo_blobs, "undo_blobs");
     restore_set!(undo_delete, "undo_delete");
@@ -3106,6 +3107,7 @@ pub(crate) fn save_on(
         have,
         have_rev,
         resolves,
+        credits,
         clients,
         users,
         provisioned_users,
@@ -3143,6 +3145,7 @@ pub(crate) fn save_on(
             "have",
             "have_rev",
             "resolves",
+            "credits",
             "clients",
             "users",
             "provisioned_users",
@@ -3404,6 +3407,7 @@ pub(crate) fn save_on(
     save_spec_map!(archived_labels, "archived_labels");
     save_spec_map!(archived_streams, "archived_streams");
     save_spec_map!(resolves, "resolves");
+    save_spec_map!(credits, "credits");
     save_spec_map!(attributes, "attributes");
     save_spec_map!(undo_blobs, "undo_blobs");
     save_spec_set!(undo_delete, "undo_delete");
@@ -3429,6 +3433,7 @@ pub(crate) fn save_on(
     state.have.clear_tracking();
     state.have_rev.clear_tracking();
     state.resolves.clear_tracking();
+    state.credits.clear_tracking();
     state.clients.clear_tracking();
     state.users.clear_tracking();
     state.provisioned_users.clear_tracking();
@@ -3468,6 +3473,7 @@ pub fn migrate_from_json(root: &str, state: &mut State) -> io::Result<()> {
     state.have.mark_all_dirty();
     state.have_rev.mark_all_dirty();
     state.resolves.mark_all_dirty();
+    state.credits.mark_all_dirty();
     state.clients.mark_all_dirty();
     state.users.mark_all_dirty();
     state.provisioned_users.mark_all_dirty();

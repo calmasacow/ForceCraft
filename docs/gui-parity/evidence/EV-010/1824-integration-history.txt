@@ -1,0 +1,49 @@
+Fork #143: integrate folders and record what was integrated
+Date: 2026-12-31   Linux x86_64
+Reference server and client 2026.2, build 3151160, observed from outside only.
+
+Before: integrate, merge and copy took one file each. A folder found nothing, no
+history was kept, and "integrated" was always empty.
+
+Now, in Server/src/integrate.rs:
+  - folders with wildcards, branch specifications in both directions, and
+    revision or change limits on the source;
+  - what was integrated is stored with both files, survives a restart, and is
+    forgotten with an unsubmitted or removed revision;
+  - only revisions the target never took are offered, in either direction,
+    also after picking one revision out of the middle;
+  - a deleted file is deleted at the target; if the target has own changes, or
+    was deleted itself, resolve asks which side to keep;
+  - filelog, integrated, interchanges and resolved print the history;
+  - editing a file integration has opened, and reverting one it brought.
+
+Fifteen command sequences ran against both servers and were compared by eye and
+diff. 29 of them became cases of scripts/parity-server.sh.
+
+scripts/parity-server.sh: 286 of 334 matched, 48 known differences
+  (before: 239 of 305, 66 known). 18 known differences are gone.
+parity-client 69/69, parity-authz 70/70, parity 42/42.
+
+Our own command-line client, by script: branch, integrate, preview, resolve -am
+and -at, submit, integrated, interchanges, copy, revert. All worked.
+
+10,000 files, own client, one run each:
+  integrate to a new folder 2.9 s, submit 6.0 s, integrate again 0.04 s,
+  integrated 0.10 s, populate 0.25 s. History still there after a restart.
+
+Gate: cargo test --locked, suites in separate processes, large server suite in
+six shards: 1796 passed, 2 ignored. Server 899, client 329, egui 568. GPUI 45
+more. cargo build --release --locked --workspace passed.
+
+Different on purpose or still open:
+  - a file with an unresolved source refuses a second source until the first is
+    resolved; the reference server queues both;
+  - integrate -S (streams) is refused; both paths have to be named;
+  - shelving an integrated file does not keep its history;
+  - integrations submitted before this change have no history, so they are
+    offered again once;
+  - usage texts are our own, and some refusals are worded differently;
+  - filelog also answers for a file the workspace does not have.
+
+Not tried: Windows by hand, macOS, a proxy, broker or replica, and folder
+integration in either desktop window (their automated tests pass).
