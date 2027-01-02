@@ -11,7 +11,7 @@ use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
 use forcecraft_client::session::Config;
 use forcecraft_client::workspace::{
-    self, Action, Edit, Integrated, JobEdit, Resolve, Shelf, Submission,
+    self, Action, Edit, Form, Integrated, JobEdit, Resolve, Sheet, Shelf, Submission,
 };
 use gpui::{
     actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions, Window,
@@ -97,6 +97,12 @@ pub enum Task {
     GetLabel(String),
     /// Puts files into a label: its name, then a file with its revision or a folder.
     Tag(String, String),
+    /// Takes a file out of a label: its name, then the file.
+    Untag(String, String),
+    /// Saves this text in place of the form, on the connection it was read from.
+    FormSave(Target, Sheet, String),
+    /// Deletes this label or job.
+    FormDelete(Form, String),
     /// Gets the description of this job into the field.
     ReadJob(String),
     Job(JobEdit),
@@ -120,6 +126,10 @@ pub enum Ask {
     Switch,
     GetLabel,
     Tag,
+    /// The label and the file that leaves it.
+    Untag(String, String),
+    /// A label or job is lost.
+    Delete(Form, String),
     Submit,
     /// Closing the window while the server still has to answer.
     Close,
@@ -138,6 +148,18 @@ enum Step {
     /// What the server said, and the list as it is afterwards. `None` if it is
     /// still the same.
     Done(Result<String, String>, Option<Result<Listing, String>>),
+}
+
+impl Task {
+    /// The connection of a form, which may not be the one in the fields any more.
+    fn pinned(&self) -> Option<&Config> {
+        match self {
+            Self::StreamSave { cfg, .. }
+            | Self::StreamDelete { cfg, .. }
+            | Self::FormSave(cfg, ..) => Some(&cfg.0),
+            _ => None,
+        }
+    }
 }
 
 impl Browser {
@@ -614,7 +636,34 @@ impl Browser {
         let field = self.path.clone();
         field.update(cx, |field, cx| field.set_text(&path, window, cx));
         // After the edit was reported, or it would cancel this very request.
-        cx.defer_in(window, |this, _, cx| this.load(cx));
+        cx.defer_in(window, |this, _, cx| {
+            this.load(cx);
+            this.in_label = Some(name).filter(|_| this.running.is_some());
+        });
+    }
+
+    /// Takes the chosen file out of the label that is listed, after a question.
+    fn press_untag(&mut self, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let row = row.filter(|row| row.kind == Kind::Depot && self.running.is_none());
+        let (Some(label), Some(row)) = (self.in_label.clone(), row) else {
+            return;
+        };
+        let file = row.path.clone();
+        let ask = Ask::Untag(label.clone(), file.clone());
+        if self.ask.as_ref() == Some(&ask) {
+            return self.start(Task::Untag(label, file), cx);
+        }
+        self.ask = Some(ask);
+        self.say(
+            format!("Take {file} out of label {label}? The file stays"),
+            cx,
+        );
+    }
+
+    fn press_new_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.label.read(cx).text().trim().to_string();
+        self.open_form(Form::Label, name, true, window, cx);
     }
 
     /// Shows the search field and goes there, or hides it.
@@ -963,9 +1012,9 @@ impl Browser {
             return;
         }
         let shown = self.fields.read(cx);
-        let cfg = match &task {
-            Task::StreamSave { cfg, .. } | Task::StreamDelete { cfg, .. } => cfg.0.clone(),
-            _ => match shown.config(&self.cfg) {
+        let cfg = match task.pinned() {
+            Some(cfg) => cfg.clone(),
+            None => match shown.config(&self.cfg) {
                 Ok(cfg) => cfg,
                 Err(reason) => return self.refuse(reason, cx),
             },
@@ -1002,6 +1051,9 @@ impl Browser {
             Task::Switch(_) => ("Switching…", false),
             Task::GetLabel(_) => ("Getting the files…", true),
             Task::Tag(..) => ("Labelling…", false),
+            Task::Untag(..) => ("Taking it out of the label…", false),
+            Task::FormSave(..) => ("Saving…", false),
+            Task::FormDelete(..) => ("Deleting…", false),
             Task::ReadJob(_) => ("Reading the job…", false),
             Task::Job(_) => ("Changing the job…", false),
             Task::Submit(_) => ("Submitting…", true),
@@ -1029,6 +1081,9 @@ impl Browser {
                 | Task::Read(_)
                 | Task::Switch(_)
                 | Task::Tag(..)
+                | Task::Untag(..)
+                | Task::FormSave(..)
+                | Task::FormDelete(..)
                 | Task::ReadJob(_)
                 | Task::Job(_)
                 | Task::StreamSave { .. }
@@ -1099,7 +1154,18 @@ impl Browser {
                 Task::GetLabel(label) => {
                     workspace::get_label(&cfg, &root, label, &seen, &cancel, proxy)
                 }
-                Task::Tag(label, files) => workspace::tag(&cfg, label, files, &cancel, proxy),
+                Task::Tag(label, files) => {
+                    workspace::tag(&cfg, label, files, false, &cancel, proxy)
+                }
+                Task::Untag(label, file) => {
+                    workspace::tag(&cfg, label, file, true, &cancel, proxy)
+                }
+                Task::FormSave(_, read, text) => {
+                    workspace::save_form(&cfg, read, text, &cancel, proxy)
+                }
+                Task::FormDelete(form, name) => {
+                    workspace::delete_form(&cfg, *form, name, &cancel, proxy)
+                }
                 Task::Job(what) => workspace::edit_job(&cfg, what, &cancel, proxy),
                 Task::Resolve(how, path) => {
                     workspace::resolve(&cfg, &root, *how, path, &cancel, proxy)
@@ -1133,12 +1199,9 @@ impl Browser {
                 this.acting = false;
                 this.ask = None;
                 // The connection may have been edited; its rows are gone then.
-                let target_same = match &task {
-                    Task::StreamSave { cfg, .. } | Task::StreamDelete { cfg, .. } => {
-                        Connection::of(&cfg.0) == this.fields.read(cx)
-                    }
-                    _ => true,
-                };
+                let target_same = task
+                    .pinned()
+                    .is_none_or(|cfg| Connection::of(cfg) == this.fields.read(cx));
                 let same = this.fields.read(cx) == shown && target_same;
                 match this.settle(result, cx) {
                     Some(Step::Folder(root)) if same => {
@@ -1205,6 +1268,12 @@ impl Browser {
                                     Task::StreamSave { .. } | Task::StreamDelete { .. }
                                 ) {
                                     this.stream_editor = None;
+                                }
+                                if let Task::FormSave(_, read, _) = &task {
+                                    this.form = None;
+                                    if read.form == Form::Label {
+                                        this.label = Self::new_label(cx);
+                                    }
                                 }
                                 if matches!(task, Task::Tag(..)) {
                                     this.labelling = None;
@@ -1833,6 +1902,19 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
     };
     let label_file = label("label", "Label file…", one.filter(|_| file));
     let label_all = label("label-all", "Label whole folder…", whole.clone());
+    let untag = browser.in_label.as_ref().map(|name| {
+        let text = match browser.ask {
+            Some(Ask::Untag(..)) => "Confirm take out".into(),
+            _ => format!("Take out of label {name}"),
+        };
+        button("untag", text, file).on_click(cx.listener(
+            |this, event: &gpui::ClickEvent, _, cx| {
+                if this.ask.is_none() || event.click_count() < 2 {
+                    this.press_untag(cx);
+                }
+            },
+        ))
+    });
     let from = button("integrate", "Integrate file…", file).on_click(cx.listener(
         |this, _, window, cx| {
             let row = this.listing.rows.get(this.cursor);
@@ -1873,6 +1955,7 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                     .child(from_all)
                     .child(label_file)
                     .child(label_all)
+                    .children(untag)
             }),
     };
     let branch_controls = (browser.from.is_none()
@@ -2021,8 +2104,16 @@ fn jobs(browser: &Browser, change: u32, cx: &mut Context<Browser>) -> Div {
     let status = edit(
         "job-status",
         text.into(),
-        name.map(|name| JobEdit::Status(name, status)),
+        name.clone().map(|name| JobEdit::Status(name, status)),
     );
+    let all = button("job-form", "Edit all fields…", row.is_some()).on_click(cx.listener(
+        |this, _, window, cx| {
+            if let Some(name) = job(this).map(|row| row.path.clone()) {
+                this.open_form(Form::Job, name, false, window, cx);
+            }
+        },
+    ));
+    let delete = delete(browser, Form::Job, name, cx);
     let read = button("job-read", "Edit description", row.is_some())
         .on_click(cx.listener(|this, _, _, cx| this.press_read_job(cx)));
     let save = match &browser.job_read {
@@ -2039,7 +2130,7 @@ fn jobs(browser: &Browser, change: u32, cx: &mut Context<Browser>) -> Div {
         .flex_col()
         .gap_2()
         .child(find)
-        .child(line().child(status).child(read))
+        .child(line().child(status).child(read).child(all).child(delete))
         .child(text)
 }
 
@@ -2086,7 +2177,48 @@ fn labels(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             _ => this.press_get_label(cx),
         },
     ));
-    line.child(show).child(get)
+    let edit =
+        button("label-edit", "Edit label…", chosen).on_click(cx.listener(|this, _, window, cx| {
+            if let Some(name) = label(this) {
+                this.open_form(Form::Label, name, false, window, cx);
+            }
+        }));
+    let delete = delete(browser, Form::Label, label(browser).filter(|_| idle), cx);
+    let new = button("label-new", "New label…", idle)
+        .on_click(cx.listener(|this, _, window, cx| this.press_new_label(window, cx)));
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(line.child(show).child(get).child(edit).child(delete))
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .gap_3()
+                .child(labelled("Name of a new label", &browser.label))
+                .child(new),
+        )
+}
+
+/// The button that deletes this label or job when it is pressed twice.
+fn delete(
+    browser: &Browser,
+    form: Form,
+    name: Option<String>,
+    cx: &mut Context<Browser>,
+) -> gpui::Stateful<Div> {
+    let text = match &browser.ask {
+        Some(Ask::Delete(..)) => "Confirm delete".into(),
+        _ => format!("Delete {}", form.word()),
+    };
+    button("form-delete", text, name.is_some()).on_click(cx.listener(
+        move |this, event: &gpui::ClickEvent, _, cx| {
+            if let Some(name) = name.clone().filter(|_| event.click_count() < 2) {
+                this.press_delete(form, name, cx);
+            }
+        },
+    ))
 }
 
 /// The buttons for the chosen stream and for the workspace.

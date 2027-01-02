@@ -539,7 +539,7 @@ impl Browser {
     }
 
     fn stream_editor_input_allowed(&self) -> bool {
-        self.running.is_none() && self.editor.is_none() && self.stream_editor.is_none()
+        self.running.is_none() && self.no_form()
     }
 
     pub fn open_new_stream(&mut self, child: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -768,7 +768,8 @@ impl Browser {
 
     pub fn streams_may_close(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(editor) = &self.stream_editor else {
-            return true;
+            let question = "Changes are not saved. Close the window again to drop them";
+            return self.form_may_close(question, cx);
         };
         if !editor.changed {
             return true;

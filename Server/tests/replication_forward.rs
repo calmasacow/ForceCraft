@@ -12,7 +12,8 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SECRET: &str = "replica-forward-integration-secret";
@@ -84,6 +85,7 @@ fn spawn_server(root: &std::path::Path, port: u16, env: &[(&str, &str)]) -> Chil
     for (name, value) in env {
         command.env(name, value);
     }
+    let _one = STARTING.lock().unwrap_or_else(|held| held.into_inner());
     command.spawn().expect("start forcecraft server")
 }
 
@@ -95,11 +97,23 @@ impl Drop for Server {
     }
 }
 
+/// Held while a port is tried out and while a server starts. A process started by
+/// another test inherits every open socket until its program runs, so the port
+/// would still be taken, and seem to answer, after it was let go here.
+static STARTING: Mutex<()> = Mutex::new(());
+
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+    let _one = STARTING.lock().unwrap_or_else(|held| held.into_inner());
+    // Never the same one twice, and below those the system gives to outgoing
+    // connections: nothing may take it before the server does.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 10_000 + (std::process::id().wrapping_mul(97).wrapping_add(next) % 20_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn temp_root(tag: &str) -> PathBuf {

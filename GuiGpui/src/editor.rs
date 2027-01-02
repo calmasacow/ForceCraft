@@ -13,8 +13,7 @@ use gpui::{div, prelude::*, rgb, App, Context, Div, Entity, Role, Stateful, Wind
 /// virtualized list or a multi-line input to lift this.
 const MAX_LINES: usize = 200;
 
-const WAITING: &str =
-    "The server has not answered yet. Close the window again to stop waiting";
+const WAITING: &str = "The server has not answered yet. Close the window again to stop waiting";
 
 /// What a second press of the same button will do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,7 +132,7 @@ impl Browser {
 
     /// Reads the workspace named in the fields, or a template for a new one.
     pub fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.editor.is_some() || self.stream_editor.is_some() {
+        if self.running.is_some() || !self.no_form() {
             return;
         }
         let cfg = match self.fields.read(cx).config(&self.cfg) {

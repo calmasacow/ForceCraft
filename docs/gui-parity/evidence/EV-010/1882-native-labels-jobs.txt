@@ -1,0 +1,59 @@
+Fork #178: labels and jobs in the native window; label forms checked
+Date: 2027-01-02, Linux x86_64.
+Reference server 2026.2, build 3151160, observed from outside only.
+
+1. Native window
+   Labels list: "Edit label", "Delete label", "New label", beside what it had.
+   Files of a label: "Take out of label".
+   Jobs list: "Edit all fields", "Delete job", beside what it had.
+   The form is shown as text, so fields an administrator added to jobs are
+   there too. Every deletion and "Take out" asks first. Nothing is forced.
+   Refused, with the form left open: a form changed by someone else since it
+   was read, another name in the form, another connection in the fields.
+   Closing the form or the window with unsaved changes asks first.
+   A line below a field may start with spaces; it is sent with a tab.
+
+2. Seen in the real window
+   Scripted key presses and screenshots, on our server and the reference server:
+   - label locked and its view changed in the form, then saved;
+   - delete of the locked label refused by the server, reason shown;
+   - one of two files taken out of a label;
+   - a job deleted.
+   Both servers held the same labels, files and jobs afterwards, apart from a
+   space at the end of a description in lists.
+   A new label, "Edit all fields" of a job and a form changed meanwhile are
+   covered by window tests with a prepared server, not seen in the real window.
+
+3. Server: a slip in a label form was saved without a word
+   form line                       reference   before       now
+   Options: lockd                  refused     saved, open  refused
+   Options: locked, as "Locked"    refused     saved, open  refused
+   Options: autoreload, no depot   refused     saved        refused
+   Bogus: 1                        refused     saved        refused
+   Owner: twice                    refused     saved        refused
+   view line not indented          refused     view lost    refused
+   view line after two spaces      saved       view lost    saved
+   "Options: noautoreload" is now stored with "unlocked", as there.
+   Lines that start with one to three spaces now count in every form that is
+   read the same way, such as client, branch and group, not in labels only.
+
+Known differences:
+- a reason names no line number here;
+- "ServerID" in a label is not refused and not kept;
+- field names must have the right capitals here; "owner:" is refused as unknown;
+- an unchanged form says "saved" where the reference server says "not changed";
+- leading spaces of a description are not kept;
+- only the owner or a super user may change or delete a label here; the
+  reference server let another ordinary user do it. Left as it was, since it is
+  the stricter of the two.
+
+4. Replication tests that failed now and then
+   About one run in four failed on unchanged code too (8 of 28), each time in
+   another test, with a refused or reset connection. Two tests could be given the
+   same port, and a server just being started could hold the port of another. Each
+   port is now used once and servers start one at a time: 0 of 96 runs failed. The
+   server itself was not at fault.
+
+Tests: server 1076 passed, client and egui 922, native window 77; 2 ignored.
+parity-server 355 of 355 matched, parity-client 69/69, parity-authz 70/70,
+parity 42/42.
