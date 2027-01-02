@@ -203,7 +203,7 @@ impl Browser {
     }
 
     /// Asks before it submits the changelist of the chosen row.
-    fn press_submit(&mut self, cx: &mut Context<Self>) {
+    pub fn press_submit(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() || self.listed.is_some() {
             return;
         }
@@ -975,7 +975,7 @@ impl Browser {
         cx.notify();
     }
 
-    fn press_rename(&mut self, cx: &mut Context<Self>) {
+    pub fn press_rename(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() || self.choosing {
             return;
         }
@@ -985,7 +985,7 @@ impl Browser {
         }
     }
 
-    fn press_changes(&mut self, cx: &mut Context<Self>) {
+    pub fn press_changes(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.listing.rows.get(self.cursor) else {
             return;
         };

@@ -10,6 +10,7 @@ mod editor;
 mod forms;
 mod history;
 mod integrate;
+mod keys;
 mod path_input;
 mod preview;
 mod query;
@@ -862,8 +863,7 @@ impl Render for Browser {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
-        div()
-            .id("browser")
+        keys::listen(div().id("browser"), cx)
             .role(Role::Application)
             .aria_label("ForceCraft depot browser")
             .track_focus(&self.focus)
@@ -951,6 +951,13 @@ impl Render for Browser {
                             .child(self.status.clone()),
                     )
                     .child(
+                        shell::button("keys", "Keys: F1", true)
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .on_click(cx.listener(|this, _, _, cx| this.show_keys(cx))),
+                    )
+                    .child(
                         shell::button("theme", format!("Theme: {}", self.theme.word()), true)
                             .px_2()
                             .py_1()
@@ -964,6 +971,7 @@ impl Render for Browser {
 }
 
 fn bind_keys(cx: &mut App) {
+    keys::bind(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-r", Load, None),
         KeyBinding::new("ctrl-o", LoadOpen, None),
@@ -6236,6 +6244,88 @@ mod tests {
         });
         assert!(cx.debug_bounds("integrate-here").is_none());
         server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn keys_do_what_the_buttons_do_and_never_answer_a_question(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let asks = |func: &'static str, last: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some(func));
+                if !last.is_empty() {
+                    assert_eq!(command.args().last(), Some(&last.as_bytes()));
+                }
+                if func == "user-files" {
+                    send(out, &file(7));
+                }
+            })
+        };
+        let form = || -> Reply {
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-client"));
+                let form = "Client:\tws\n\nUpdate:\tnow\n\nRoot:\t/tmp\n";
+                let fields = [("data", form), ("func", "client-OutputData")];
+                send(out, &message(&fields));
+            })
+        };
+        let (port, server) = serve_all(vec![
+            asks("user-files", "//depot/..."),
+            form(),
+            asks("user-files", "//depot/..."),
+            asks("user-labels", ""),
+            asks("user-jobs", ""),
+            asks("user-changes", "//depot/other/..."),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/...".into(), window, cx)
+        });
+        let press = |cx: &mut gpui::VisualTestContext, key: &str| {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+        };
+        // Nothing is chosen yet.
+        for key in ["ctrl-e", "ctrl-shift-g", "ctrl-d", "ctrl-t", "f2", "ctrl-s"] {
+            press(cx, key);
+            view.read_with(cx, |this, _| {
+                assert!(this.failed && this.running.is_none(), "{key}")
+            });
+        }
+        press(cx, "f5");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "1 file"));
+        // The folder is asked about, and the same key gives no answer.
+        press(cx, "ctrl-e");
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.ask, Some(act::Ask::Folder(..))))
+        });
+        press(cx, "f1");
+        view.read_with(cx, |this, _| {
+            assert!(this.ask.is_none() && this.preview.is_some());
+            assert!(this.status.starts_with("Keys"), "{}", this.status);
+        });
+        press(cx, "escape");
+        view.read_with(cx, |this, _| assert!(this.preview.is_none()));
+        // The list that is there, not the path that is being typed.
+        view.update_in(cx, |this, window, cx| {
+            let path = this.path.clone();
+            path.update(cx, |path, cx| {
+                path.set_text("//depot/other/...", window, cx)
+            });
+        });
+        press(cx, "f5");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.listed.as_deref(), Some("//depot/..."))
+        });
+        press(cx, "ctrl-4");
+        press(cx, "ctrl-6");
+        press(cx, "ctrl-2");
+        server.join().unwrap();
+        press(cx, "ctrl-g");
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.path.read(cx).focus().is_focused(window));
+        });
     }
 
     #[gpui::test]
