@@ -273,16 +273,128 @@ Read: [`docs/agents/original-prose.md`](docs/agents/original-prose.md),
 [`docs/clean-room.md`](docs/clean-room.md), [`NOTICE`](NOTICE),
 [`ASSETS.md`](ASSETS.md).
 
-## 9. Definition of done
+## 9. Security assurance and security review
 
-- Issue acceptance met, including failure paths and compatibility.
+Security is a correctness requirement, not a follow-up task. Apply this section
+to every change and every review, including protocol code, storage, metadata,
+replication, clients, GUIs, tests, scripts, workflows, documentation and
+release tooling. Read [`docs/server-security.md`](docs/server-security.md) and
+the relevant component/decision documents before touching a trust boundary.
+
+### While writing code
+
+- **Assume every input is hostile until validated.** Treat network frames,
+  command operands, file paths, names, forms, specs, configs, environment
+  variables, archives, replicated state and client/UI fields as untrusted.
+- **Fail closed.** Unknown, malformed, missing or unreadable security input must
+  deny or refuse. Never silently skip a rule, permission check or validation
+  error and continue with weaker access. Malformed protection lines stay
+  refused with their line number; an unmatched or invalid rule must never turn
+  into an allow.
+- **Authorize every object and action.** Check the required list/read/open/
+  write/admin/branch capability per path and operation immediately before
+  acting, in the documented order. Keep visibility separate from existence, and
+  never cache an authorization decision across a state or identity change.
+- **Use one security-sensitive implementation.** Centralize protections
+  matching (wildcards, `...`, `%%N`, hosts, users/groups, quotes), revision and
+  depot-name parsing/escaping, path confinement and option parsing. Reuse the
+  tested helper instead of adding a parallel matcher or parser that can drift.
+- **Validate before effects.** Reject empty, whitespace/control-containing or
+  flag-shaped untrusted values; keep typed operands distinct from options;
+  verify workspace/root mappings before encoding or writing; guard legacy versus
+  encoded-name ambiguity; persist any marker needed to interpret old state
+  safely. Refuse ambiguous or conflicting state instead of guessing.
+- **Bound attacker-controlled work and memory.** Cap recursion depth, frame,
+  body, line and field sizes, wildcard/filter evaluation, queries, loops and
+  date/arithmetic ranges. Prefer constant-time or polynomial algorithms and
+  streaming for large inputs; never allocate from untrusted counts or loop
+  month-by-month/character-by-character over unbounded user values.
+- **Protect credentials and state.** No secrets, tokens, keys, tickets or
+  sensitive paths in source, logs, errors, tests or evidence. Use established
+  crypto/TLS primitives, verify certificates, compare secrets in constant time
+  where relevant, and keep files/directories at safe permissions.
+- **Preserve security invariants during refactors.** Do not weaken or delete a
+  security test, negative test, guard or documented boundary to make a parity
+  harness or happy-path test pass. If reference behavior conflicts with a
+  fail-closed invariant, record a deliberate decision and test the safe path.
+- **Write adversarial tests.** Include negative and regression cases for
+  permission denials, ordering, malformed and flag-shaped input, resource
+  limits, state transitions, error streams/exit codes, no mutation on refusal,
+  and neighboring variants of the same bug class. Test the state left behind,
+  not only the immediate response.
+
+### Security review practices (always)
+
+- Every PR review includes a dedicated security pass: trace each touched input
+  from parser to side effect, checking authentication, authorization,
+  validation, state transitions, resource bounds, data-at-rest/transport
+  handling and failure paths. Treat claims in a PR description or evidence as
+  unverified until reproduced against the code.
+- **Mandatory security review triggers:** authentication, tickets/tokens/MFA,
+  TLS/crypto, protections/authorization, file sync/print/shelve/undo/integrate/
+  submit/archive/restore, replication/import/export, protocol and spec parsers,
+  wildcard/revision/name handling, GUI connection/editor state, installers and
+  release packaging, privilege/ownership/executable bits, and new dependencies.
+- Verify there is **one path** for security decisions, that checks precede
+  side effects, and that refusals leave no partial opens, deletes, shelf/have,
+  pending-change or metadata mutations. Check migrations and legacy records
+  preserve the same invariants as new records.
+- Probe adversarially on a disposable local instance: alternate users/groups/
+  hosts, case and encoding variants, quotes, wildcards, invalid/empty/extra
+  fields, extreme sizes/depths/dates, duplicate/replayed requests, reconnect or
+  identity switches and legacy/raw names. Compare stdout, stderr, exit status
+  and resulting state — not just whether a command exits zero.
+- Check that tests actually assert the security property (denial wording,
+  stream/severity/exit, unchanged state, no secret/content leak) rather than
+  only the happy path. A test encoding an insecure expectation is a finding.
+- Do not approve a security-relevant change with an unexplained fail-open path,
+  unbounded attacker-controlled work, leaked sensitive data or an unverified
+  claim. Fixes for review findings are re-reviewed until explicitly approved;
+  residual risk must be documented and accepted by the maintainer, not silently
+  deferred.
+
+### When a vulnerability is discovered
+
+1. **Keep it private first.** Do not open public issues, PRs or discussions or
+   paste details into public chat before a fixed release exists. Use GitHub
+   private vulnerability reporting / a repository security advisory as described
+   in [`SECURITY.md`](SECURITY.md). If private reporting is disabled, enable it;
+   a public issue may only ask maintainers to enable private reporting and must
+   not describe the vulnerability.
+2. **Preserve the report and reproduce it.** Save the reproducer outside public
+   repo content, redact secrets/PII, and verify against both published release
+   binaries/tags and current `master`. Record affected versions/commits,
+   preconditions, impact, the fixing commit and a regression test. A fix on
+   master does not mean released binaries are fixed.
+3. **Fix the class, not only the reported case.** Audit neighboring rules,
+   parsers, call sites and commands for variants; add negative/regression tests
+   and complete an independent security review before merge.
+4. **Release before public disclosure.** Prepare the advisory and release
+   notice (affected/fixed versions, impact, workarounds, update/check-table
+   guidance). Build and verify the fixed release from the reviewed commit;
+   check its published artifacts/checksums. Publish the advisory/security notice
+   only once the fixed release is available, and add an upgrade warning to
+   affected prior release pages where practical.
+5. **Record the lesson immediately.** As soon as a new vulnerability is
+   discovered or fixed, update this section and the relevant security/design
+   docs with the concrete safeguard or review check that prevents recurrence,
+   add a regression/guard test, and keep `SECURITY.md` (supported versions and
+   private reporting) current. Do not include reporter secrets or unnecessary
+   exploit details in public repository content.
+
+## 10. Definition of done
+
+- Issue acceptance met, including failure paths, compatibility and the
+  security practices in section 9.
+- Security-relevant changes have negative/regression coverage and independent
+  review.
 - Tests added/updated; targeted checks and the full gate green.
 - Evidence recorded; docs and counts updated.
 - PR green, reviewed and merged; no out-of-scope files; no stray processes.
 - Issue marked FIXED/`status:done` and closed; remote and local branches/
   worktrees removed.
 
-## 10. Overrides
+## 11. Overrides
 
 The user's instructions override this document exactly as stated. Do not
 reinterpret an override against older rules or machine capacity; the user owns
