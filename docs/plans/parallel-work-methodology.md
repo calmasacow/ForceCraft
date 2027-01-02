@@ -42,8 +42,9 @@ override; the latest override wins.
 - One branch: `issue/<number>-<short-slug>` from `origin/master`.
 - One worktree per issue: `git worktree add ../fc-wt-<number> -b issue/...`
   so agents never share a working tree or index.
-- One owner at a time. Ownership is recorded by assignment plus a `CLAIM`
-  comment; labels are advisory signals, not locks.
+- One owner at a time. Ownership is recorded by assignment, a `CLAIM` comment,
+  and the GitHub Issue Status shown in the issue header/board UI. Labels remain
+  advisory signals, not locks.
 
 ### Issue fields (required)
 
@@ -75,9 +76,22 @@ Recommended labels:
   `needs:gate`, `needs:decision`, `needs:design`.
 - Safety: `clean-room`, `security`, `compat`.
 
-Project board columns:
+GitHub Issue Status (the issue-header/board UI field, set by the claiming gate):
 
-`Backlog → Ready → Claimed → In progress → Blocked → Review → Done`
+`Backlog (unclaimed backlog) → Todo (claimed, not started yet) → In progress (work active) → In review (PR open/ready) → Done`
+
+- `scripts/issueboard.py claim` sets **Todo** in the issue header/UI, in
+  addition to posting `CLAIM` and adding `status:claimed`.
+- `scripts/issueboard.py status` sets **In progress** when work starts (or
+  post the first `STATUS` and set it in the UI).
+- If a claim is released, unclaimed work returns to **Todo**
+  (`scripts/issueboard.py unclaim`); untouched backlog items remain
+  **Backlog**.
+- `scripts/issueboard.py ready` sets **In review**; merged/closed work is
+  **Done**. The legacy status labels (`status:todo`, `status:claimed`,
+  `status:in-progress`, `status:review`, `status:done`) remain as a parallel
+  machine-readable signal; agents must keep both the label and the Issue
+  Status UI field consistent.
 
 Milestones map to plan phases (e.g., `metadata M2 store`, `metadata M3 reads`).
 
@@ -111,8 +125,10 @@ Quick reference:
 python3 scripts/issueboard.py list
 python3 scripts/issueboard.py show 12
 python3 scripts/issueboard.py claim 12 --owner agent --branch issue/12-foo \
-  --worktree ../fc-wt-12 --plan "..." --eta 2026-12-05 --assign
-python3 scripts/issueboard.py status 12 --body "done: ..."
+  --worktree ../fc-wt-12 --plan "..." --eta 2026-12-05 --assign  # status -> Todo
+python3 scripts/issueboard.py status 12 --body "done: ..."        # status -> In progress
+python3 scripts/issueboard.py unclaim 12 --reason "claim released" --unassign
+# unclaim -> Todo again; READY sets In review
 python3 scripts/issueboard.py ready 12 --pr 34
 ```
 
@@ -135,6 +151,21 @@ gate: targeted now; full gate on PR
 
 The orchestrator acknowledges (`ACK`) after checking file ownership and
 dependencies. No edits before ACK.
+
+**Claiming gate and Issue Status rules (mandatory for every agent):**
+
+1. Claim before editing using `scripts/issueboard.py claim` (or the UI). The
+   claim sets the issue's GitHub **Issue Status** in the page UI to **Todo**.
+   Never begin work on an unclaimed issue.
+2. When work starts, post `STATUS`/run `scripts/issueboard.py status`; the Issue
+   Status becomes **In progress**. `scripts/issueboard.py ready` sets **In
+   review** when the branch/PR is ready.
+3. If the claim is released/withdrawn (no owner), post `UNCLAIM`/run
+   `scripts/issueboard.py unclaim`; the Issue Status goes back to **Todo**.
+   Untouched backlog issues remain **Backlog** until claimed.
+4. The Issue Status is the UI field in the issue header, in addition to
+   `CLAIM`/`STATUS` comments and labels. Update both; do not leave a taken
+   issue in `Backlog`.
 
 ### Daily / milestone status
 
@@ -176,6 +207,9 @@ tests: <last known results>
 open: <unfinished items>
 notes: <traps, design decisions>
 ```
+
+If ownership is released without a new owner, run `scripts/issueboard.py
+unclaim` (or post `UNCLAIM`) so the Issue Status returns to `Todo`.
 
 ### Ready for review
 

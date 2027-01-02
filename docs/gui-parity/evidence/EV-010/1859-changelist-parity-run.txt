@@ -1,0 +1,111 @@
+EV-010 1859 — Changelist lifecycle server parity run (issue #743, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #743
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from this branch
+              merged with master 4fb760d (including #741 structured fields);
+              fresh temporary roots, homes, tickets, workspaces and loopback
+              ports.
+
+Result
+------
+After merging master (including #741 structured fields, #744 and its
+depotStats normalization) and removing the nine labels this issue makes
+match, the harness reported:
+
+  parity-server: 349 passed, 0 failed, 6 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.NXVWcW
+
+The merged master kept 15 active known labels after #744 removed the shelf
+labels. This branch removes the nine #743 labels and leaves 6; 355 total -
+6 known = 349 matching cases. No previously passing case regressed. The
+pre-merge #743 branch run recorded 340 passed, 0 failed, 15 known of 355
+from a 24-label base; merging master #744 adds its nine shelf matches, so
+the merged result is 349 passed, 0 failed, 6 known of 355.
+
+Known-list lines removed
+------------------------
+  change: opened -c
+  change: reopen
+  change: retype
+  change: describe pending
+  change: submit again
+  change: files
+  change: delete twice
+  change: submit empty
+  end: changes
+
+The obsolete comment line above the eight changelist entries
+(`# Changelists: wording, and pending changes described without their files.`)
+was removed with that block. The remaining 6 known labels are:
+  delete: files -e
+  delete: edit old
+  disk: revert
+  merge: outdated submit
+  merge: sync
+  end: verify
+
+Per-case changes (before -> after)
+---------------------------------
+change: opened -c
+  Before: rows printed without owner attribution:
+            //depot/wn/a.txt#1 - edit change 27 (text)
+            //depot/wn/d.txt#1 - edit change 27 (text)
+  After:  selected rows include the owner and workspace:
+            //depot/wn/a.txt#1 - edit change 27 (text) by <user>@<client>
+            //depot/wn/d.txt#1 - edit change 27 (text) by <user>@<client>
+
+change: reopen
+  Before: //depot/wn/d.txt#1 - reopened
+  After:  //depot/wn/d.txt#1 - reopened; default change
+
+change: retype
+  Before: //depot/wn/d.txt#1 - reopened; type text+x; change 27
+  After:  //depot/wn/d.txt#1 - reopened; type text+Cx
+
+change: describe pending
+  Before: header without the pending marker and no Affected files rows.
+  After:  header ends `*pending*` and lists:
+            ... //depot/wn/a.txt#1 edit
+            ... //depot/wn/d.txt#1 edit
+
+change: submit again
+  Before: stderr `No files to submit.`
+  After:  stderr `Change 27 is already committed.` (exit 1)
+
+change: files
+  Before: d.txt reported `(text+x)`.
+  After:  d.txt reports `(text+Cx)`.
+
+change: delete twice
+  Before: stderr `28 - no such changelist.` (exit 0)
+  After:  stderr `Change 28 unknown.` (exit 1)
+
+change: submit empty
+  Before: stderr `No files to submit.`
+  After:  stderr `Change 28 unknown.` (exit 1)
+
+end: changes
+  Before: changes 27 and 32 printed `'numbered'`.
+  After:  both print `'numbered '` with the reference trailing space; the
+          two-line difference is gone and the case now matches.
+
+Merged behavior retained
+------------------------
+- Shelf cases removed by master #744 all pass, including `shelf: describe
+  -S`, `shelf: files`, `shelf: print`, `shelf: submit refused`,
+  `shelf: change -d refused`, `shelf: unshelve`, `shelf: delete all` and
+  `shelf: delete none`; the merged pending-describe path keeps the master
+  shelf -S branch, header and Shelved files section.
+- Master #741 structured-answer field completion is preserved across
+  `have`, `info`, `opened`, `status`, forms, `review`, `verify`, `resolve`
+  and `protects`; the merged full suite and structured probes pass, and the
+  reopen type helper stays independent of the typemap applied-type path.
+- Master's depotStats normalization and server/script parity changes are
+  carried in the merge; `counters` and `configure show` pass.
+
+Every release tag remains a testing-only build not for production or
+important data.

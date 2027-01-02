@@ -1,0 +1,52 @@
+EV-010 1850 — Move history tests and checks (issue #742, 2027-01-01)
+
+Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-742
+Branch:   issue/742-move-history
+
+Targeted tests (cargo test --locked -p forcecraft <filter>)
+-----------------------------------------------------------
+- move_fstat_reports: 1 passed, 0 failed (fstat fields/order including
+  workRev/resolved across text, binary, executable, empty and renamed-path
+  moves, plus revert order for each kind).
+- filelog_follows_old_names: 1 passed, 0 failed (old/new sections, moved
+  lines, -m limits, chains and legacy records).
+- filelog_tagged_move: 1 passed, 0 failed (tagged filelog emits both section
+  records with moved from/into fields).
+- filelog_move_history_covers: 1 passed, 0 failed (binary, executable, empty
+  and renamed-path history sections and relationship lines).
+- filelog_legacy_move_works: 1 passed, 0 failed (deferred metadata-store legacy
+  move traversal without materializing the file map).
+- fstat_keeps_moved_rev: 1 passed, 0 failed (pending move/add movedRev after a
+  deferred store restart; workRev/resolved/haveRev asserted).
+- revert_orders_move_delete: 1 passed, 0 failed (source/target/pattern order,
+  lone source wording, reverted pair).
+- revert_source_only_uses: 1 passed, 0 failed (workspace have revision over
+  depot head, with have and head fallbacks).
+- integrate_enforces_move: 1 passed, 0 failed (both-halves error, sync/delete,
+  force branch, copy, merge resolve and reverted undo).
+- move_integration_rules_cover: 1 passed, 0 failed (binary, executable, empty
+  and renamed-path integrate plans).
+- branches_and_move_chains: 1 passed, 0 failed (annotate branch/move chain and
+  legacy move actions).
+- an_unreadable_first_credit: 1 passed, 0 failed (access filter before credit
+  selection).
+- moved_away_source_needs: 1 passed, 0 failed (integrate plan unit test).
+- legacy_moves_are_found: 1 passed, 0 failed (legacy pairing helper unit test).
+
+Full server suite after merging master
+---------------------------------------
+cargo test --locked -p forcecraft
+-> 951 passed, 0 failed, 1 ignored (260 library, 663 binary, 23 integration,
+   5 server_cli).
+
+Checks
+------
+- ./scripts/check-original-prose.sh
+  -> original-prose: ok
+- git diff --check
+  -> clean (no output)
+- ./scripts/check-evidence-index.sh
+  -> evidence-index: ok: 1851 numbered files, contiguous 1..1851, all indexed
+
+Every release tag remains a testing-only build not for production or important
+data.

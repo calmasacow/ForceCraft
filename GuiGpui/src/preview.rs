@@ -88,6 +88,7 @@ impl Browser {
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.cursor = ix.min(self.listing.rows.len().saturating_sub(1));
         self.ask = None;
+        self.from = None;
         self.scroll
             .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
         cx.notify();
@@ -242,6 +243,7 @@ impl Browser {
         let listed = std::mem::replace(&mut self.listed, listed);
         self.behind
             .push((listed, old, std::mem::take(&mut self.cursor)));
+        self.from = None;
         self.preview = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.say(status, cx);
@@ -401,6 +403,7 @@ impl Browser {
         if let Some((listed, files, cursor)) = self.behind.pop() {
             self.listed = listed;
             self.listing = files;
+            self.from = None;
             self.preview = None;
             self.select(cursor, cx);
             self.say(format!("Back at the {}", self.back()), cx);

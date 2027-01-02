@@ -1,12 +1,15 @@
 //! Checks out, reverts, deletes and gets the chosen file, gets a whole folder,
 //! adds new files, shelves and unshelves, edits or submits a changelist.
 
+use crate::integrate::{self, Request, Verb};
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::preview::text_of;
 use crate::query::{self, Kind, Listing, Row};
-use crate::shell::{button, labelled};
+use crate::shell::{button, labelled, Connection};
+use crate::streams;
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
+use forcecraft_client::session::Config;
 use forcecraft_client::workspace::{
     self, Action, Edit, Integrated, JobEdit, Resolve, Shelf, Submission,
 };
@@ -23,6 +26,41 @@ actions!(forcecraft_act, [AskSubmit]);
 
 const SUBMIT: &str = "Submit";
 
+/// Connection settings kept with a stream write. Comparing the fields that
+/// identify the connection is enough for the pending-question checks.
+#[derive(Clone)]
+pub struct Target(pub Config);
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("server", &self.0.addr.key())
+            .field("user", &self.0.user)
+            .field("workspace", &self.0.client)
+            .finish()
+    }
+}
+
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.addr.key() == other.0.addr.key()
+            && self.0.user == other.0.user
+            && self.0.client == other.0.client
+            && self.0.cwd == other.0.cwd
+    }
+}
+
+impl Eq for Target {}
+
+/// What the running worker is doing, so a field edit only cancels the matching
+/// integration instead of unrelated loads or refreshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunningKind {
+    Other,
+    Branch,
+    Stream,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Task {
     File(Action, String),
@@ -38,8 +76,19 @@ pub enum Task {
     Rename(String, PathBuf),
     /// Shows what the user did to an open file since this revision of it.
     Changes(String, String),
-    /// From one file or folder into another. Only a trial if `true`.
-    Integrate(String, String, bool),
+    /// An integration, copy or merge. Only a trial if `true`.
+    Integrate(Request, bool),
+    /// Saves a stream form on the connection it was read from.
+    StreamSave {
+        cfg: Target,
+        original: streams::Spec,
+        updated: streams::Spec,
+    },
+    /// Deletes a stream on the connection its form came from.
+    StreamDelete {
+        cfg: Target,
+        name: String,
+    },
     /// Takes back this submitted changelist. Only a trial if `true`.
     Undo(String, bool),
     /// Moves the workspace to this stream.
@@ -64,8 +113,8 @@ pub enum Ask {
     Shelf(Shelf),
     /// One of two versions is lost.
     Resolve(Resolve),
-    /// From and into; what would happen is on show.
-    Integrate(String, String),
+    /// What would happen is on show; pressing confirm runs it.
+    Integrate(Request),
     /// The changelist to take back; what would happen is on show.
     Undo(String),
     Switch,
@@ -273,16 +322,217 @@ impl Browser {
             Ok(to) => to,
             Err(reason) => return self.refuse(reason, cx),
         };
+        let request = match Request::files(from, to) {
+            Ok(request) => request,
+            Err(reason) => return self.refuse(reason, cx),
+        };
         // The path may be another one by now.
-        let trial = ask != Some(Ask::Integrate(from.clone(), to.clone()));
-        self.start(Task::Integrate(from, to, trial), cx);
+        let trial = ask != Some(Ask::Integrate(request.clone()));
+        self.start(Task::Integrate(request, trial), cx);
+    }
+
+    pub fn integration_pending(&self) -> bool {
+        self.from.is_some()
+            || matches!(
+                &self.ask,
+                Some(Ask::Integrate(_)) | Some(Ask::Folder(_, Task::Integrate(_, _)))
+            )
     }
 
     pub fn stop_integration(&mut self, cx: &mut Context<Self>) {
+        let said = match &self.ask {
+            Some(Ask::Integrate(request)) | Some(Ask::Folder(_, Task::Integrate(request, _))) => {
+                request.stop_message()
+            }
+            _ => "Not integrated",
+        };
         self.from = None;
         self.ask = None;
         self.preview = None;
-        self.say("Not integrated", cx);
+        self.say(said, cx);
+    }
+
+    pub(crate) fn branch_event(
+        &mut self,
+        _: Entity<PathInput>,
+        event: &PathEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.writing() {
+            return;
+        }
+        if matches!(event, PathEvent::PasteRefused) {
+            return self.refuse(path_input::paste_refused(), cx);
+        }
+        let message = "Branch spec changed. Press Integrate branch to look again";
+        if self.running.is_some() && self.running_kind == RunningKind::Branch {
+            if let Some(token) = &self.running {
+                token.cancel();
+            }
+            self.stale = Some("Branch spec changed");
+            return;
+        }
+        let pending = match &self.ask {
+            Some(Ask::Integrate(request)) | Some(Ask::Folder(_, Task::Integrate(request, _))) => {
+                request.is_branch()
+            }
+            _ => false,
+        };
+        if pending {
+            self.ask = None;
+            self.preview = None;
+        }
+        self.say(message, cx);
+    }
+
+    pub(crate) fn parent_event(
+        &mut self,
+        _: Entity<PathInput>,
+        event: &PathEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.writing() {
+            return;
+        }
+        if matches!(event, PathEvent::PasteRefused) {
+            return self.refuse(path_input::paste_refused(), cx);
+        }
+        let message = "Parent stream changed. Press copy or merge to look again";
+        if self.running.is_some() && self.running_kind == RunningKind::Stream {
+            if let Some(token) = &self.running {
+                token.cancel();
+            }
+            self.stale = Some("Parent stream changed");
+            return;
+        }
+        let pending = match &self.ask {
+            Some(Ask::Integrate(request)) | Some(Ask::Folder(_, Task::Integrate(request, _))) => {
+                request.is_stream()
+            }
+            _ => false,
+        };
+        if pending {
+            self.ask = None;
+            self.preview = None;
+        }
+        self.say(message, cx);
+    }
+
+    /// Starts a branch integration from the branch field, or confirms its plan.
+    fn press_branch(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let name = self.branch.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return self.refuse("Enter a branch spec name first".into(), cx);
+        }
+        let request = match Request::branch(name, reverse) {
+            Ok(request) => request,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        if self.ask == Some(Ask::Integrate(request.clone())) {
+            return self.start(Task::Integrate(request, false), cx);
+        }
+        self.preview = None;
+        self.start(Task::Integrate(request, true), cx);
+    }
+
+    /// Starts a copy or merge between the chosen stream and its parent.
+    fn press_stream_change(&mut self, verb: Verb, reverse: bool, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let row = self.listing.rows.get(self.cursor);
+        let Some(stream) = row
+            .filter(|row| row.kind == Kind::Stream)
+            .map(|row| row.path.clone())
+        else {
+            return self.refuse("Choose a stream first".into(), cx);
+        };
+        let parent = self.stream_parent.read(cx).text().trim().to_string();
+        let parent = (!parent.is_empty()).then_some(parent);
+        let request = match Request::stream(verb, stream, parent, reverse) {
+            Ok(request) => request,
+            Err(reason) => return self.refuse(reason, cx),
+        };
+        if self.ask == Some(Ask::Integrate(request.clone())) {
+            return self.start(Task::Integrate(request, false), cx);
+        }
+        self.preview = None;
+        self.start(Task::Integrate(request, true), cx);
+    }
+
+    /// Runs a branch or stream plan that has been shown.
+    pub fn confirm_integration(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(Ask::Integrate(request)) = self.ask.clone() else {
+            return;
+        };
+        if request.is_branch() || request.is_stream() {
+            self.start(Task::Integrate(request, false), cx);
+        }
+    }
+
+    /// Takes the chosen revision of a history row, or of a shown changelist
+    /// file, as the source to integrate.
+    pub fn integrate_revision(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(row) = row.filter(|row| {
+            row.kind == Kind::Past || (row.kind == Kind::Depot && !self.behind.is_empty())
+        }) else {
+            return;
+        };
+        let rev = row.rev.clone();
+        let number = rev.strip_prefix('#').unwrap_or_default();
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return self.refuse(
+                "This revision cannot be integrated here; use fcc".into(),
+                cx,
+            );
+        }
+        self.press_from(format!("{}{rev}", row.path), window, cx);
+    }
+
+    /// Takes the change of a history row as the source to integrate, limited
+    /// to that one change.
+    pub fn integrate_history_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(row) = row.filter(|row| row.kind == Kind::Past) else {
+            return;
+        };
+        let Some(number) = row
+            .change
+            .strip_prefix("change ")
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            return self.refuse("This revision names no changelist; use fcc".into(), cx);
+        };
+        self.press_from(format!("{}@{number},{number}", row.path), window, cx);
+    }
+
+    /// Takes the chosen submitted changelist within the listed depot scope as
+    /// the source to integrate, limited to that one change.
+    pub fn integrate_changelist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.listing.rows.get(self.cursor);
+        let Some(number) = row
+            .filter(|row| row.kind == Kind::Submitted)
+            .and_then(|row| row.path.parse::<u32>().ok())
+        else {
+            return self.refuse("Choose a submitted changelist first".into(), cx);
+        };
+        let Some((_, scope)) = self.listed.as_deref().and_then(query::changes_of) else {
+            return self.refuse("List changelists for a depot path first".into(), cx);
+        };
+        if scope.contains(['#', '@']) {
+            return self.refuse(
+                "Depot path: list changelists for a path without a revision first".into(),
+                cx,
+            );
+        }
+        self.press_from(format!("{scope}@{number},{number}"), window, cx);
     }
 
     pub fn new_label(cx: &mut Context<Self>) -> Entity<PathInput> {
@@ -708,14 +958,17 @@ impl Browser {
         }
     }
 
-    fn start(&mut self, task: Task, cx: &mut Context<Self>) {
+    pub(crate) fn start(&mut self, task: Task, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
         let shown = self.fields.read(cx);
-        let cfg = match shown.config(&self.cfg) {
-            Ok(cfg) => cfg,
-            Err(reason) => return self.refuse(reason, cx),
+        let cfg = match &task {
+            Task::StreamSave { cfg, .. } | Task::StreamDelete { cfg, .. } => cfg.0.clone(),
+            _ => match shown.config(&self.cfg) {
+                Ok(cfg) => cfg,
+                Err(reason) => return self.refuse(reason, cx),
+            },
         };
         let allowed = match &self.allowed {
             Some((to, root)) if *to == self.source => Some(root.clone()),
@@ -736,8 +989,14 @@ impl Browser {
             Task::Place(_) => ("Looking for the file…", false),
             Task::Rename(..) => ("Moving…", false),
             Task::Changes(..) => ("Comparing…", false),
-            Task::Integrate(_, _, true) => ("Looking what is new there…", false),
+            Task::Integrate(request, true) => match request.is_stream() {
+                true => ("Looking what would move between the streams…", false),
+                false => ("Looking what is new there…", false),
+            },
+            Task::Integrate(request, _) if request.is_stream() => ("Copying or merging…", false),
             Task::Integrate(..) => ("Integrating…", false),
+            Task::StreamSave { .. } => ("Saving the stream…", false),
+            Task::StreamDelete { .. } => ("Deleting the stream…", false),
             Task::Undo(_, true) => ("Looking what that changes…", false),
             Task::Undo(..) => ("Undoing…", false),
             Task::Switch(_) => ("Switching…", false),
@@ -748,11 +1007,16 @@ impl Browser {
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
+        self.running_kind = match &task {
+            Task::Integrate(request, _) if request.is_branch() => RunningKind::Branch,
+            Task::Integrate(request, _) if request.is_stream() => RunningKind::Stream,
+            _ => RunningKind::Other,
+        };
         self.acting = true;
         self.moving = None;
         let (doing, listed) = (task.clone(), self.listed.clone());
         // Its files are shown where they can be resolved and submitted.
-        let integrated = matches!(task, Task::Integrate(_, _, false) | Task::Undo(_, false));
+        let integrated = matches!(task, Task::Integrate(_, false) | Task::Undo(_, false));
         let seen = Arc::new(AtomicUsize::new(0));
         if counted {
             self.count(status, Arc::downgrade(&seen), cx);
@@ -766,7 +1030,9 @@ impl Browser {
                 | Task::Switch(_)
                 | Task::Tag(..)
                 | Task::ReadJob(_)
-                | Task::Job(_) => String::new(),
+                | Task::Job(_)
+                | Task::StreamSave { .. }
+                | Task::StreamDelete { .. } => String::new(),
                 // Read every time: someone may have moved the workspace.
                 _ => workspace::local_root(&workspace::read(&cfg, &cancel, proxy)?, &cfg.host)?,
             };
@@ -787,11 +1053,9 @@ impl Browser {
             if let Task::Place(path) = &doing {
                 return workspace::locate(&cfg, &root, path, &cancel, proxy).map(Step::Place);
             }
-            let integrate = |from: &str, to: &str, trial| {
-                workspace::integrate(&cfg, &root, from, to, trial, &cancel, proxy)
-            };
-            if let Task::Integrate(from, to, true) = &doing {
-                return integrate(from, to, true).map(Step::Plan);
+            if let Task::Integrate(request, true) = &doing {
+                return integrate::run(&cfg, &root, request, true, &cancel, proxy)
+                    .map(Step::Plan);
             }
             let undo = |number: &str, trial| {
                 workspace::undo(&cfg, &root, number, trial, &cancel, proxy)
@@ -804,8 +1068,18 @@ impl Browser {
                     let done = done.count();
                     format!("Changelist {number} undone here: {done}. Look at the open files, then submit")
                 }),
-                Task::Integrate(from, to, _) => integrate(from, to, false)
-                    .map(|done| format!("{}. Look at the open files, then submit", done.count())),
+                Task::Integrate(request, _) => {
+                    integrate::run(&cfg, &root, request, false, &cancel, proxy)
+                        .map(|done| format!("{}. Look at the open files, then submit", done.count()))
+                }
+                Task::StreamSave {
+                    cfg,
+                    original,
+                    updated,
+                } => streams::save(&cfg.0, original, updated, &cancel, proxy),
+                Task::StreamDelete { cfg, name } => {
+                    streams::delete(&cfg.0, name, &cancel, proxy)
+                }
                 Task::Place(_) | Task::Changes(..) | Task::Read(_) | Task::ReadJob(_) => {
                     unreachable!("answered above")
                 }
@@ -842,9 +1116,14 @@ impl Browser {
                 return Ok(Step::Done(said, None));
             }
             // Also after a failure: part of it may have been done.
-            let listing = match listed.filter(|_| !integrated) {
-                Some(path) => query::list(&cfg, &path, &cancel, proxy),
-                None => query::open_files(&cfg, &cancel, proxy),
+            let listing = match doing {
+                Task::StreamSave { .. } | Task::StreamDelete { .. } => {
+                    query::list(&cfg, query::STREAMS, &cancel, proxy)
+                }
+                _ => match listed.filter(|_| !integrated) {
+                    Some(path) => query::list(&cfg, &path, &cancel, proxy),
+                    None => query::open_files(&cfg, &cancel, proxy),
+                },
             };
             Ok(Step::Done(said, Some(listing)))
         });
@@ -854,7 +1133,13 @@ impl Browser {
                 this.acting = false;
                 this.ask = None;
                 // The connection may have been edited; its rows are gone then.
-                let same = this.fields.read(cx) == shown;
+                let target_same = match &task {
+                    Task::StreamSave { cfg, .. } | Task::StreamDelete { cfg, .. } => {
+                        Connection::of(&cfg.0) == this.fields.read(cx)
+                    }
+                    _ => true,
+                };
+                let same = this.fields.read(cx) == shown && target_same;
                 match this.settle(result, cx) {
                     Some(Step::Folder(root)) if same => {
                         let question = format!(
@@ -880,7 +1165,7 @@ impl Browser {
                         _ => {}
                     },
                     Some(Step::Plan(plan)) if same => match task {
-                        Task::Integrate(from, to, _) => this.show_plan(from, to, plan, cx),
+                        Task::Integrate(request, _) => this.show_plan(request, plan, cx),
                         Task::Undo(number, _) => this.show_undo(number, plan, cx),
                         _ => {}
                     },
@@ -899,11 +1184,28 @@ impl Browser {
                             }
                             this.relist(listing, cx);
                         }
+                        if matches!(
+                            task,
+                            Task::StreamSave { .. } | Task::StreamDelete { .. }
+                        ) && !target_same
+                        {
+                            return this.refuse(
+                                "Connection changed while this stream was open. Close it and open it again"
+                                    .into(),
+                                cx,
+                            );
+                        }
                         let submit = matches!(task, Task::Submit(_));
                         match said {
                             Ok(said) => {
                                 let used =
                                     matches!(task, Task::Edit(Edit::New(_) | Edit::Describe(..)));
+                                if matches!(
+                                    task,
+                                    Task::StreamSave { .. } | Task::StreamDelete { .. }
+                                ) {
+                                    this.stream_editor = None;
+                                }
                                 if matches!(task, Task::Tag(..)) {
                                     this.labelling = None;
                                     this.label = Self::new_label(cx);
@@ -960,12 +1262,12 @@ impl Browser {
         );
     }
 
-    fn show_plan(&mut self, from: String, to: String, plan: Integrated, cx: &mut Context<Self>) {
-        self.show_changes(format!("From {from} into {to}"), &plan.lines, cx);
+    fn show_plan(&mut self, request: Request, plan: Integrated, cx: &mut Context<Self>) {
+        self.show_changes(request.title(), &plan.lines, cx);
         // Without the list there is nothing to agree to.
         if self.preview.is_some() {
-            self.say(format!("{}. Integrate into {to}?", plan.count()), cx);
-            self.ask = Some(Ask::Integrate(from, to));
+            self.say(format!("{}. {}", plan.count(), request.ask_tail()), cx);
+            self.ask = Some(Ask::Integrate(request));
         }
     }
 
@@ -1105,19 +1407,79 @@ fn folder(browser: &Browser) -> Option<String> {
 
 /// Where `from` goes if the user typed `text`: a file keeps its name in a folder.
 fn into(from: &str, text: &str) -> Result<String, String> {
+    let (path, _) = integrate::split_selector(from);
     let text = query::depot_path(text.trim())?;
     let folder = ["/...", "/*", "/"]
         .iter()
         .find_map(|end| text.strip_suffix(end));
-    let to = match (from.strip_suffix("/..."), folder) {
+    let to = match (path.strip_suffix("/..."), folder) {
         (Some(_), folder) => format!("{}/...", folder.unwrap_or(&text)),
-        (None, Some(folder)) => format!("{folder}/{}", from.rsplit('/').next().unwrap_or(from)),
+        (None, Some(folder)) => format!("{folder}/{}", path.rsplit('/').next().unwrap_or(path)),
         (None, None) => text,
     };
-    match to == from {
+    match to == path {
         true => Err("Put another file or folder into Depot path; it may be a new one".into()),
         false => Ok(to),
     }
+}
+
+fn target_buttons(browser: &Browser, cx: &mut Context<Browser>) -> Div {
+    let idle = browser.running.is_none();
+    let label = match browser.ask {
+        Some(Ask::Integrate(..)) => "Confirm integrate",
+        _ => "Integrate here",
+    };
+    let here = button("integrate-here", label, idle).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| {
+            if this.ask.is_none() || event.click_count() < 2 {
+                this.press_integrate(cx);
+            }
+        },
+    ));
+    let stop = button("integrate-stop", "Do not integrate", idle)
+        .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx)));
+    div().flex().items_end().gap_3().child(here).child(stop)
+}
+
+fn allow_integration_folder(browser: &Browser, cx: &mut Context<Browser>) -> Option<Div> {
+    let Some(Ask::Folder(_, Task::Integrate(request, _))) = &browser.ask else {
+        return None;
+    };
+    let idle = browser.running.is_none();
+    let allow = button("act", "Allow this folder", idle).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| {
+            if event.click_count() < 2 {
+                this.press(cx);
+            }
+        },
+    ));
+    let mut row = div().flex().items_end().gap_3().child(allow);
+    if browser.from.is_none() {
+        let stop = button("integrate-stop", request.stop_label(), idle)
+            .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx)));
+        row = row.child(stop);
+    }
+    Some(row)
+}
+
+fn pending_integration(browser: &Browser, cx: &mut Context<Browser>) -> Option<Div> {
+    let Some(Ask::Integrate(request)) = &browser.ask else {
+        return None;
+    };
+    if !(request.is_branch() || request.is_stream()) {
+        return None;
+    }
+    let idle = browser.running.is_none();
+    let confirm = button("confirm-integration", request.confirm_label(), idle).on_click(
+        cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+            if event.click_count() < 2 {
+                this.confirm_integration(cx);
+            }
+        }),
+    );
+    let stop = button("cancel-integration", request.stop_label(), idle)
+        .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx)));
+    Some(div().flex().items_end().gap_3().child(confirm).child(stop))
 }
 
 /// The buttons for the chosen row and the listed folder.
@@ -1164,20 +1526,60 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
         });
         let mark = button("mark", "Mark to compare", browser.running.is_none())
             .on_click(cx.listener(|this, _, _, cx| this.mark(cx)));
-        return bar.child(
-            div()
-                .flex()
-                .gap_3()
-                .child(compare)
-                .when(browser.past(), |s| s.child(mark))
-                .children(marked)
-                .child(authors)
-                .when(!browser.past(), |s| s.child(history))
-                .child(back.on_click(cx.listener(|this, _, window, cx| {
-                    window.focus(&this.files.clone(), cx);
-                    this.close_history(cx);
-                }))),
-        );
+        let can_rev = row.is_some_and(|row| {
+            (row.kind == Kind::Past || row.kind == Kind::Depot)
+                && row
+                    .rev
+                    .strip_prefix('#')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let can_change = row.is_some_and(|row| {
+            row.kind == Kind::Past
+                && row
+                    .change
+                    .strip_prefix("change ")
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        let integrate_rev = button(
+            "integrate-rev",
+            "Integrate revision…",
+            can_rev && browser.running.is_none(),
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.integrate_revision(window, cx)));
+        let integrate_change = button(
+            "integrate-change",
+            "Integrate its change…",
+            can_change && browser.running.is_none(),
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.integrate_history_change(window, cx)));
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap_3()
+            .child(compare)
+            .when(browser.past(), |s| s.child(mark))
+            .children(marked)
+            .child(authors)
+            .child(integrate_rev)
+            .child(integrate_change)
+            .when(!browser.past(), |s| s.child(history))
+            .child(back.on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.files.clone(), cx);
+                this.close_history(cx);
+            })));
+        if browser.from.is_some() {
+            controls = controls.child(target_buttons(browser, cx));
+        }
+        let bar = bar.child(controls);
+        let bar = match allow_integration_folder(browser, cx) {
+            Some(row) => bar.child(row),
+            None => bar,
+        };
+        return match pending_integration(browser, cx) {
+            Some(row) => bar.child(row),
+            None => bar,
+        };
     }
     if browser.listed.as_deref() == Some(query::STREAMS) {
         return bar.child(streams(browser, cx));
@@ -1194,23 +1596,43 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 this.show_change_files(cx);
             },
         ));
-        let undo = match browser.ask {
-            Some(Ask::Folder(..)) => "Allow this folder",
+        let undo = match &browser.ask {
+            Some(Ask::Folder(_, task)) if matches!(task, Task::Undo(..)) => "Allow this folder",
             Some(Ask::Undo(_)) => "Confirm undo",
             _ => "Undo changelist",
         };
         let undo = button("undo", undo, ready).on_click(cx.listener(
-            |this, event: &gpui::ClickEvent, _, cx| match this.ask {
+            |this, event: &gpui::ClickEvent, _, cx| match &this.ask {
                 Some(_) if event.click_count() > 1 => {}
-                Some(Ask::Folder(..)) => this.press(cx),
+                Some(Ask::Folder(_, task)) if matches!(task, Task::Undo(..)) => this.press(cx),
+                Some(Ask::Folder(..)) => {}
                 _ => this.press_undo(cx),
             },
         ));
         let list = button("list-user", "List", browser.running.is_none())
             .on_click(cx.listener(|this, _, _, cx| this.list_changes(cx)));
+        let integrate = button("integrate-changelist", "Integrate changelist…", ready)
+            .on_click(cx.listener(|this, _, window, cx| this.integrate_changelist(window, cx)));
         let whose = labelled("User (empty: everyone)", &browser.whose);
         let line = div().flex().items_end().gap_3();
-        return bar.child(line.child(files).child(undo).child(whose).child(list));
+        let mut bar = bar.child(
+            line.child(files)
+                .child(undo)
+                .child(integrate)
+                .child(whose)
+                .child(list),
+        );
+        if browser.from.is_some() {
+            bar = bar.child(target_buttons(browser, cx));
+        }
+        bar = match allow_integration_folder(browser, cx) {
+            Some(row) => bar.child(row),
+            None => bar,
+        };
+        return match pending_integration(browser, cx) {
+            Some(row) => bar.child(row),
+            None => bar,
+        };
     }
     if let Some((change, _)) = browser.listed.as_deref().and_then(query::jobs_of) {
         return bar.child(jobs(browser, change, cx));
@@ -1426,34 +1848,59 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             }
         }),
     );
-    let here = match browser.ask {
-        Some(Ask::Integrate(..)) => "Confirm integrate",
-        _ => "Integrate here",
+    let folder_stop = match &browser.ask {
+        Some(Ask::Folder(_, Task::Integrate(request, _))) if browser.from.is_none() => {
+            Some(request.stop_label())
+        }
+        _ => None,
     };
-    let here = button("integrate-here", here, idle).on_click(cx.listener(
-        |this, event: &gpui::ClickEvent, _, cx| {
-            if this.ask.is_none() || event.click_count() < 2 {
-                this.press_integrate(cx);
-            }
-        },
-    ));
-    let stop = button("integrate-stop", "Do not integrate", idle)
-        .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx)));
     let buttons = match browser.from.is_some() {
-        true => buttons.child(here).child(stop),
+        true => buttons.child(target_buttons(browser, cx)),
         // An open text needs the room more.
-        false => buttons.when(browser.listed.is_some() && browser.preview.is_none(), |s| {
-            s.child(from)
-                .child(from_all)
-                .child(label_file)
-                .child(label_all)
-        }),
+        false => buttons
+            .when(folder_stop.is_some(), |s| {
+                s.child(
+                    button(
+                        "integrate-stop",
+                        folder_stop.unwrap_or("Do not integrate"),
+                        idle,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx))),
+                )
+            })
+            .when(browser.listed.is_some() && browser.preview.is_none(), |s| {
+                s.child(from)
+                    .child(from_all)
+                    .child(label_file)
+                    .child(label_all)
+            }),
     };
+    let branch_controls = (browser.from.is_none()
+        && browser.listed.is_some()
+        && browser.preview.is_none())
+    .then(|| {
+        let branch = labelled("Branch spec", &browser.branch);
+        let integrate = button("integrate-branch", "Integrate branch", idle)
+            .on_click(cx.listener(|this, _, _, cx| this.press_branch(false, cx)));
+        let reverse = button(
+            "integrate-branch-reverse",
+            "Integrate branch backwards",
+            idle,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.press_branch(true, cx)));
+        div()
+            .flex()
+            .items_end()
+            .gap_3()
+            .child(branch)
+            .child(integrate)
+            .child(reverse)
+    });
     // Differences get the room of the lines below; closing them brings it back.
     let reading = browser.preview.as_ref().is_some_and(|text| text.changes) && !moving;
     let settle = open && unresolved(browser).is_some();
     let bar = bar.when(settle, |s| s.child(line().flex_wrap().children(resolves)));
-    bar.child(buttons).when(open && !reading, |s| {
+    let bar = bar.child(buttons).when(open && !reading, |s| {
         let label = match number {
             0 => "Description (Ctrl+Enter submits)",
             _ => "Description (empty: keep the present one; Ctrl+Enter submits)",
@@ -1481,7 +1928,15 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 ),
         )
         .child(line().children([place, create, read, describe, remove]))
-    })
+    });
+    let bar = match branch_controls {
+        Some(row) => bar.child(row),
+        None => bar,
+    };
+    match pending_integration(browser, cx) {
+        Some(row) => bar.child(row),
+        None => bar,
+    }
 }
 
 /// The field to search with, above the other buttons.
@@ -1650,19 +2105,77 @@ fn streams(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             }
         },
     ));
-    let asked = matches!(browser.ask, Some(Ask::Folder(..)));
-    let newest = match asked {
+    let sync_folder = matches!(
+        &browser.ask,
+        Some(Ask::Folder(_, task)) if matches!(task, Task::File(Action::Sync, _))
+    );
+    let newest = match sync_folder {
         true => "Allow this folder",
         false => "Get newest of whole workspace",
     };
     let newest = button("sync-workspace", newest, idle).on_click(cx.listener(
-        |this, event: &gpui::ClickEvent, _, cx| match this.ask {
-            Some(Ask::Folder(..)) if event.click_count() < 2 => this.press(cx),
+        |this, event: &gpui::ClickEvent, _, cx| match &this.ask {
+            Some(Ask::Folder(_, task))
+                if event.click_count() < 2 && matches!(task, Task::File(Action::Sync, _)) =>
+            {
+                this.press(cx)
+            }
             Some(Ask::Folder(..)) => {}
             _ => this.act(Action::Sync, "//...".into(), cx),
         },
     ));
-    div().flex().gap_3().child(switch).child(newest)
+    let chosen = row.is_some_and(|row| row.kind == Kind::Stream);
+    let new_stream = button("new-stream", "New stream…", idle)
+        .on_click(cx.listener(|this, _, window, cx| this.open_new_stream(false, window, cx)));
+    let new_child = button("new-child-stream", "New child stream…", idle && chosen)
+        .on_click(cx.listener(|this, _, window, cx| this.open_new_stream(true, window, cx)));
+    let edit = button("edit-stream", "Edit stream…", idle && chosen)
+        .on_click(cx.listener(|this, _, window, cx| this.open_stream_editor(window, cx)));
+    let create_line = div()
+        .flex()
+        .items_end()
+        .gap_3()
+        .child(labelled("New stream path", &browser.stream_new))
+        .child(new_stream)
+        .child(new_child)
+        .child(edit);
+    let parent = labelled(
+        "Parent override (empty: own parent)",
+        &browser.stream_parent,
+    );
+    let copy_to = button("copy-to-parent", "Copy to parent", idle && chosen)
+        .on_click(cx.listener(|this, _, _, cx| this.press_stream_change(Verb::Copy, false, cx)));
+    let copy_from = button("copy-from-parent", "Copy from parent", idle && chosen)
+        .on_click(cx.listener(|this, _, _, cx| this.press_stream_change(Verb::Copy, true, cx)));
+    let merge_to = button("merge-to-parent", "Merge to parent", idle && chosen)
+        .on_click(cx.listener(|this, _, _, cx| this.press_stream_change(Verb::Merge, false, cx)));
+    let merge_from = button("merge-from-parent", "Merge from parent", idle && chosen)
+        .on_click(cx.listener(|this, _, _, cx| this.press_stream_change(Verb::Merge, true, cx)));
+    let transfer_line = div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_3()
+        .child(parent)
+        .child(copy_to)
+        .child(copy_from)
+        .child(merge_to)
+        .child(merge_from);
+    let bar = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().flex().gap_3().child(switch).child(newest))
+        .child(create_line)
+        .child(transfer_line);
+    let bar = match allow_integration_folder(browser, cx) {
+        Some(row) => bar.child(row),
+        None => bar,
+    };
+    match pending_integration(browser, cx) {
+        Some(row) => bar.child(row),
+        None => bar,
+    }
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -1686,4 +2199,8 @@ fn an_integration_target_is_a_file_or_folder_like_its_source() {
     assert!(into("//d/m/...", "//d/m/*").is_err());
     assert!(into("//d/m/a", "//d/m/...").is_err());
     assert!(into("//d/m/a", "-f").is_err());
+    // Selectors stay with the source and do not change the target name.
+    assert_eq!(into("//d/m/a#2", "//d/r/").unwrap(), "//d/r/a");
+    assert_eq!(into("//d/m/...@7,7", "//d/r").unwrap(), "//d/r/...");
+    assert_eq!(into("//d/m/a@7,7", "//d/r/b").unwrap(), "//d/r/b");
 }

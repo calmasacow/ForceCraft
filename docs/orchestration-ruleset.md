@@ -46,6 +46,11 @@ Owner: the user. The orchestrator and subagents operate under these rules.
 2. Write a brief with: absolute workspace path, task id, goal, context, files
    allowed, files forbidden, acceptance criteria, allowed checks, and the
    report format.
+   Apply the claiming gate before edits: the owner posts `CLAIM` via
+   `scripts/issueboard.py claim` (GitHub Issue Status **Todo**), then a
+   `STATUS` when work starts (Issue Status **In progress**). If the claim is
+   released, `unclaim` returns the Issue Status to **Todo**; `READY` sets
+   **In review**. Untouched backlog items remain **Backlog**.
 3. The agent implements scoped changes and runs targeted checks.
 4. The agent reports files, behavior, tests and unresolved items. No commit.
 5. The orchestrator reviews the diff, fixes integration gaps if needed, and
@@ -144,7 +149,9 @@ Rules:
 
 ```text
 Workspace: /home/alessio/OpenCodeProjects/p4d/ForceCraft
-Board: check `python3 scripts/issueboard.py list`; claim #N before editing;
+Board: check `python3 scripts/issueboard.py list`; claim #N before editing
+       (claim gate: post CLAIM and set the issue UI status Todo; post STATUS
+       and set In progress when work starts; if unclaimed, return to Todo);
        do not touch a claimed issue or its owned files.
 Task: [PENDING] #N <name>
 Goal: <one paragraph>
@@ -306,8 +313,10 @@ in dependency order so earlier items unblock later ones.
   issue #2; metadata epic: #1; claimed work is visible on the board.
 - Issue/PR templates live in `.github/`. Every issue records goal, non-goals,
   owns/off-limits, dependencies, acceptance, checks and evidence. Owners post
-  CLAIM/STATUS/BLOCKED/HANDOFF/READY comments; only the orchestrator gates and
-  merges.
+  CLAIM/STATUS/BLOCKED/HANDOFF/READY comments and keep the GitHub Issue Status
+  UI field current (`Todo` on claim, `In progress` when work starts, `Todo` if
+  unclaimed, `In review` on READY, `Done` when merged); only the orchestrator
+  gates and merges.
 - A hotspot file has one active owner. Cross-cutting changes land as their own
   interface issue before consumers start.
 

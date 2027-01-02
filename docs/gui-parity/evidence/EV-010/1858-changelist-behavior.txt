@@ -1,0 +1,178 @@
+EV-010 1858 — Changelist lifecycle wording and pending describe (issue #743, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #743
+Type:         behavior
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160, observed from the outside only; ForceCraft working
+              build of branch issue/743-changelist-parity merged with master
+              4fb760d.
+
+Per-command behavior
+--------------------
+
+change: opened -c / opened attribution
+  Before: opened -c listed files without the owning user and workspace.
+  After:  selection forms that depart from the implicit current client show
+          " by user@client": -c with a numbered changelist, -a, -u and -C.
+          Plain opened, -m, and -c default stay unattributed. A locked row
+          places the attribution before *locked* / *exclusive*. Reference
+          probes observed:
+            //depot/wn/a.txt#1 - edit change 2 (text) by user@ws
+            //depot/d/a.txt#1 - edit change 2 (text) by user@ws *locked*
+            //depot/d/b.txt#1 - edit default change (text)
+          while plain opened, -m and -c default showed no attribution.
+
+change: reopen
+  Before: reopening a file moved to the default changelist printed only
+          "reopened"; the default change was left empty.
+  After:  moving to default prints "reopened; default change". Moving back
+          to a numbered change prints "reopened; change N" (unchanged case
+          already matched). Reopening with the same change and no type
+          change still prints "nothing changed". A combined move and type
+          request prints the type before the changelist, e.g.
+          "reopened; type text+w; change 2".
+
+change: retype
+  Before: reopen -t text+x printed "reopened; type text+x; change 27",
+          keeping an unrelated change suffix and the uncanonical type; the
+          submitted head then reported text+x in files.
+  After:  a full type request uses a reopen-specific canonical display form,
+          independent of the typemap applied-type helper: a text-storage
+          base carries the compatibility +C marker unless F selects full
+          storage, and modifiers follow the reference order
+          storage, k/ko, l, S<n>, m, w, x. Examples observed from the
+          reference and produced now:
+            text+xw          -> text+Cwx
+            text+wx          -> text+Cwx
+            text+kx / text+xk -> text+Ckx
+            text+kw / text+wk -> text+Ckw
+            text+ko          -> text+Cko
+            text+S2x / xS2   -> text+CS2x
+            text+S2w / wS2   -> text+CS2w
+            text+S2k / kS2   -> text+CkS2
+            text+S2l / lS2   -> text+ClS2
+            text+lx / xl     -> text+Clx
+            text+S2kwlx      -> text+CklS2wx
+            text+mwxl        -> text+Clmwx
+            text+xwlmS2      -> text+ClS2mwx
+            text+F / xF      -> text+F / text+Fx
+            binary+x / +l    -> binary+x / binary+l
+            text             -> text+C
+          A partial +modifier merges onto the current type and is
+          canonicalised by the same helper: after text+Cx, +w gives
+          text+Cwx and +k gives text+Ckx; after text+Cwx, +k gives
+          text+Ckwx; after text+Ckwx, +l gives text+Cklwx; after
+          text+Cklwx, +S2 gives text+CklS2wx. A partial +x still merges
+          onto the current type. The change suffix is emitted only when the
+          changelist actually changes, so retype prints
+          "reopened; type text+Cx". A second identical retype (including
+          explicit text+Cx) prints "nothing changed". Submitted files now
+          report text+Cx, closing change: files as well.
+
+change: describe pending
+  Before: describe -s <pending> had no pending marker and listed no files
+          for a pending change whose files were open in it.
+  After:  a non-submitted change has " *pending*" after the date and lists
+          its currently open files combined with any recorded change files,
+          sorted, deduplicated and truncated by -m in depot order:
+            Change 5 by alice@wsa on <DATE> <TIME> *pending*
+            Affected files ...
+            ... //depot/a.txt#1 edit
+            ... //depot/d.txt#1 edit
+            ... //depot/new.txt#1 add
+          The revision is the workspace have revision (#1 when none is
+          recorded), matching reference probes with a head revision 2 and
+          a workspace revision 1; a new add lists #1 add. With two open
+          files a.txt and b.txt at workspace revision 2, reference
+          describe -s -m 1 lists only "//depot/a.txt#2 edit"; the merged
+          ForceCraft output matches and -m 2 lists both. Submitted changes
+          keep the recorded revision list and no pending marker. The shelf
+          -S view from master #744 remains unchanged and still shows its
+          pending/shelved header and Shelved files section.
+
+change: submit again / submit empty / delete twice
+  Before: a second submit printed "No files to submit."; deleting or
+          submitting a deleted change printed "28 - no such changelist."
+          with exit 0 for delete; submitting a deleted change printed
+          "No files to submit.".
+  After:  submit -c <existing submitted> prints
+            Change N is already committed.        (stderr, exit 1)
+          submit -c <unknown or deleted> prints
+            Change N unknown.                     (stderr, exit 1)
+          change -d <unknown or deleted> prints
+            Change N unknown.                     (stderr, exit 1)
+          change -d <submitted> prints
+            Change N is already committed.        (stderr, exit 1)
+          submit -c <pending with no open files> prints
+            Submitting change N.                   (stdout)
+            No files to submit.                    (stderr, exit 1)
+          The default-changelist empty submit and a partial submit naming a
+          file in a numbered change keep their existing reference wording
+          and exit status.
+
+Description handling
+--------------------
+  Before: a description entered through a change form was stored without
+          its final line ending, so short listings showed 'numbered' while
+          the reference showed 'numbered ' (the newline rendered as the
+          trailing space). Non-tagged filelog also printed the whole
+          description instead of the reference 31-byte short form.
+  After:  the Description field of a change form keeps its last line end
+          when the description is non-empty. Non-tagged changes and filelog
+          short listings (tagged already used the shared short helper) take
+          at most 31 bytes on a character boundary, then turn newlines and
+          tabs into spaces, preserving the trailing space:
+            'numbered '
+          The 31-byte limit still never splits a character: 29 ASCII bytes
+          followed by a two-byte character includes it at 31 bytes, while
+          30 ASCII bytes followed by a two-byte character stops at 30.
+          A reference probe with the description "a very long description
+          that exceeds thirty one bytes" printed 'a very long description
+          that ex' in both changes and filelog; ForceCraft now matches both.
+          This closes the trailing-space difference in end: changes; the
+          end: changes label was removed because that case now matches.
+
+Per-case reference probes
+-------------------------
+  Probe inputs: fresh reference server and client 2026.2 roots, user and
+  workspace specs, seeded text files at revisions 1 and 2, form-created
+  numbered changes, edit/reopen/retype/submit/delete sequences, files opened
+  for edit across the complete modifier set, and a second reference
+  workspace with a file opened at head revision 2 after syncing revision 1.
+  Representative observed results:
+    opened -c 2                    -> ... by user@ws on every selected row
+    opened -a / -u / -C            -> ... by user@ws
+    opened -m 1 / plain            -> no attribution
+    opened -c default (default)    -> no attribution
+    opened -c 2 (locked)           -> (text) by user@ws *locked*
+    reopen -c default              -> reopened; default change
+    reopen -c 2                    -> reopened; change 2
+    reopen -c 2 -t +w              -> reopened; type text+w; change 2
+    reopen -t text+x               -> reopened; type text+Cx
+    reopen -t text+Cx (same type)  -> nothing changed
+    reopen -t text+xw / wx         -> reopened; type text+Cwx
+    reopen -t text+S2kwlx          -> reopened; type text+CklS2wx
+    reopen -t text+xF              -> reopened; type text+Fx
+    reopen -t +w after text+Cx     -> reopened; type text+Cwx
+    reopen -t +k after text+Cx     -> reopened; type text+Ckx
+    reopen -t binary               -> reopened; type binary
+    files after retype/submit      -> ... (text+Cx)
+    describe -s <pending>          -> header *pending*, open files listed
+    describe -s <pending, add>     -> ... //depot/d/new.txt#1 add
+    describe -s <pending, rev 2>   -> ... //depot/d/a.txt#1 edit (have rev)
+    describe -s -m 1 <2 opens>     -> ... //depot/d/a.txt#2 edit only
+    describe -s -S <shelf>         -> pending header, Shelved files section
+    submit -c <submitted>          -> Change N is already committed.
+    submit -c <deleted/unknown>    -> Change N unknown.
+    change -d <deleted/unknown>    -> Change N unknown.
+    change -d <submitted>          -> Change N is already committed.
+    submit -c <pending empty>      -> Submitting change N. / No files to submit.
+    change form description        -> stored with a final newline;
+                                      short listing 'numbered '
+    form description end cases     -> two-line and no-final-newline forms
+                                      still list with the trailing space
+    long filelog description       -> 'a very long description that ex'
+
+Every release tag remains a testing-only build not for production or
+important data.

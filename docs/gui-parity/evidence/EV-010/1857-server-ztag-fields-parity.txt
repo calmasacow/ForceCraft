@@ -1,0 +1,126 @@
+Structured-answer comparison and parity run for issue #741
+Date: 2027-01-01
+Linux x86_64. Reference server 2026.2, build 3151160, with its matching client.
+
+## Structured probes (reference vs ForceCraft)
+
+Fresh matching roots and workspaces were driven side by side with the reference
+client. After normalising paths, addresses, dates/times and server version,
+the following `-ztag` commands matched field names, values and order:
+
+  info (apart from the boundaries below), info -s
+  have
+  opened, opened -s
+  status, status -s
+  client -o, workspace form, clients
+  user -o
+  describe -s 1, describe -s 1 2
+  review
+  verify //depot/file.txt
+  resolve -n, resolve, resolved
+  protects (with -a, -u, -m and file operands)
+  fstat, files, filelog, print -q, annotate, sizes
+  counters, keys, key, depots, labels, branches, users, groups, jobs, streams
+
+`opened -s` now answers with only:
+
+  depotFile, action, change, user, client
+
+`status` now lists opened files with the reference seven fields:
+
+  depotFile, clientFile, localFile, workRev, action, change, type
+
+and reconcile adds carry the normalised type (`text` for a plain new file,
+`text+x` for an executable new file); `status -s` emits one
+`//depot/newdir/...` summary record per subdirectory with `workRev none` and
+`type unset`.
+
+`review` records are `change user email name`; `verify` records are
+`depotFile rev action change type digest fileSize expectedDigest expectedFileSize`;
+`resolve -n` and interactive previews carry
+`clientFile fromFile startFromRev endFromRev resolveType resolveFlag contentResolveType`
+(`3waytext` for a text merge prompt, `2wayraw` for binary sides and direct
+`-at`/`-ay` picks, text or binary); `resolved` carries
+`path toFile fromFile startToRev endToRev startFromRev endFromRev how resolveType`.
+
+Status behaviour, including the `-A` and subdirectory cases, was re-probed
+against the reference server:
+
+- `status -A` opens files instead of previewing: used files become open for
+  `edit`/`delete` and untracked files for `add`, matching `opened` afterwards;
+  its structured records keep the status field shape and plain lines use local
+  paths.
+- From a subdirectory, `status`, `status -s` and `reconcile -n` only emit
+  entries under that directory; root-level opened, changed, deleted and added
+  files are omitted, and `localFile` is relative to the command directory.
+- Structured `status -s` orders opened records first, then the sorted merge of
+  non-add reconcile records and `dir/...` summaries, then ungrouped adds sorted
+  by local path; plain status lines sort all plan entries by local path.
+- `status -a -s`, `status -A -s`, `status -A -a/-e/-d` and other mixed summary
+  or all/subset combinations exit 1 with the reference usage line.
+- `status -n` and `status -A -n` exit 1 with the Usage line followed by
+  `Invalid option: -n.` and leave opened state unchanged; `reconcile -n` and
+  `clean -n` remain valid.
+- A typemap row such as `text+x //depot/tx/...` makes status preview report
+  `type text+x` for a new file, matching the actual open path.
+- `info` emits `depotStats` after `resourcePressureMem` for non-short
+  marshalled requests (`-G`, `-Mj -ztag`, which carry `specstring`) with the
+  readable counter body; marshalled `info -s` and plain `-ztag info` omit it
+  (the reference also omits it on its first request before the counter cache
+  exists; this server limits it to non-short marshalled form requests). The
+  opaque `depotStatsEnc` field remains an explicit boundary.
+
+`-Mj -ztag` was checked for have, opened -s, status, review, verify, client -o
+and info; all matched after the same normalisation, with `depotStats` present
+in non-short `-G info` and `-Mj -ztag info` after `resourcePressureMem` and
+absent from marshalled `info -s`.
+
+`info` differs only in environment/boundary fields: server address spelling
+(`localhost` vs loopback address), random dataset ID, and the deliberately
+omitted `memoryManager`, `transportInfo` and `depotStatsEnc` fields.
+
+## Typemap application
+
+Both servers applied the same typemap rows to new files. Reference and
+ForceCraft agreed on all 18 supported rows (including `text`, `text+x`,
+`text+C`, `text+F`, `text+l`, `text+Sw`, `text+ko`, `binary`, `binary+C`,
+`binary+Cl`, `apple+Cw`, `resource+Ck`, `unicode`, `ctext`, `cxtext`, `xtext`,
+`ubinary`, `tempobj`). ForceCraft's existing refusal of `+D`/`+X` typemap rows
+is unchanged.
+
+## Form round-trips
+
+`-G form -o` output was modified by a script and fed back with `-G form -i`.
+The changed value was read back identically on reference and ForceCraft for
+client, label, branch, job, group, depot, stream, user, typemap and protect
+forms; the change form key layout also matched. Plain form output was left
+unchanged. A legacy database with a non-empty protections table and no stored
+`protects_time` returns a non-zero `Update` value on load (database file time,
+persisted on the next save), so the protections form keeps that field.
+
+## Parity harness
+
+Command shape:
+
+  P4D_BIN=... P4BIN=... SERVER_BIN=target/release/forcecraft \
+    scripts/parity-server.sh --keep --timeout 20
+
+Result after merging master (#742/#744/#750) and the review fixes:
+
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.UF6dZS
+
+`scripts/parity-server.known` was not edited by this issue; it inherits the 15
+entries from master (#740/#742/#744 removed fifteen of the original 30), and
+no previously passing case regressed.
+
+## Boundaries
+
+- `info` omits `memoryManager` and `transportInfo` as documented in 1855, and
+  omits `depotStatsEnc` as an opaque-signature boundary.
+- A cold or restarted reference server omits `depotStats` until its counter
+  cache is populated while ForceCraft always reports it for non-short
+  marshalled requests.
+- `protects -g NAME` for a nonexistent group remains governed by the existing
+  protection filter in `Server/src/protects.rs`; options/files and structured
+  field order match for existing rules.

@@ -1,0 +1,231 @@
+EV-010 1864 — Deleted-file, revert/disk and merge/sync behavior (issue #746, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #746
+Type:         behavior
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; disposable roots, homes, tickets and workspaces;
+              ForceCraft server built from branch
+              issue/746-delete-merge-wording.
+
+Per-case probes were run against the reference server and client on disposable
+roots and against ForceCraft with the same command sequences. The reference
+outputs below are the observed stdout, stderr and exit statuses; no repository
+files or release artifacts were modified by the probes.
+
+delete: files -e
+----------------
+Reference probes:
+  files -e //depot/wd/c.txt        exit 0
+    stdout: (empty)
+    stderr: //depot/wd/c.txt - no such file(s).
+  files -e //depot/wd/c.txt#1      exit 0
+    stdout: //depot/wd/c.txt#1 - add change 1 (text)
+    stderr: (empty)
+  files -e //depot/wd/c.txt#2      exit 0
+    stdout: (empty)
+    stderr: //depot/wd/c.txt#2 - no such file(s).
+  files -e //depot/d/c...          exit 0
+    stdout: (empty)
+    stderr: //depot/d/c... - no such file(s).
+  files //depot/wd/c.txt           exit 0
+    stdout: //depot/wd/c.txt#2 - delete change 4 (text)
+
+Before: ForceCraft returned exit 0 with empty stdout and stderr for the
+deleted-only operand.
+
+After: ForceCraft reports the same no-such-file line with the typed operand,
+for both its own client and another client. A live revision selected by `#1`
+or `-e` with a live head still lists its row; a deletion revision is excluded
+from `files -e` and does not count as a match. The ordinary `files` listing
+still shows the head delete row.
+
+delete: edit old
+----------------
+Reference probes:
+  sync //depot/wd/c.txt#1            exit 0
+    stdout: //depot/wd/c.txt#1 - added as <WORKSPACE>/wd/c.txt
+  edit wd/c.txt                      exit 0
+    stdout: //depot/wd/c.txt#1 - opened for edit
+            ... //depot/wd/c.txt - warning: edit of deleted file
+    stderr: (empty)
+  revert wd/c.txt before submit      exit 0
+    stdout: //depot/wd/c.txt#1 - was edit, reverted
+
+Before: the edit opened at the workspace revision but the second line said
+`... //depot/wd/c.txt - must sync/resolve #2 before submitting`.
+
+After: when the depot head is a deletion and the edit is opened at an older
+revision, the warning line is `%depotFile% - warning: %action% of deleted
+file` (rendered as `... //depot/wd/c.txt - warning: edit of deleted file`).
+A newer non-deleted head keeps the existing `must sync/resolve` warning.
+Opening a deleted path with no workspace copy still reports `file(s) not on
+client.`; the deliberate refusal of an outdated delete-open at submit time is
+unchanged (EV-010 1816).
+
+disk: revert
+------------
+Reference probes:
+  edit wc/a.txt wc/b.txt; remove wc/a.txt from disk; modify wc/b.txt;
+  submit -d missing                  exit 1
+    stdout: Submitting change 6.
+            Locking 2 files ...
+            edit //depot/wc/a.txt#2
+            edit //depot/wc/b.txt#2
+    stderr: open for read: <WORKSPACE>/wc/a.txt: No such file or directory
+            Submit aborted -- fix problems then use 'p4 submit -c 6'.
+            Some file(s) could not be transferred from client.
+  opened                             exit 0
+    stdout: //depot/wc/a.txt#1 - edit change 2 (text) *locked*
+            //depot/wc/b.txt#1 - edit change 2 (text) *locked*
+  revert //...                       exit 0
+    stdout: //depot/wc/a.txt#1 - was edit, unlocked and reverted
+            //depot/wc/b.txt#1 - was edit, unlocked and reverted
+    stderr: (empty)
+  edit d/b.txt; lock d/b.txt; revert d/b.txt   exit 0
+    stdout: //depot/d/b.txt#1 - was edit, unlocked and reverted
+  edit d/b.txt; revert d/b.txt (unlocked)      exit 0
+    stdout: //depot/d/b.txt#1 - was edit, reverted
+
+Before: ForceCraft left the aborted submit's opens unlocked and reported
+`was edit, reverted` for both files.
+
+After: a submit marks the files it locks for transfer as locked and leaves
+them locked when the client aborts; revert reports `unlocked and reverted`
+(and the matching `unlocked and cleared/deleted/abandoned` forms) for locked
+opens, while an ordinary unlocked revert keeps `was edit, reverted`. Revert
+still removes the open records and restores the workspace revision.
+
+merge: outdated submit
+----------------------
+Reference probes:
+  edit wg/a.txt at have #1 while head is #2; submit -d outdated   exit 1
+    stdout: Submitting change 10.
+            //depot/wg/a.txt - must resolve before submitting
+            //depot/wg/a.txt - must resolve #2
+    stderr: Out of date files must be resolved or reverted.
+            Submit failed -- fix problems above then use 'p4 submit -c 10'.
+  have wg/a.txt                      exit 0
+    stdout: //depot/wg/a.txt#1 - <WORKSPACE>/wg/a.txt
+  opened                             exit 0
+    stdout: //depot/wg/a.txt#2 - edit change 10 (text)
+  edit d/z.txt at have #1 while head is #3; submit -d outdated    exit 1
+    stdout: Submitting change 9.
+            //depot/d/z.txt - must resolve before submitting
+            //depot/d/z.txt - must resolve #2,#3
+    stderr: Out of date files must be resolved or reverted.
+            Submit failed -- fix problems above then use 'p4 submit -c 9'.
+  existing pending merge on f plus outdated g; submit -d mixed    exit 1
+    stdout: Submitting change 3.
+            //probews/d/f.txt - must resolve //depot/d/f.txt#2
+            //depot/d/g.txt - must resolve before submitting
+            //depot/d/g.txt - must resolve #2
+    stderr: Out of date files must be resolved or reverted.
+            Merges still pending -- use 'resolve' to merge files.
+            Submit failed -- fix problems above then use 'p4 submit -c 3'.
+
+Before: ForceCraft sent the client-syntax pending-merge line for the outdated
+file, printed `Merges still pending -- use 'resolve' to merge files.`, and
+advanced the recorded workspace revision to the head while refusing.
+
+After: ForceCraft distinguishes pending merge records from newly out-of-date
+open files. Pending merge lines come first, followed by the reference
+out-of-date pair per file (`must resolve before submitting` and `must resolve
+<range>`, including `#2,#3` spans). The out-of-date error precedes the merge
+pending error, and the submit-failed line follows in reference order. The
+refused submit moves the open file into the pending change and records the
+resolve, but leaves the workspace revision at the old one; `opened` shows the
+newer revision to resolve and the pending working copy stays intact. Exit 1
+and the pending change are unchanged from before.
+
+merge: sync
+-----------
+Reference probes:
+  after the refused outdated submit above:
+    sync wg/a.txt                    exit 0
+      stdout: //depot/wg/a.txt#2 - is opened and not being changed
+      stderr: (empty)
+    have wg/a.txt after sync         exit 0
+      stdout: //depot/wg/a.txt#2 - <WORKSPACE>/wg/a.txt
+    sync wg/a.txt again              exit 0
+      stdout: (empty)
+      stderr: wg/a.txt - file(s) up-to-date.
+  open edit at have #3 while head #4, with no pending resolve:
+    sync file.txt                    exit 0
+      stdout: //depot/file.txt#4 - is opened and not being changed
+              ... //depot/file.txt - must resolve #4 before submitting
+  open edit with a pending resolve for #2, then head moves to #3:
+    sync file.txt                    exit 0
+      stdout: //depot/file.txt#3 - is opened and not being changed
+              ... //depot/file.txt - must resolve #3 before submitting
+
+Before: ForceCraft saw the advanced workspace revision as equal to the head
+and answered `wg/a.txt - file(s) up-to-date.` on stderr.
+
+After: with the workspace at the old revision and an unresolved sync record
+already covering the requested revision, sync reports `is opened and not
+being changed` on stdout, advances the workspace revision to #2, and does not
+repeat the resolve warning; a second sync is up-to-date. Starting without a
+pending record still prints both the opened line and the `must resolve`
+warning, and a later head move prints the new warning again.
+
+PR #765 blind-review follow-up
+------------------------------
+Reference probes on disposable roots confirmed the additional boundaries:
+
+- `files -e` on existing files with a missing revision or date mark keeps the
+  mark-specific wording while deleted-only matches keep no-such-file wording:
+    files -e //depot/d/b.txt#99        exit 0
+      stdout: (empty)
+      stderr: //depot/d/b.txt#99 - no file(s) at that revision.
+    files -e //depot/d/b.txt@2027/01/01  exit 0
+      stdout: (empty)
+      stderr: //depot/d/b.txt@2027/01/01 - no file(s) as of that date.
+    files -e //depot/d/a.txt (deleted) exit 0
+      stdout: (empty)
+      stderr: //depot/d/a.txt - no such file(s).
+- Own-client `files -e` excludes deleted rows before `-m` truncation, treats
+  `-m 0` as unlimited, and reports each operand independently:
+    files -e -m 1 //depot/d/...       stdout: //depot/d/b.txt#1 - add ...
+    files -e -m 2 //depot/d/...       stdout: //depot/d/b.txt#1 - add ...
+                                             //depot/d/c.txt#1 - add ...
+    files -e -m 0 //depot/d/a.txt     stdout: (empty)
+                                     stderr: //depot/d/a.txt - no such file(s).
+    files -e -m 0 //depot/d/...       stdout: all live rows
+    files -m 0 //depot/d/...          stdout: all rows including delete
+    files -e //depot/d/a.txt //depot/d/b.txt
+      stdout: //depot/d/b.txt#1 - add ...
+      stderr: //depot/d/a.txt - no such file(s).
+- Repeating `submit -c N` before sync reports the pending merge only:
+    submit -c 5                       exit 1
+      stdout: Submitting change 5.
+              //probews/d/b.txt - must resolve //depot/d/b.txt#2
+      stderr: Merges still pending -- use 'resolve' to merge files.
+              Submit failed -- fix problems above then use 'p4 submit -c 5'.
+  The workspace revision remains #1 and no new out-of-date lines or resolve
+  records are added.
+- Editing an old revision whose head action is `move/delete` reports the moved
+  warning:
+    edit //depot/d/mv1.txt#1          exit 0
+      stdout: //depot/d/mv1.txt#1 - opened for edit
+              ... //depot/d/mv1.txt - warning: edit of moved file
+  A `delete` head keeps `warning: edit of deleted file`; other newer heads keep
+  `must sync/resolve`.
+
+Residual boundaries
+-------------------
+- The deliberate outdated delete-open refusal documented in EV-010 1816 is
+  unchanged; conflict-resolution algorithms and delete-open semantics were not
+  altered.
+- Only the five named parity cases changed. The pre-merge branch left 10 known
+  differences (eight changelist cases and the two undo end-state cases). After
+  merging current master, #743 removed the eight changelist labels and `end:
+  changes`, leaving only `end: verify` in scripts/parity-server.known; master's
+  shelf, move, structured-field and timezone changes are preserved.
+- Merging current master keeps the structured-answer, status and protection
+  changes from #741 and the #744 normalization rule for the reference parity
+  harness.
+- A path that an edit opens without any recorded workspace revision keeps the
+  existing fallback behavior.
+- Every release tag remains a testing-only build not for production or
+  important data.

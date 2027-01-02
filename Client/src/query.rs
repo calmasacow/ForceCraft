@@ -132,6 +132,7 @@ pub fn records(
                 session
                     .with_output(OutputOptions {
                         format: Format::Json,
+                        legacy: true,
                         ..Default::default()
                     })
                     .run_cancellable(func, &all)

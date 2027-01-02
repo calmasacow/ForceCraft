@@ -1,0 +1,77 @@
+EV-010 1851 — Move metadata and history continuity summary (issue #742, 2027-01-01)
+
+Implemented on branch issue/742-move-history against 1c21c9c.
+
+Changed files
+-------------
+- Server/src/main.rs: fstat movedFile/movedRev/haveRev/workRev/resolved fields
+  for move opens (source revision resolved through the metadata store after a
+  restart); revert operand ordering, source-only wording using the workspace
+  have revision, and target-only pair behavior; filelog old-name traversal
+  with store-aware legacy lookup, tagged sections, and section credits;
+  tests for fstat, filelog, revert, integrate and kind/rename coverage.
+- Server/src/integrate.rs: move/history helpers with cached legacy endpoints
+  and store-aware legacy pairing, moved-away source rule/status, old-name
+  target delete plan, corrected `linked_move_pair(from, to)` documentation,
+  and move integration tests.
+- Server/src/annotate.rs: readable credit selection, legacy move fallback,
+  branch/move-chain attribution tests and an unreadable-first-credit test.
+- Server/src/tagged.rs: filelog section rendering uses the shared history
+  credits and section revisions.
+- docs/gui-parity/evidence/EV-010/README.md
+- docs/gui-parity/evidence/EV-010/1848-move-history-behavior.txt
+- docs/gui-parity/evidence/EV-010/1849-move-history-parity-run.txt
+- docs/gui-parity/evidence/EV-010/1850-move-history-tests-and-checks.txt
+- docs/gui-parity/evidence/EV-010/1851-move-history-summary.txt
+- Orchestrator-owned integration edits in this PR: PARITY.md,
+  Server/PARITY.md and scripts/parity-server.known (parity counts and removal
+  of the three now-matching move entries).
+
+Acceptance state
+----------------
+- fstat reports movedFile and movedRev/haveRev on move/delete and move/add
+  opens, in the reference field order, including workRev/resolved and after a
+  deferred store restart.
+- revert reports move/delete before move/add, handles target-only and pattern
+  pairs, keeps a lone moved-away source open for the reference client, uses
+  the workspace have revision (have/head fallback) on that line, and a
+  reverted undo of a move remains a move error rather than up to date.
+- filelog continues into old-name history with moved from/moved into lines,
+  including chains, limits, tagged sections and legacy records without credits
+  in both snapshot and deferred metadata-store mode.
+- annotate follows branches, move chains and legacy move actions, and skips
+  an unreadable credit for a later readable one.
+- integrate enforces both halves of a move for a moved-away source, reports
+  sync/delete one action for the old-name target (branch for copy/force, merge
+  resolve), and leaves unrelated deleted-target integration unchanged.
+- Parity cases move: fstat, move: revert and move: filelog match. The
+  orchestrator removed the three known-list entries and the final server parity
+  result is 331 matched, 24 known, 0 failed of 355.
+
+Tests and checks
+----------------
+See EV-010 1850 for exact counts: the new focused filters pass, the full server
+suite passes (951 passed, 0 failed, 1 ignored), and the prose, evidence-index
+and diff checks pass on the branch tree.
+
+Residual notes
+--------------
+- Legacy submitted moves without credits are handled best-effort from their
+  move/add and move/delete revision actions (changelist, with content matching
+  when a change has several moves); there is no persistent migration of old
+  state. The lookup caches endpoints per section/request and only scans the
+  store or snapshot when an endpoint revision is actually read.
+- The existing deliberate undo boundary for naming an earlier move after a
+  later move back is unchanged; see EV-010 1835.
+- The move command's own status line when moving back onto an existing old
+  name is outside this issue's owned regions and was not changed.
+- The 24 remaining known differences are the EV-010 1838 baseline of 30 minus
+  #740's three surface-field cases (EV-010 1843, 328 matched / 27 known) and
+  #742's three move cases (this branch, 331 matched / 24 known).
+- Kind coverage: fstat, filelog and integrate plans cover binary, executable,
+  empty and renamed paths; annotate line-attribution tests cover text histories
+  with branch and move links, while binary/executable/empty annotate edge cases
+  remain with #749.
+
+Every release tag remains a testing-only build not for production or important
+data.

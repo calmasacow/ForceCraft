@@ -1,0 +1,155 @@
+Shelf semantics, @=N and refusal contracts: behaviour
+Date: 2027-01-01
+Linux x86_64. Reference server 2026.2, build 3151160, observed from the outside only.
+
+This record lists the shelf behaviours changed for issue #744, including the
+review follow-up. The stored changelist and ShelvedFile shape is unchanged;
+the work uses the existing base_rev, file_type, content, content_id,
+content_size and content_digest fields.
+
+1. A second shelf without -f is refused
+
+Before: `shelve -c N` replaced the shelf and exited 0.
+After: the command still prints `Shelving files for change N.` on stdout, then
+prints `//depot/path - already shelved, use -f to update.` on stderr when one of
+the selected open files is already on that shelf, exits 1, starts no transfer
+and leaves the shelf unchanged. `-f` still replaces the selected entries.
+
+2. Shelved revisions in files and print
+
+`files @=N`, `files path@=N` and `print path@=N` resolve the files on the shelf
+of a pending or shelved changelist. The `@=N` selector and depot-path operands
+(`//depot/...@=N`) do not apply the client view: shelf entries outside the
+client view are still listed and printed, matching the reference. Local and client-syntax
+operands (`ws/...`, `//client/...`) resolve through the client view: relative
+paths resolve from the session working directory (client root or subdirectory),
+an excluded specific path reports `path@=N - file(s) not in client view.`, and
+a local wildcard such as `ws/...@=N` maps through the view and filters matched
+rows through it (an excluded row is omitted; if none remain the reply is
+`ws/...@=N - no such file(s).`). An unknown `//name/...` operand reports
+`path - must refer to client 'client' or a depot.`. `...` is recursive and `*`
+stays within one path segment. Mapping and filtering happen per operand, and
+rows stay in depot-path order within each operand.
+
+- files rows use the reference layout
+  `//depot/file#rev - action change N (type)`, with `#none` for an add and the
+  shelved base revision for edit/delete. An existing shelf with no matching
+  path reports `path@=N - no such file(s).`; a pending change with no shelf
+  reports `path@=N - no file(s) at that changelist number.`; a missing change
+  reports `@=N - no such file(s).`. `-e` omits shelf delete actions and `-m N`
+  limits each operand (0 is unlimited).
+- print emits the same header line and then the shelved text or binary body.
+  A shelved delete emits only its header for the reference client; our own
+  client still receives the stored last body. `-q` suppresses the header,
+  `-m N` limits each operand, and `-o target` sends the first selected shelf
+  file of an operand to the named target while the header stays on stdout.
+  `-T name` reads the named attribute from the stored attributes and reports
+  `path#rev - no such attribute 'name' found.` when it is absent. Missing or
+  non-matching paths use the same messages as files.
+- Mixed shelf and normal operands are answered per operand in command order:
+  a shelf operand contributes its shelf rows (or print body) and a normal
+  operand keeps the existing normal listing/print row. Submitted changelist
+  selectors such as `//depot/...@=submitted` still take the existing
+  submitted-change path.
+- Per-file permissions apply per row: files requires list access and print
+  requires read access. Selector and wildcard operands omit inaccessible rows
+  silently, matching the reference probes. An explicit non-wildcard path whose
+  matching shelf entries are all filtered by list access reports
+  `path@=N - protected namespace - access denied.` (exit 0) for files and
+  print. When list access remains but read access is denied, explicit print
+  reports `path@=N - no permission for operation on file(s).` and no content.
+  A print body that cannot be encoded in the connection charset is refused
+  with the reference message and exactly one release frame.
+- Tagged/structured (`-ztag`/`-G`/`-Mj`) shelf files and print requests remain
+  on the existing structured path owned by issue #741.
+
+3. describe -S
+
+Before: `describe -s -S N` printed an `Affected files ...` section without a
+pending marker and without the shelf rows.
+After: for a pending or shelved change the header ends with ` *pending*`; the
+section is `Shelved files ...` followed by sorted rows
+`... //depot/file#rev action` using `#1` for an add and the shelved revision
+otherwise. A submitted change ignores the shelf section even with `-S` and
+keeps the normal `Affected files ...` output. Without `-S`, pending describe
+output is unchanged.
+
+A non-short shelf describe lists `Differences ...` for shelf edit entries only:
+add, branch, move/add and delete entries are omitted. Text edits use the
+classic diff format for plain `describe -S`, unified format for `-du`, and the
+summary counts for `-ds`. Binary edits show only their `==== path#rev (type) ====`
+header and no summary or text diff. The legacy context format is not separately
+selected by the shelf branch.
+
+4. unshelve ordering and clobber reporting
+
+Unshelve walks the selected shelf entries in depot-path order. A shelved add
+reports `//depot/new#none - unshelved, opened for add`; a client-side clobber
+failure for a writable local file still reports `Can't clobber writable file`
+and exits 1, but the failed file is not opened while the other entries are.
+The line is reported for the failed entry as the reference does. The shelf
+remains intact, and no open record or have revision is recorded for a failed
+file. A missing shelf change reports `Change N unknown.`; a change without a
+shelf reports `Change N - no file(s) to unshelve.`. The existing safety rule
+for a file already open in the workspace is kept: it is not overwritten and
+the command explains that the file is already open; this deliberate fork
+#92/#93 boundary is recorded in evidence 1802.
+
+5. submit, change -d and shelve -d refusal contracts
+
+- `submit -c N` on a shelved change with open files prints `Submitting change
+  N.` on stdout and `Change N has shelved files --  cannot submit.` on stderr,
+  exits 1, and leaves the shelf and opens untouched. With no open files it
+  prints `Submitting change N.` and `No files to submit.`, matching the
+  reference.
+- `change -d N` on a shelved change prints `Change N has shelved files
+  associated with it and can't be deleted.` on stderr, exits 1, and leaves the
+  shelf and change untouched.
+- `shelve -d -c N` deleting the last entry prints `Shelved change N deleted.`
+  on stdout, exits 0, clears the global flag and returns the change to pending.
+  Deleting one of several prints `Shelved change N partially deleted, still
+  contains M file(s).`. With a mix of matched and unmatched path operands it
+  deletes the matched entries, prints that partial message, warns only about
+  each unmatched operand (`depot/path - file(s) not opened in that changelist.`
+  on stderr, exit 0 when something was deleted), and leaves the rest of the
+  shelf. With no matched operand it warns for each unmatched operand and prints
+  `No shelved files in changelist to delete.` on stderr, exits 1 without
+  changing the record. An unknown change reports `Change N unknown.`; a
+  submitted change reports `Change N is already committed.`.
+- Subset `shelve -c N file ...` warns for each operand that names no open file
+  in that changelist (`depot/path - file(s) not opened in that changelist.` on
+  stderr) while still shelving the matched open files and exiting 0. If none
+  match it prints the same warnings followed by `No files to shelve.` and exits
+  1. Stream-spec shelf deletion counts continue to include the ForceCraft
+  stream-spec extension rows on a mixed shelf; file-only shelves use the
+  reference count.
+
+6. Live checks
+
+A release server driven by the reference client shelved a binary edit, a text
+edit and a text add on change 2. `files @=2` listed the binary as
+`//depot/bin/data.bin#1 - edit change 2 (binary)` and the add as
+`//depot/ws/new.txt#none - add change 2 (text)`. `print
+//depot/bin/data.bin@=2` returned the header
+`//depot/bin/data.bin#1 - edit change 2 (binary)` followed by the exact shelf
+bytes (body md5 501cd77f3a3ba08f7229448fb16d78e0); unshelve restored the same
+bytes into the workspace. Refusals left the shelf and opened files in place.
+
+A review follow-up dual-server live probe compared the reference and ForceCraft
+clients for relative paths, wildcards, mixed operands, `-m`, `-o`, `-T`
+missing attribute, submitted and shelved `describe -S` modes, mixed `shelve
+-d` and subset shelve warnings; these shelf comparisons matched.
+
+A further reference-backed live probe checked the final view and permission
+cases. With a view excluding `//depot/ws/deep/...`, `files @=2`,
+`files //depot/ws/deep/e.txt@=2`, `print @=2`,
+`print //depot/ws/deep/e.txt@=2` and `files //depot/ws/...@=2` listed or
+printed the excluded shelf entry; local `ws/deep/e.txt@=2`, client-syntax
+`//viewws/ws/deep/e.txt@=2` and local `ws/...@=2` filtering matched the
+reference (`file(s) not in client view.`/visible rows only), and
+`//viewws/ws/a.txt@=2` mapped to the visible shelf row.
+With list access denied on `//depot/ws/secret.txt`, `files @=2` and wildcard
+operands omitted it while explicit `files` and `print` path operands reported
+`path@=2 - protected namespace - access denied.` (exit 0), matching the
+reference output. The server remains a testing-only build, not for production
+or important data.

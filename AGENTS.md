@@ -26,13 +26,22 @@ documents and defines the non-negotiable workflow.
    your task. Do not start work that another owner has claimed.
 2. **Claim before editing.** Post a structured `CLAIM` comment through
    `scripts/issueboard.py claim` (or the GitHub UI) with owner, branch,
-   worktree, plan and ETA. The claim is the coordination signal.
+   worktree, plan and ETA. The claim gate sets the **GitHub Issue Status** to
+   `Todo` (the issue header/board UI, not only the label). Do not edit before
+   the claim is posted and acknowledged.
+   - When work starts, post `STATUS` (or run
+     `scripts/issueboard.py status`) and set the Issue Status to `In progress`.
+   - If a claim is released, previously claimed and then unclaimed work goes
+     back to `Todo` (`scripts/issueboard.py unclaim`).
+   - `READY` sets the Issue Status to `In review`; merged/closed work is
+     `Done`. Unclaimed backlog items stay in `Backlog` until claimed.
 3. **One issue = one branch = one worktree = one owner.** Work in your own
    worktree; never edit another owner's files or a hotspot owned by another
    issue.
 4. **Post status at milestones.** `STATUS` at start/first slice, `BLOCKED`
    immediately when stuck, `HANDOFF` if ownership changes, `READY` when the PR
-   is open.
+   is open. Keep the GitHub Issue Status in the page UI consistent with these
+   states (`Todo`, `In progress`, `In review`, `Done`).
 5. **Targeted checks only for agents.** Owners run the tests for their files.
    The orchestrator/reviewer runs the full gate and merges.
 6. **Do not merge.** Open a PR that closes the issue; the orchestrator gates
@@ -73,7 +82,10 @@ python3 scripts/issueboard.py show 12              # body + comments
 python3 scripts/issueboard.py claim 12 \
   --owner "agent-name" --branch issue/12-slug \
   --worktree ../fc-wt-12 --plan "..." --eta 2026-12-05 --assign
+# claim sets GitHub Issue Status to Todo; status sets In progress
 python3 scripts/issueboard.py status 12 --body "done: ...\ntests: ...\nnext: ..."
+python3 scripts/issueboard.py unclaim 12 --reason "claim released" --unassign
+# unclaim returns the Issue Status to Todo
 python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
 python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
 python3 scripts/issueboard.py pr create --head issue/12-slug --title "..." --body-file ...

@@ -1,0 +1,101 @@
+EV-010 1848 — Move metadata and history continuity (issue #742, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #742
+Type:         acceptance
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160, observed from the outside only; ForceCraft working
+              build of branch issue/742-move-history.
+
+Per-command behavior
+--------------------
+
+fstat
+  Before: pending move/delete and move/add opens had no movedFile, the new
+          move/add name had no movedRev or haveRev, and its workRev/resolved
+          fields were missing.
+  After:  move/delete reports movedFile and its own haveRev/head fields.
+          move/add reports movedFile (the old name), movedRev (the moved
+          source revision), haveRev (the source's workspace revision), and
+          workRev/resolved.  The fields have the reference names and order.
+          The source head revision is resolved through the metadata store, so
+          a pending move/add keeps movedRev after a restart in deferred store
+          mode without materializing the file map.
+          Covered for text, binary, executable (text+x), empty, and a moved
+          path in another folder.
+
+revert
+  Before: the move/add half was reported before the move/delete half.
+  After:  the move/delete half is reported before its move/add half for a
+          target name, a pattern, or both names.  Naming only the source half
+          reports "has been moved, not reverted" and leaves the pair open, as
+          the reference does for the official client.  That line uses the
+          workspace have revision (have/head fallback), not the depot head.
+          Naming the target half still reverts both halves.  A reverted undo
+          of a move keeps its submitted move history and remains a moved-away
+          source.
+
+filelog
+  Before: only the new name's revisions were listed; the old name's history
+          and relationship lines were absent.
+  After:  after the new name's move/add revision, filelog prints
+          "moved from //depot/.../old#..." and continues with the old name's
+          history section, printing "moved into //depot/.../new#..." after the
+          moved old revision.  Chains of moves print each section in order.
+          -m limits each section and follows the old name only when the new
+          section has fewer revisions than the limit, matching the reference.
+          Tagged output emits one record per section with the same fields.
+          Older states that saved only move/add and move/delete revision
+          actions, without move credits, are paired by changelist (and content
+          when a change contains several moves) as a best-effort fallback.
+          The fallback reads record histories from the metadata store in store
+          mode too, without materializing the file map, and its endpoints are
+          computed once per section with cross-file lookup only on an actual
+          move endpoint.  Covered for text, binary, executable, empty and
+          renamed paths.
+
+annotate
+  Before: only existing move credits and accessible branch credits were
+          followed; an inaccessible first credit could hide a later readable
+          one; legacy move records were not followed.
+  After:  readable branch and move credits are followed, including move
+          chains and legacy move actions, with the same line attribution.
+          Access is checked before selecting a credit, so an unreadable first
+          credit does not hide a readable later one.
+
+integrate
+  Before: integrating from a moved-away file answered "all revision(s)
+          already integrated"; integrating the new name back to the old name
+          planned a branch action instead of the reference delete action; a
+          forced integration lacked the reference branch choice.
+  After:  a moved-away source (when its move/delete revision is in the
+          integrated range) reports
+          "move/delete(s) must be integrated along with matching move/add(s)."
+          with exit status 0; explicit sources include the path and asked
+          revision range, branch mappings report the sentence without a path.
+          Integrating the new name back to the old name plans one action:
+          sync/delete for integrate and merge (merge also asks to resolve the
+          branch), branch/sync for copy or with -f.  An unrelated source into a
+          deleted target still branches, and copy keeps its deletion plan.
+
+Tests added
+-----------
+- fstat fields/order for text, binary, executable, empty and renamed-path
+  moves, including workRev and resolved, and a store-mode restart test for
+  pending move/add movedRev; revert ordering for each kind.
+- filelog old/new traversal, relationship lines, -m thresholds, move chains,
+  legacy records without credits (including deferred store mode), tagged
+  multi-section fields, and binary/executable/empty/renamed-path coverage.
+- revert ordering, source-only workspace revision (have over head, plus have
+  and head fallbacks) and target-only pair behavior.
+- annotate across branches, move chains, legacy move actions, and an
+  inaccessible first credit before a readable later credit.
+- integrate move-half rules, copy/merge/force behavior, kind/renamed-path
+  coverage, and a reverted undo of a move still reported as a moved-away
+  source instead of up to date.
+- Annotation kind limits: line attribution tests cover text histories with
+  branch and move links; binary/executable/empty annotation paths remain with
+  the annotate follow-up issue #749.
+
+Every release tag remains a testing-only build not for production or important
+data.

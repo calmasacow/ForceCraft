@@ -1,0 +1,77 @@
+Issue #751 protection tests and checks
+Date: 2027-01-01   Linux x86_64. Every release tag remains a testing-only build
+not for production or important data.
+
+Targeted and full server tests (release test profile not required):
+  cargo test --locked -p forcecraft protects::tests
+    -> 11 passed, 0 failed (rows/quotes/comments including trailing comment
+       spaces; pattern meeting including %%N; unreadable table refusal; sees
+       rules about self and -m/-M/-S/-A/-s options; quoted canonical form;
+       right order/capabilities; spec depot source with non-spec path refusal;
+       wildcard multi-path -m/-M; own file-query row filtering; spec wildcard
+       and dot-form validation; numbered wildcard rows/-m; 30 overlapping
+       wildcard rules bounded performance)
+  cargo test --locked -p forcecraft security_tests::
+    -> 42 passed, 0 failed (includes host CIDR/comma/proxy/mapped tests,
+       right-denial/open/write tests, hidden/visible helper tests,
+       command-level gate tests, workspace-owner precondition test, sizes
+       summary/missing/hidden and no-operand usage tests, and protection form
+       trailing-comment test)
+  cargo test --locked -p forcecraft lock_enforcement_tests
+    -> 21 passed, 0 failed (includes lock visibility/open/write ordering,
+       unopened/missing/open-denied cases, relative hidden open-record
+       lock/unlock, typed relative warnings for files/print/edit/delete on
+       both client paths, wildcard hidden/read-denied warnings in
+       edit/delete/add, and add wildcard open-denied/missing cases)
+  cargo test --locked -p forcecraft sync::tests
+    -> 2 passed, 0 failed (includes wildcard hidden/read-denied warnings,
+       exact held read-denied deletion step, and the -q open read-denied
+       refusal)
+  cargo test --locked -p forcecraft pick::tests
+    -> 6 passed, 0 failed (includes typed hidden/read-denied warning operands
+       and master's timezone-rendering pick tests)
+  cargo test --locked -p forcecraft
+    -> lib 265 passed, 0 failed
+       bin 741 passed, 0 failed, 1 ignored
+       replication_forward 23 passed, 0 failed
+       server_cli 5 passed, 0 failed
+       total 1034 passed, 0 failed, 1 ignored
+  (merged branch head on current master 55da285, including #744 shelf, #741
+   structured-answer field completion, #743 changelist parity, #747
+   timezone-aware date rendering and #746 delete/merge wording)
+
+Server parity after merging current master (55da285):
+  P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/fc-wt-751/target/release/forcecraft \
+  PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-751-work \
+  scripts/parity-server.sh --keep --timeout 20
+    -> 354 passed, 0 failed, 1 known difference, 355 total (exit 0)
+       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.QIiP2z
+  The active known list matches master's single label `end: verify`; #751
+  removes none.
+
+Authorization parity (local reference client and our client against our
+server, shadowing the reference server behaviour):
+  PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-751-work \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  scripts/parity-authz.sh --timeout 20
+    -> 70 passed, 0 failed, 70 total
+  The script's three hidden-path print cases now expect the reference wording
+  "protected namespace - access denied", action polarity treats a file-level
+  permission warning (exit 0) as denied, and the unopened open-only lock case
+  is allowed after the permission-ordering fix; see 1870 for the owner note
+  on those script changes.
+
+Release build:
+  cargo build --locked --release -p forcecraft --bin forcecraft
+    -> succeeded; only the one remaining warning in main.rs
+       (unused assignment moves).
+
+Documentation and hygiene checks:
+  ./scripts/check-original-prose.sh -> original-prose: ok
+  git diff --check -> clean (no output)
+  bash -n scripts/parity-authz.sh -> clean
+  ./scripts/check-evidence-index.sh
+    -> evidence-index: ok: 1870 numbered files, contiguous 1..1870, all indexed
+  (protection records renumbered 1867-1870 after merging master 55da285)

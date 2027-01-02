@@ -37,6 +37,8 @@ struct Step {
     over: Option<(String, u32)>,
     /// Only the note that the workspace has it goes: another file is there.
     forget: bool,
+    /// A read-denied open file: its refusal is still shown under `-q`.
+    read_denied: bool,
 }
 
 /// A local path to compare with others; Windows clients send both slashes.
@@ -79,17 +81,72 @@ fn plan(
     coming: &HashMap<String, Option<u32>>,
     known: &mut Option<Places>,
     denied: &mut Vec<String>,
+    hidden_denied: &mut Vec<String>,
 ) -> Result<Vec<Step>, pick::Refusal> {
     let client = asker.client;
     let mine = st.opened.values().filter(|open| open.client == client);
     let opens: HashMap<&str, &str> = mine.map(|open| (open.depot_file.as_str(), open.action.as_str())).collect();
     let (mut steps, mut found, mut held) = (Vec::new(), false, false);
+    let (mut hidden_matched, mut denied_matched, mut readable_seen) = (false, false, false);
     let files = pick.files(st);
     for (depot, file) in &files {
-        if !has_read_access(st, asker.user, depot) {
-            denied.push(depot.to_string());
+        if !has_list_access(st, asker.user, depot) {
+            hidden_matched = true;
             continue;
         }
+        if !has_read_access(st, asker.user, depot) {
+            if let Some(action) = opens.get(depot.as_str()).copied() {
+                let key = have_key(client, depot);
+                let local = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot));
+                if let Some(local) = local {
+                    let had = st
+                        .have_rev
+                        .get(&key)
+                        .copied()
+                        .or_else(|| st.have.contains_key(&key).then_some(1));
+                    steps.push(Step {
+                        depot: depot.to_string(),
+                        local,
+                        record: file.without_content(),
+                        want: None,
+                        gone: true,
+                        had,
+                        open: Some(action.to_string()),
+                        over: None,
+                        forget: false,
+                        read_denied: true,
+                    });
+                    continue;
+                }
+            }
+            let key = have_key(client, depot);
+            let held_rev = coming.get(*depot).copied().unwrap_or_else(|| {
+                st.have
+                    .contains_key(&key)
+                    .then(|| st.have_rev.get(&key).copied().unwrap_or(1))
+            });
+            if let Some(rev) = held_rev {
+                let local = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot));
+                if let Some(local) = local {
+                    steps.push(Step {
+                        depot: depot.to_string(),
+                        local,
+                        record: file.without_content(),
+                        want: None,
+                        gone: true,
+                        had: Some(rev),
+                        open: None,
+                        over: None,
+                        forget: false,
+                        read_denied: false,
+                    });
+                    continue;
+                }
+            }
+            denied_matched = true;
+            continue;
+        }
+        readable_seen = true;
         let key = have_key(client, depot);
         let mut had = coming.get(*depot).copied().unwrap_or_else(|| {
             st.have.contains_key(&key).then(|| st.have_rev.get(&key).copied().unwrap_or(1))
@@ -111,6 +168,7 @@ fn plan(
                 open: open.map(str::to_string),
                 over: None,
                 forget: false,
+                read_denied: false,
             });
         }
         if want.is_none() && pick.ranged() {
@@ -135,11 +193,22 @@ fn plan(
             open: open.map(str::to_string),
             over: None,
             forget: false,
+            read_denied: false,
         });
     }
+    if !readable_seen && steps.is_empty() {
+        if denied_matched {
+            denied.push(pick.typed.clone());
+        } else if hidden_matched {
+            hidden_denied.push(pick.typed.clone());
+        }
+    }
     settle_places(st, client, &mut steps, coming, known);
-    if steps.is_empty() && denied.is_empty() && !found && (!held || pick.ranged()) {
-        let refusal = pick.nothing(st, client, !files.is_empty());
+    if steps.is_empty() && denied.is_empty() && hidden_denied.is_empty() && !found && (!held || pick.ranged()) {
+        let known_visible = files
+            .iter()
+            .any(|(depot, _)| has_list_access(st, asker.user, depot));
+        let refusal = pick.nothing(st, client, known_visible);
         if !pick.none() || pick.ranged() || refusal.0 == "838998116" {
             return Err(refusal);
         }
@@ -249,8 +318,27 @@ pub(super) fn sync(
         }
         pick.load(state, asker.root, false);
         let mut denied = Vec::new();
-        let steps = plan(&state.read_ok(), &pick, asker, force, &coming, &mut known, &mut denied);
+        let mut hidden_denied = Vec::new();
+        let steps = plan(
+            &state.read_ok(),
+            &pick,
+            asker,
+            force,
+            &coming,
+            &mut known,
+            &mut denied,
+            &mut hidden_denied,
+        );
         denied.sort();
+        hidden_denied.sort();
+        for depot in &hidden_denied {
+            send_message_line(
+                stream,
+                "554768754",
+                "%argc% - protected namespace - access denied.",
+                &[("argc", depot)],
+            )?;
+        }
         for depot in &denied {
             let text = "[%argc% - no|No] permission for operation on file(s).";
             send_message_line(stream, "554768753", text, &[("argc", depot)])?;
@@ -262,7 +350,7 @@ pub(super) fn sync(
                 continue;
             }
         };
-        if steps.is_empty() && denied.is_empty() && !quiet {
+        if steps.is_empty() && denied.is_empty() && hidden_denied.is_empty() && !quiet {
             send_message_line(stream, "554768772", UP_TO_DATE, &[("argc", &typed)])?;
         }
         steps.truncate(left);
@@ -335,12 +423,10 @@ pub(super) fn sync(
                 }
                 match step.want.filter(|_| !step.gone) {
                     Some(rev) => {
-                        st.have.insert(have.clone(), step.local);
-                        st.have_rev.insert(have, rev);
+                        remember_have(&mut st, have, step.local, rev);
                     }
                     None => {
-                        st.have.remove(&have);
-                        st.have_rev.remove(&have);
+                        forget_have(&mut st, &have);
                     }
                 }
                 continue;
@@ -372,8 +458,7 @@ pub(super) fn sync(
 pub(super) fn forget_at(st: &mut State, client: &str, depot: &str, local: &str) {
     let have = have_key(client, depot);
     if st.have.get(&have).is_some_and(|held| place(held) == place(local)) {
-        st.have.remove(&have);
-        st.have_rev.remove(&have);
+        forget_have(st, &have);
     }
 }
 
@@ -392,8 +477,15 @@ fn sync_open_file(
     let depot = step.depot.as_str();
     let (had, want) = (step.had.unwrap_or(0), step.want.unwrap_or(0));
     let work = format!("#{had}");
+    let key = resolve_key(asker.client, depot);
+    // An earlier failed submit already recorded this exact revision to resolve.
+    let covered = state.read_ok().resolves.get(&key).is_some_and(|record| {
+        !record.resolved
+            && record.source_rev == want
+            && (record.source_depot.is_empty() || record.source_depot == depot)
+    });
     if step.gone || want < had {
-        if quiet {
+        if quiet && !step.read_denied {
             return Ok(());
         }
         let action = step.open.as_deref().unwrap_or_default();
@@ -412,8 +504,7 @@ fn sync_open_file(
         let mut st = state.write_ok();
         sync_keeps_opened_file(&mut st, asker.client, &step.local, depot, want, had);
         let have = have_key(asker.client, depot);
-        st.have.insert(have.clone(), step.local.clone());
-        st.have_rev.insert(have, want);
+        remember_have(&mut st, have, step.local.clone(), want);
         if let Some(waiting) = st.resolves.get(&resolve_key(asker.client, depot)) {
             range = resolve_range(&st, waiting);
         }
@@ -424,6 +515,9 @@ fn sync_open_file(
     let text = "%depotFile%%workRev% - is opened and not being changed";
     let shown = format!("#{want}");
     send_message_line(stream, "301996379", text, &[("depotFile", depot), ("workRev", &shown)])?;
+    if covered {
+        return Ok(());
+    }
     let (code, text) = match is_foreign(asker.prog) {
         true => ("302061919", "%depotFile% - must %'resolve'% %revRange% before submitting"),
         false => ("352327942", "... %depotFile% - must resolve %revRange% before submitting"),
@@ -501,6 +595,7 @@ pub(super) fn send_again(
         open: open.then(String::new),
         over: None,
         forget: false,
+        read_denied: false,
     };
     send_file(stream, deferred, state, asker, &step, true)
 }
@@ -612,7 +707,18 @@ mod tests {
         let asker =
             Asker { client: "c", user: "u", cwd: "/w", prog: "", root: "", charset: Charset::Utf8, resume: false };
         let pick = Pick::parse(st, "c", "/w", "").ok().unwrap();
-        let steps = plan(st, &pick, &asker, false, &HashMap::new(), &mut None, &mut Vec::new()).ok().unwrap();
+        let steps = plan(
+            st,
+            &pick,
+            &asker,
+            false,
+            &HashMap::new(),
+            &mut None,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .ok()
+        .unwrap();
         let verb = |step: &Step| match step {
             Step { forget: true, .. } => "forget",
             Step { open: Some(_), .. } => "open",
@@ -669,5 +775,112 @@ mod tests {
         st.have.insert(have_key("c", "//s/b/one"), "/w/one".into());
         st.have_rev.insert(have_key("c", "//s/b/one"), 1);
         assert!(planned(&st, &[("//s/b/...", "//c/...")]).contains(&("//s/a/one".into(), "/w/one".into(), "forget")));
+    }
+
+    #[test]
+    fn wildcard_warnings_and_quiet_open_read_denial() {
+        let mut st = default_state();
+        st.protects = "super user root * //...\n\
+write user u * //...\n\
+list user u * -//depot/hidden/...\n\
+write user u * //depot/noread/...\n\
+=read user u * -//depot/noread/...\n"
+            .to_string();
+        let record = || FileRecord {
+            head_rev: 1,
+            head_action: "add".into(),
+            ..Default::default()
+        };
+        for depot in [
+            "//depot/hidden/h.txt",
+            "//depot/noread/n.txt",
+            "//depot/public/p.txt",
+        ] {
+            st.files.insert(depot.into(), record());
+        }
+        VIEW_CTX.with(|view| {
+            *view.borrow_mut() = ViewCtx {
+                client: "c".into(),
+                root: "/w".into(),
+                rules: vec![ViewRule {
+                    depot: "//depot/...".into(),
+                    client: "//c/...".into(),
+                }],
+                ..Default::default()
+            }
+        });
+        let asker = Asker {
+            client: "c",
+            user: "u",
+            cwd: "/w",
+            prog: "",
+            root: "",
+            charset: Charset::Utf8,
+            resume: false,
+        };
+        let plan_for = |st: &State, pattern: &str| {
+            let pick = Pick::parse(st, "c", "/w", pattern).ok().unwrap();
+            let mut denied = Vec::new();
+            let mut hidden = Vec::new();
+            let steps = plan(
+                st,
+                &pick,
+                &asker,
+                false,
+                &HashMap::new(),
+                &mut None,
+                &mut denied,
+                &mut hidden,
+            )
+            .ok()
+            .unwrap();
+            (steps, denied, hidden)
+        };
+        let (_, denied, hidden) = plan_for(&st, "//depot/hidden/...");
+        assert!(denied.is_empty());
+        assert_eq!(hidden, ["//depot/hidden/..."]);
+        let (_, denied, hidden) = plan_for(&st, "//depot/noread/...");
+        assert_eq!(denied, ["//depot/noread/..."]);
+        assert!(hidden.is_empty());
+        let (_, denied, hidden) = plan_for(&st, "//depot/...");
+        assert!(denied.is_empty() && hidden.is_empty());
+
+        // A held read-denied file is removed like the reference server's
+        // "deleted as" rows; not an operand permission warning.
+        let held_depot = "//depot/noread/held.txt";
+        st.files.insert(held_depot.into(), record());
+        let held_local = "/w/noread/held.txt";
+        st.have.insert(have_key("c", held_depot), held_local.into());
+        st.have_rev.insert(have_key("c", held_depot), 1);
+        let (steps, denied, hidden) = plan_for(&st, held_depot);
+        assert!(denied.is_empty() && hidden.is_empty());
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].gone && !steps[0].read_denied && steps[0].open.is_none());
+        assert_eq!(steps[0].had, Some(1));
+        assert_eq!(steps[0].local, held_local);
+
+        // An open file whose read right is denied is refused even under -q.
+        let local = "/w/noread/n.txt";
+        let open = OpenedFile {
+            client: "c".into(),
+            depot_file: "//depot/noread/n.txt".into(),
+            local_file: local.into(),
+            action: "edit".into(),
+            ..Default::default()
+        };
+        st.opened.insert(open_key("c", local), open);
+        let (steps, denied, hidden) = plan_for(&st, "//depot/noread/n.txt");
+        assert!(denied.is_empty() && hidden.is_empty());
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].read_denied && steps[0].gone);
+        let state = Arc::new(RwLock::new(st));
+        let mut out = Vec::new();
+        sync_open_file(&mut out, &state, &asker, &steps[0], false, true).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("318773591")
+                && text.contains("is opened for %action% and can't be deleted"),
+            "{text}"
+        );
     }
 }

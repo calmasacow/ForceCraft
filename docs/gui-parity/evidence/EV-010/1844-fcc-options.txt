@@ -1,0 +1,98 @@
+Issue #750 — client option forwarding and structured output
+Date: 2027-01-01
+Linux x86_64. Reference client and server 2026.2, build 3151160, observed from
+the outside only.
+
+Protocol variables and rendering:
+
+- `-ztag` (also `-z`, `-z tag`, `-z tag=value`, `--tagged`, `--tag`) requests
+  `tag`; field records use `... name value`, `... ... ` for names starting with
+  `other`, raw values, no escaping, skipped `func`/`specFormatted`/`specdef`,
+  and a blank line after each record.
+- `-G` requests `tag` and `specstring` and writes marshal dictionaries with a
+  leading `code` (`stat`, `text`, `info` or `error`), short string mark `s`
+  and integer mark `i` for `level`, `severity`, `generic` and `codeN`.
+- `-Mg` and `-M g` write marshal dictionaries and request `specstring` without
+  requesting `tag`; named fields are requested only when `-ztag` is also given.
+  A specification form returned as text without tagged fields is
+  `{code: info, level: 0, data: <form>}`; with `-ztag` the server answers with
+  fields and the form is `{code: stat, ...}`.
+- `-Mj` requests `specstring`; combined with `-ztag` it also requests `tag` and
+  writes one sorted-key JSON object per field record with string values.
+  Plain informational lines become `{"data":"...","level":N}`; raw output
+  frames become `{"data":"..."}`; non-UTF-8 output bytes become U+FFFD; warning
+  and error replies carry numeric `codeN`, `generic`, `severity` and string
+  `data`, `fmtN`, `severityformat`.
+- Field records split across `client-FstatPartial` frames are joined until the
+  terminating `client-FstatInfo` frame; `describe` and `filelog` therefore
+  return one record.
+- Structured information lines omit `... ` prefixes and carry the numeric
+  level (1 for affected-file/history lines, 2 for nested records). Multiple
+  entries in one message are joined in reverse entry order and share the level
+  of the last entry; `generic` is taken from the last entry at the record's
+  highest severity.
+- Diff bodies (`diff`, `diff -du`) use the same structured data frame as
+  other raw output: `{"data":"..."}` under `-Mj`, a `code: text` dictionary
+  under `-G`, and raw body bytes after any tagged header.
+- Human `fstat` lines sanitize control characters through the human line path;
+  `-ztag fstat` keeps raw field values. Human/tagged multi-entry messages apply
+  one prefix from the first emitted entry, as in
+  `... ... line two\nline one\n`.
+
+Options accepted and forwarded after the command:
+
+| Command | Forwarded forms |
+|---|---|
+| sync | -m MAX and joined -mN |
+| annotate | -I, -T, --tab=N, -i, -a, -c, -q, -t, -u, -d joined values such as -db/-dl/-dw |
+| changes | -i, -E, --stream, --nostream, --ignore-changeview, --me, joined values such as -m1 and -lm1 |
+
+`changes -f` remains refused locally with the existing original prose; local
+refusal messages and exit status are unchanged.
+
+Representative outputs against the reference server:
+
+$ fcc -ztag describe -s 1
+... change 1
+... user alessio
+... client refws
+... time 1798818680
+... desc first change
+... status submitted
+... changeType public
+... depotFile0 //depot/dir/other.txt
+... action0 add
+...
+
+$ fcc -Mj describe -s 1
+{"action0":"add","change":"1","changeType":"public","depotFile0":"//depot/dir/other.txt","digest0":"2094B601DAAC3D68F5AED51D3C20F7CD","fileSize0":"8","user":"alessio"}
+
+$ fcc -Mj describe -s 1 (information lines)
+{"data":"Affected files ...\n\n"}
+{"data":"//depot/dir/other.txt#1 add","level":1}
+
+$ fcc -Mj diff
+{"data":"==== //depot/file.txt#4 - /workspace/file.txt ====","level":0}
+{"data":"5a6\n> zeta\n"}
+
+$ fcc -Mg client -o
+{s...code...info...leveli...datas...Client:...}
+
+$ fcc -Mg -ztag client -o
+{s...code...stat...Clients...refws...}
+
+Comparison scope actually checked: two scratch comparison runs against the
+reference client on one reference server, comparing exit status, stdout and
+stderr byte for byte. One run covered 34 cases: files, fstat, changes,
+annotate, print, client -o, change -o, missing-file warnings, usage errors and
+-ztag/-Mj/-G/-Mg combinations. A second run covered 31 cases: -ztag/-Mj/-G/-Mg
+describe -s and describe, filelog, diff and diff -du, client -o, -Mj -ztag
+describe/filelog/diff, -Mg files/describe/filelog/diff, and -Mg/-Mg -ztag
+client/user/depot/label/job -o forms. Both runs matched 34/34 and 31/31; this
+is not a claim for commands or flags outside those listed.
+
+On the current ForceCraft server 31 of 35 earlier matrix cases matched; the
+four remaining cases (missing print under -ztag/-Mj/-G) expose server-side
+message selection by program name (code 554768759 warning wording versus
+822220069 error wording and exit status), not client field or format rendering.
+That server surface is owned by #740/#741.

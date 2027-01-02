@@ -1,0 +1,164 @@
+Revision specifier, wildcard and special-name tests and checks (issue #748)
+Date: 2027-01-01; review follow-up verified 2027-01-02
+
+New focused tests
+-----------------
+- revision::tests::comparison_operators_split_longest_first
+  Longest-first >= <= > < = splitting and comparator matching.
+- depot_names::tests::special_characters_round_trip_and_do_not_collide
+  Encoding/decoding of % @ # * and double-escape non-collision (%2540).
+- pick::tests::comparison_operators_and_exact_hash_selectors_match_reference
+  @>N/@>=N/@<N/@<=N, mixed comma ranges, @>1,2,3, @=2,>1, #=N/#>N/#<N, empty
+  comparators, date comparators, every-revision #0 and all reference failure
+  message texts/codes.
+- changes::tests::stream_and_inherited_filters_match_reference
+  --stream, --nostream, flag conflicts, =value error, --ignore-changeview,
+  recursive -i file integration (copy/copyb), range @=5 plus filters.
+- integrate::tests::stream_copy_and_merge_directions_and_mappings_match_reference
+  merge/copy -S mappings, mainline/no-parent, unknown stream/parent,
+  notoparent/nofromparent, needs-copy/needs-merge, outstanding-merge blocker
+  and release/development flow directions.
+- stream_creation_tests::streams_filter_fields_and_u_option_match_reference
+  -F field/wildcard/AND/OR/multiple filters, parse error, -u refusal,
+  missing -F argument, -T canonical field order/values/computed fields/empty
+  records and -T desc newline.
+- stream_creation_tests::special_depot_names_escape_decode_and_keep_legacy_paths
+  Own-client encoded add, foreign refusal wording, forced foreign encoded
+  add, depot-to-local decode and legacy raw-name files query.
+- stream_creation_tests::revision_query_forms_select_expected_revisions_across_read_commands
+  fstat/sizes/filelog/annotate/grep/files/sync selected revisions and
+  reference messages for @>1, @<2, #=2, #>1, #<2, #0 and invalid forms.
+
+Review follow-up focused tests (2027-01-02)
+-------------------------------------------
+- integrate::tests::stream_copy_and_merge_directions_and_mappings_match_reference
+  updated: fully covering child copy succeeds while missing child still
+  blocks; -S target #rev/@change limits and target operands retained.
+- stream_creation_tests::streams_filter_negation_and_depth_match_reference
+  !Field/!(...) reference no-row behavior, OR combinations, and bounded
+  deep-parenthesis/deep-! expressions returning 822153257.
+- stream_creation_tests::streams_option_errors_update_and_access_match_reference
+  -m x/-m -1 822150177 option m, --viewmatch missing arg option -viewmatch,
+  ForceCraft original streams usage, fresh/no-archive -U 554768892, filtered
+  empty silent vs explicit pattern message, separate Access/Update timestamps
+  in -T and stream -o spec.
+- stream_creation_tests::verify_archive_selector_warning_classification_matches_reference
+  full reference matrix for #/ @ comparisons, equal/mixed ranges, zero/now/
+  date selectors and codes 554768782/777/788/773/784/778/779/785/774.
+- stream_creation_tests::special_depot_names_escape_decode_and_keep_legacy_paths
+  extended: marker set on add, marked decode vs unmarked raw local spelling in
+  ViewCtx/where, metadata save/load persistence, legacy @ and %40 raw paths.
+- stream_creation_tests::special_depot_names_do_not_overwrite_legacy_raw_names
+  legacy raw %40 and raw @ collisions refused as existing file without
+  overwriting or marking escaped_paths.
+- stream_creation_tests::special_depot_names_encode_inside_a_special_workspace_root
+  absolute operand under a root containing @ # % * and spaces encodes only
+  the depot-relative name; foreign absolute plain add is not refused.
+- stream_creation_tests::pick_marks_report_embedded_revision_separators_like_reference
+  #1#2/@1#2/@1@2/#1,2#3/@1,2@3/##2/@#2/@@2/#@2/#1@2 codes and args.
+- stream_creation_tests::adjacent_wildcards_are_refused_across_commands
+  824643658 across files/print/fstat/sizes/changes/sync/filelog/annotate/
+  grep/have/where/opened/integrated/dirs with selector stripping and
+  //depot/**/... dirs arg; spaced wildcards accepted.
+- stream_creation_tests::status_and_reconcile_refuse_foreign_special_names_without_force
+  status/status -a/reconcile -a/-n warning 553917093 with depot or explicit
+  relative file, no opens, status -f preview, reconcile -n -f -a preview and
+  reconcile -f -a open with escaped_paths marker.
+- stream_creation_tests::stream_copy_and_merge_diagnostics_match_reference
+  out-of-root 839061543, no-pairs/empty-stream 554768759, target view
+  571545968, explicit client/branch view 571546077/571546079 with copy/merge
+  argc, -P without -S copy/merge usage-only errors, missing -P argument, and
+  a stream-client Stream: spec case confirming the recorded residual usage
+  error (original ForceCraft wording, no reference syntax).
+
+Review follow-up 2 focused tests (2027-01-02)
+---------------------------------------------
+- stream_creation_tests::hash_exact_and_mixed_revision_selectors_match_reference
+  files #=none plain/-a 554768782; #=none,2/#=0,2/#=2,#=3 554768782;
+  #=head,2/#=head,0/#=head,none/#head,2/#=have,1/#=have,2/#have,2/#2,1/
+  #2,#none/#=2,1/#<1,2 554768788 below; #=head and #=have exact selections
+  even with -a; #=head,3/#=head,4/#head,4 and #=have,3/#=have,4/#have,4
+  bounded selections (#3 for head/have #3), //depot/dir/a.txt#=have,2
+  (#1 when have #1), no-have #=have,4 -> 554768760 not on client; #=1,2,
+  #=2,3, #2,#=head, #0,2/#none,2 (plain and -a), #<=1,2 selections.
+- stream_creation_tests::sync_and_undo_bounded_hash_ranges_do_not_delete_held_files
+  sync (not preview-only) #=head,4/#=have,4/#=have,2(dir) up-to-date with no
+  client-DeleteFile/OpenFile and have state unchanged; #=head,2/#=have,2
+  below warning; #=none,2/#=0,2/#=2,#=3 no-file-at-revision warning; undo -n
+  #=head,4/#=have,4 preview integrate #3, #=head,2/#=have,2 below warning,
+  no opens and no deletion.
+- stream_creation_tests::bounded_head_have_selectors_apply_across_query_commands
+  fstat/sizes/filelog/annotate/grep/changes/verify select #3 for #=head,4 and
+  #=have,4; unmatched bounded/comma forms emit the selector warning and
+  never show revision #3 or change 3 (changes stays silent as reference).
+- stream_creation_tests::status_warnings_filter_to_the_operand_and_plain_unmatched
+  untracked new@x.txt + new2*x.txt with status/reconcile -n new@x.txt warn
+  only new@x.txt and emit plain 554769067 argc empty; no-operand status warns
+  both encoded depot paths.
+- stream_creation_tests::usage_lines_are_original_forcecraft_wording
+  streams/copy/merge usage codes and option tokens; assert ForceCraft wording
+  starts and copied vendor syntax (-As/-K/--from, //depotPath1) is absent;
+  missing -S option S and code1 805379522/805379595.
+- stream_creation_tests::tagged_diff2_one_sided_none_fields_match_reference
+  left missing -> client-FstatInfo status "right only", depotFile2, rev2,
+  type2; right missing -> status "left only", depotFile, rev, type.
+- stream_creation_tests::verify_archive_selector_warning_classification_matches_reference
+  extended with #<1,2, #<=1,2, #=head (554768758 digests), #=have (554768760
+  not on client), #=none,2, #=head,2, #=0,2, #=2,3, #2,3 and #2,#none.
+
+Updated existing tests
+----------------------
+- metadata_read_tests::wildcard_and_bare_basename_listings_stream_without_materializing
+  now includes two root files so //depot/* keeps one-folder matching and the
+  wildcard cursor still stops at -m; nested a.txt is excluded.
+- metadata_read_tests::wildcards_match_whole_paths adds one-folder *,
+  recursive .../ patterns and encoded literal name cases.
+- stream_creation_tests::diff2_compares_two_revisions_and_refuses_what_it_does_not_know
+  expects one-side missing headers 301996253/301996252, both-none left reason
+  554768759 (missing file) vs 554768782 (missing revision/#0), empty operand
+  805378144, range refusal, invalid #x and the new error paths.
+- metadata_read_tests::describe_annotate_and_diff_operands_match_between_store_and_snapshot
+  expects empty diff sides for #99/#0/#have/#none, a missing-file none side
+  and the empty-operand 805378144 error.
+
+Commands and results
+--------------------
+cargo test --locked -p forcecraft (after bounded head/have follow-up):
+  lib unittests: 265 passed, 0 failed, 0 ignored
+  server bin tests: 782 passed, 0 failed, 1 ignored
+  replication_forward: 23 passed, 0 failed
+  server_cli: 5 passed, 0 failed
+  total: 1075 passed, 0 failed, 1 ignored (existing ignored test)
+  (all previous passing suites remain green; the new sync/undo and
+  cross-command bounded selector tests and updated hash/verify cases passed
+  individually and in the full run)
+
+cargo build --release --locked -p forcecraft: success.
+
+Checks:
+  ./scripts/check-original-prose.sh: ok
+  scripts/check-evidence-index.sh: ok (after updating 1874-1877)
+  git diff --check: clean
+
+Changed files:
+  Server/src/revision.rs (new shared parser)
+  Server/src/depot_names.rs (new escaping/decoding helpers)
+  Server/src/pick.rs
+  Server/src/changes.rs
+  Server/src/integrate.rs
+  Server/src/annotate.rs
+  Server/src/grep.rs
+  Server/src/tagged.rs
+  Server/src/main.rs
+  docs/decisions/README.md
+  docs/decisions/0015-listing-wildcards.md
+  docs/decisions/0016-workspace-root-trust.md
+  docs/decisions/0017-depot-name-escaping.md
+  docs/gui-parity/evidence/EV-010/README.md
+  docs/gui-parity/evidence/EV-010/1874-revision-query-behavior.txt
+  docs/gui-parity/evidence/EV-010/1875-revision-query-tests.txt
+  docs/gui-parity/evidence/EV-010/1876-revision-query-parity.txt
+  docs/gui-parity/evidence/EV-010/1877-revision-query-summary.txt
+
+No Client/Gui/GuiGpui, release, root README, PARITY or protections-command
+files were changed.

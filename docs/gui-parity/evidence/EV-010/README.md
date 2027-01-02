@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-30): 1773 numbered records, contiguous 1-1773, and every
+Index status (2027-01-02): 1881 numbered records, contiguous 1-1881, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -28,7 +28,19 @@ parity and user installer (#723/#729), 1755-1758 the Linux end-user
 installer and full uninstall cleanup (#730), 1759-1762 the Linux package
 icon and `.desktop` Icon fix (#730 follow-up), 1763-1767 installer
 consolidation (PR #735), 1768-1770 the end-user guide and state audit
-(PR #734), and 1771-1773 shipping the guide in both 17-entry archives.
+(PR #734), 1771-1773 shipping the guide in both 17-entry archives,
+1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
+2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server surface
+fields (#740), 1844-1847 the fcc option and structured-output parity slice
+(#750), 1848-1851 move metadata and history continuity (#742), 1852-1854 shelf
+semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
+structured-answer field completion (#741), and 1858-1860 changelist lifecycle
+wording and pending describe (#743), 1861-1863 timezone-aware server date
+rendering (#747), 1864-1866 deleted-file, revert/disk and merge/sync wording
+(#746), 1867-1870 protection visibility and matching semantics (#751),
+1871-1873 undo first revision, verify `-q` and end-state parity (#745),
+1874-1877 revision specifiers, wildcards and special names (#748), and
+1878-1881 native-window history, diff, stream and integration workflows (#752).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5057,3 +5069,234 @@ ships in both 17-entry release archives.
 | [`1835-undo-changelist.txt`](1835-undo-changelist.txt) | fork #171 | The native window lists one user's changelists and undoes a whole changelist after a look; the server's `undo` takes options, patterns and all revisions, and `fcc undo` works against the reference server. |
 | [`1836-structured-answers.txt`](1836-structured-answers.txt) | fork #173 | The server answers with named fields when a client asks for them, forms included; `counter -d` deletes. |
 | [`1837-protections-clean-describe.txt`](1837-protections-clean-describe.txt) | fork #175 | protections with wildcards inside a name, quotes or address patterns now hide what they should, and a table that cannot be read is refused; `clean` brings files back; `describe` takes several numbers; `protects` takes options and files. |
+
+## Reference server parity refresh (issue #739, 2027-01-01)
+
+Fresh server parity run against reference server and client 2026.2, build
+3151160. `scripts/parity-server.sh --keep --timeout 20` exited 0 with 355
+compared cases: 325 matched, 30 known differences from the 30 active labels in
+[`scripts/parity-server.known`](../../../../scripts/parity-server.known), and
+0 failed. The kept sandbox was `/tmp/forcecraft-parity-server.sbhDd6`.
+Documentation only; no server or client behaviour changed. Every release tag
+remains a testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1838-parity-server-run.txt`](1838-parity-server-run.txt) | #739 | Fresh 2027-01-01 reference run: 355 total, 325 matched, 30 known, 0 failed; 30 active labels. |
+| [`1839-parity-docs-checks.txt`](1839-parity-docs-checks.txt) | #739 | Evidence index, original-prose, diff and relative-link checks. |
+| [`1840-parity-docs-summary.txt`](1840-parity-docs-summary.txt) | #739 | Summary of the parity documentation refresh and boundary. |
+
+## Server 2026.2 surface fields (issue #740, 2027-01-01)
+
+`counters` gains the 2026.2 `depotStats`, `security` and `upgrade = 61`
+records; `configure show` adds `security`, `dataset.id` and
+`dm.user.noautocreate` in the reference layout; group specs add `MaxCost`,
+`CostThreshold` and `MaxCommands` before `Timeout: 43200`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1841-server-2026-fields-design.txt`](1841-server-2026-fields-design.txt) | #740 | Design and emitted fields for counters, configure and group spec. |
+| [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Nine focused tests pass; full server suite 937 passed, 1 ignored; checks recorded. |
+| [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |
+
+## Client option and structured-output parity (issue #750, 2027-01-01)
+
+The command-line client forwards the annotate, changes and sync options from
+the evidence gap map and requests the protocol fields needed by `-ztag`, `-G`
+and `-Mj` (with `-Mg` keeping marshal framing without requesting named fields),
+rendering the reference tagged, JSON and marshalled shapes while keeping
+ticket, charset and refusal behaviour. Partial field records are joined, diff
+bodies use the same structured data frames, structured information records
+carry numeric levels, human/tagged multi-entry messages use one prefix, human
+fstat output is sanitized while tagged fields stay raw, and `-Mg` spec forms
+marshal as info level 0. Release checks passed with 69 of 69 client parity
+cases and 353 focused client tests; the reference-server comparison covered the
+listed 34-case and 31-case matrices only. Server field additions (#741) and
+revision forms (#748) remain separate.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1844-fcc-options.txt`](1844-fcc-options.txt) | #750 | Option forwarding matrix, protocol field requests, partial-record/diff/level/spec-form handling and representative tagged, JSON and marshalled outputs. |
+| [`1845-fcc-tests.txt`](1845-fcc-tests.txt) | #750 | Focused client suites: 353 passed, 0 failed, 0 ignored; release build clean. |
+| [`1846-fcc-checks.txt`](1846-fcc-checks.txt) | #750 | 69/69 client parity, reference-server 34/34 and 31/31 matrices, prose, evidence index and diff checks. |
+| [`1847-fcc-summary.txt`](1847-fcc-summary.txt) | #750 | Delivered client surface, review-round fixes, residual server-side identity differences and dependencies on #741/#748. |
+
+## Move metadata and history continuity (issue #742, 2027-01-01)
+
+Moved files now match the reference across listings, history, attribution and
+integration: `fstat` names the other half and its revisions, `revert` reports
+the move/delete half first, `filelog` continues into the old name with
+relationship lines, `annotate` follows branches and moves (including legacy
+move actions), and integration enforces the both-halves rule and the old-name
+action. Every release tag remains a testing-only build not for production or
+important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1848-move-history-behavior.txt`](1848-move-history-behavior.txt) | #742 | Per-command before/after behavior for fstat, revert, filelog, annotate and integrate, with file kinds and legacy records. |
+| [`1849-move-history-parity-run.txt`](1849-move-history-parity-run.txt) | #742 | Final server parity run 331 passed, 0 failed, 24 known; three move cases removed from known list. |
+| [`1850-move-history-tests-and-checks.txt`](1850-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
+| [`1851-move-history-summary.txt`](1851-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
+
+## Shelf semantics, @=N and refusal contracts (issue #744, 2027-01-01)
+
+The server refuses a second `shelve -c N` without `-f`, resolves shelved
+revisions in `files @=N` and `print @=N` with view-independent selector/depot
+operands, view-aware local operands, per-file permissions, mixed operands,
+`-m` and print output/attribute options, shows the pending/shelved header and
+shelved rows or reference diff modes in `describe -S`, orders and reports
+unshelve clobbers as the reference does, and matches reference text/exit codes
+for submit, change delete, mixed shelf delete and subset shelve warnings. The
+stored shelf format is unchanged. Every release tag remains a testing-only
+build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1852-shelf-parity-behaviour.txt`](1852-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the shelf gaps and review follow-up: view-independent depot/selector and view-aware local resolution, per-file permissions and protected explicit-path refusals, `-m`/`-o`/`-T`, submitted and non-short `describe -S`, mixed delete, subset warnings, one-release charset refusal, live probes and boundaries. |
+| [`1853-shelf-parity-tests.txt`](1853-shelf-parity-tests.txt) | #744 | Focused shelf 22 passed, unshelve 6 passed, merged full server suite 963 passed, 1 ignored, live probes and checks. |
+| [`1854-shelf-parity-parity.txt`](1854-shelf-parity-parity.txt) | #744 | Final review-fix parity 340 passed, 0 failed, 15 known; shelf and move labels removed, normalization note and active label list. |
+
+## Server structured-answer field completion (issue #741, 2027-01-01)
+
+Structured server replies now match the reference field surface for `have`
+(`syncTime`), `info` and `info -s`, workspace/user form defaults, 2026.2
+typemap and reconcile type rules, `opened -s`, `status`/`status -s` including
+status `-A` reconcile execution, cwd scoping and ordering, `review`, `verify`,
+`resolve`/`resolved`, several-number `describe`, `protects` field order and the
+protections form `Update`. Plain form output is unchanged, and scripts were
+exercised with the reference server. Every release tag remains a testing-only
+build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1855-server-ztag-fields-design.txt`](1855-server-ztag-fields-design.txt) | #741 | Structured fields corrected, before/after field lists, form round-trips and explicit info/protects boundaries. |
+| [`1856-server-ztag-fields-tests.txt`](1856-server-ztag-fields-tests.txt) | #741 | Focused structured/status/resolve/metadata tests, merged full server suite 986 passed, 1 ignored, and checks recorded. |
+| [`1857-server-ztag-fields-parity.txt`](1857-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes, typemap/form matrices, parity 340 passed/15 known, and boundaries. |
+
+## Changelist lifecycle wording and pending describe (issue #743, 2027-01-01)
+
+Changelist output now matches the reference for `opened` selection attribution,
+`reopen` default/type wording, canonical reopen modifier order, pending
+`describe` including `-m`, submit and delete errors, and the description
+trailing line end with 31-byte short forms in changes and filelog. Every release
+tag remains a testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1858-changelist-behavior.txt`](1858-changelist-behavior.txt) | #743 | Per-command before/after behavior and reference probes for opened -c attribution and -m/-u/-C, reopen default/type and canonical modifier order, retype, pending describe including -m, submit/delete errors, description line ends and 31-byte changes/filelog short forms. |
+| [`1859-changelist-parity-run.txt`](1859-changelist-parity-run.txt) | #743 | Merged server parity run 349 passed, 0 failed, 6 known of 355; nine #743 labels removed from the merged 15 (base 24 minus #744 shelf nine), with shelf, move and #741 structured cases retained. |
+| [`1860-changelist-tests-and-checks.txt`](1860-changelist-tests-and-checks.txt) | #743 | Targeted filters, merged full server suite 993 passed and 1 ignored, release build, parity, prose/diff/evidence checks, changed files, residual boundaries and summary. |
+
+## Timezone-aware server date rendering (issue #747, 2027-01-01)
+
+Server date and time output follows the configured timezone (`TZ`) with TZif
+zone files, POSIX rules and DST transitions: `info`, handshake `tzoffset`,
+changes, describe, filelog, annotate, jobs/users/labels, forms, keyword
+expansion and diff headers. Stored Unix timestamps are unchanged and numeric
+formats stay untranslated. Every release tag remains a testing-only build not
+for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1861-timezone-rendering-behavior.txt`](1861-timezone-rendering-behavior.txt) | #747 | Reference comparison matrix under UTC, New York, Sydney DST and Rome for info, changes, describe, filelog, annotate, forms, keywords, diff headers and date specifications, with before/after behavior, ambiguous-time/invalid-TZ notes and DST coverage. |
+| [`1862-timezone-rendering-parity-run.txt`](1862-timezone-rendering-parity-run.txt) | #747 | Server parity runs under UTC and America/New_York on old base and merged reruns, kept sandboxes and timezone-pinning note. |
+| [`1863-timezone-rendering-tests-and-summary.txt`](1863-timezone-rendering-tests-and-summary.txt) | #747 | Changed files, targeted and full test counts, release build, checks, environment assumptions and residual bounds. |
+
+## Deleted-file, revert/disk and merge/sync wording (issue #746, 2027-01-01)
+
+`files -e` on a deleted path reports no such file; editing a deleted file
+warns that it is deleted while keeping the old-revision refusal rules;
+reverting a locked open reports `unlocked and reverted`; an outdated submit
+reports the out-of-date resolve lines and errors in reference order and keeps
+the workspace revision; and syncing an opened file already recorded for
+resolve reports it is opened and not being changed without repeating the
+warning. Every release tag remains a testing-only build not for production or
+important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1864-delete-merge-behavior.txt`](1864-delete-merge-behavior.txt) | #746 | Per-case before/after behavior, reference probes and residual boundaries. |
+| [`1865-delete-merge-tests-and-checks.txt`](1865-delete-merge-tests-and-checks.txt) | #746 | Seven new focused tests, merged full server suite 1015 passed, 1 ignored, release build and checks. |
+| [`1866-delete-merge-parity-run.txt`](1866-delete-merge-parity-run.txt) | #746 | Final server parity run after merge with #743/#747: 354 passed, 0 failed, 1 known; five labels removed. |
+
+## Protection semantics follow-up (issue #751, 2027-01-01)
+
+Protections visibility, rights ordering, host/address matching, quoted table
+canonicalisation, `protects` options and `-m`/`-M` wildcard path-scoped results,
+own file-row filtering, `-s` validation, operand-level hidden/denied warnings
+across owned commands, sizes/lock/sync fixes and workspace precondition
+behaviour matched the reference server. Every release tag remains a
+testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1867-protection-semantics.txt`](1867-protection-semantics.txt) | #751 | 12 protection forms and negative cases; operand warnings, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables, typed relative operands, relative hidden lock and add wildcard cases. |
+| [`1868-protects-options-m.txt`](1868-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results including bounded wildcard witnesses, numbered wildcards, own file-row filtering, `-S`/`-A`/`-s` handling and error codes. |
+| [`1869-protection-tests-checks.txt`](1869-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security/lock/sync/pick tests, parity-server 354/1 known, parity-authz 70/70, prose, diff and evidence index checks. |
+| [`1870-protection-residuals.txt`](1870-protection-residuals.txt) | #751 | Residual boundaries in handlers owned elsewhere, historical `-s` snapshots, streamspec limits, proxy synthesis, and the parity-authz owner note. |
+
+## Undo first revision, verify -q and end-state parity (issue #745, 2027-01-01)
+
+An open delete at an older workspace revision now submits without demanding a
+resolve, so undoing a first revision or first change with newer history
+leaves no dangling resolve, credit, have, open or pending-change state and
+keeps workspace/change listings consistent. `verify` parses its options with
+the reference grammar and conflict rules, expands filespec patterns and
+revision selectors, reports every non-delete revision with the reference
+output, stream and exit status (`verify -q //...` is silent and exits 0),
+reports BAD!/MISSING! rows with error severity, computed/expected fields and
+tagged/-Mj shapes, validates regular, shelf (`-S`) and archive (`-A`)
+selectors (including explicit `@=N`-only pending checks, zero-change dates,
+archive range warnings, missing-path selector warnings, bounded constant-time
+date-like normalisation and multipart change ranges), looks up shelves by path
+or pending `@=change` (base revision column, deletes omitted), validates
+unknown depots before the `-U` summary, applies per-file
+list/read/administrator checks without emitting denied metadata or digests,
+and is classified read-only. Every release tag remains a testing-only build
+not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1871-undo-verify-behavior.txt`](1871-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify option grammar/conflicts, selector-edge rules for pending/zero/range/missing-path/date/multipart selectors with bounded constant-time date parsing, healthy and BAD!/MISSING! rows with tagged/-Mj shapes, regular/shelf/archive selectors, per-file protection probes and refusals, and residual verification depth. |
+| [`1872-undo-verify-tests-and-checks.txt`](1872-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, review-fix selector/shelf/error/option tests, selector-edge pending/date/multipart tests, bounded-date, missing-path archive and epoch-timezone boundary tests, protected shelf and global shelf regressions, merged full server suite 1052 passed/1 ignored, 66-command plus 191-case differential, 24-case error-row, 78-case selector-edge, 52-case bounded-date/missing-path and 84-case timezone probes, release build, prose/diff/evidence checks and changed files. |
+| [`1873-undo-verify-parity-run.txt`](1873-undo-verify-parity-run.txt) | #745 | Server parity 355 passed, 0 failed, 0 known of 355; no active known labels remain, earlier 354/1 and 350/5 history, 78-case selector-edge, 52-case bounded-date/missing-path and 84-case timezone probes, acceptance and residual note. |
+
+## Revision specifiers, wildcards and special names (issue #748, 2027-01-01)
+
+Revision-specifier parsing is shared in `Server/src/revision.rs` and exposed
+through `Pick`: comparison selectors `@>N`, `@<N`, `@>=N`, `@<=N`, hash
+comparisons, `#0`/`#none` messages and ranges now match the reference across
+files, print, fstat, sizes, filelog, annotate, grep, changes, sync, verify,
+undo and diff2; `changes` accepts `--stream`/`--nostream`, `--ignore-changeview`
+and `-i` with recursive file integration; `*` stays in one folder under
+decision 0015; special names `@ # % *` are escaped as `%40 %23 %25 %2A` in
+the depot and decoded for workspace paths under decision 0017; `streams`
+supports `-F`/`-T` and the reference `-u`/argument refusals; `merge`/`copy`
+accept `-S` with stream view/flow checks; decision 0016 records the
+client-only workspace-root trust rule. Every release tag remains a
+testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1874-revision-query-behavior.txt`](1874-revision-query-behavior.txt) | #748 | Decision links; per-form reference matrix for @>N/#0/comparisons/ranges, fstat/sizes/filelog/diff2 selectors (including missing-side and both-none reasons), changes --stream/--nostream/-i, one-folder * wildcard, special-name escaping with the persisted escaped_paths marker and legacy raw names/collisions, streams -F/-T/-u reference ! semantics, options and Update/Access timestamps, merge/copy -S flow mapping, diagnostics and target limits, sync forms, verify selector warnings, pick marks and adjacent-wildcard refusals; before/after behavior and residual boundaries. |
+| [`1875-revision-query-tests.txt`](1875-revision-query-tests.txt) | #748 | Original suites plus review-follow-up focused tests (hash exact/mixed/bounded head-have selectors, sync/undo deletion safety, cross-command bounded selector queries, warning filtering, clean-room usage wording, tagged diff2) and updated integrate/diff2/status/stream/verify cases; final full server tests 1075 passed, 0 failed, 1 ignored; release build, original-prose, evidence-index and diff checks; changed files. |
+| [`1876-revision-query-parity.txt`](1876-revision-query-parity.txt) | #748 | Final server parity 355 passed, 0 failed, 0 known of 355 (rerun after bounded head/have follow-up); fresh-server streams empty-list fix history; reference/working differentials and live reference-client probes including selector/bounded head-have/sync-undo/mark/wildcard/diagnostic/tagged/scan matrices and original clean-room usage wording note. |
+| [`1877-revision-query-summary.txt`](1877-revision-query-summary.txt) | #748 | Acceptance checklist including all review follow-up rounds, bounded head/have sync/undo safety, test/build/parity counts and residual boundaries (including stream-client -P/-S residual) for decisions 0015/0016/0017 and stream/integration edges. |
+
+## Native-window history, diff, stream and integration workflows (issue #752, 2027-01-02)
+
+The opt-in native GPUI window now compares any two revisions with the older
+side on the left and shows per-revision line authors; integrates chosen
+revisions, single changes, submitted changelists within their listed scope,
+branch specifications and stream copies/merges with a server plan before
+confirmation; and creates, edits and deletes streams. Refusals, stale-form
+checks and cancellation states stay visible, and every action holds the exact
+shown selection. Every release tag remains a testing-only build not for
+production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1878-gpui-history-streams-workflow.txt`](1878-gpui-history-streams-workflow.txt) | #752 | Workflow behaviour and scripted interaction notes: older-left compare, per-revision authors, exact revision/change/changelist/branch/stream integration with plans and cancels, stream create/edit/delete/child templates, copy/merge directions and refusals. |
+| [`1879-gpui-history-streams-reference.txt`](1879-gpui-history-streams-reference.txt) | #752 | Same client operations exercised against fresh ForceCraft and reference servers: stream read/template/save/edit/stale/delete, copy refusal, merge plans/actual, branch/revision/change plans, change-number and -o protocol findings, and wording residuals. |
+| [`1880-gpui-history-streams-tests.txt`](1880-gpui-history-streams-tests.txt) | #752 | First commit 63 passed (8 new), review hardening adds 13 focused tests (path safety, duplicate/stale saves, target pinning, all form fields, close/delete states, folder/plan invalidation, refresh isolation, navigation cleanup): 76 passed total from 55 baseline; desktop build, prose, diff and evidence checks; changed files. |
+| [`1881-gpui-history-streams-summary.txt`](1881-gpui-history-streams-summary.txt) | #752 | Acceptance checklist, residual reference wording/merge behavior, stream editor and stale-save bounds, missing display screenshots note, and testing-only caveat. |

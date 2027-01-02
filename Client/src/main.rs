@@ -200,7 +200,10 @@ fn detect_output_options(argv: &[String]) -> OutputOptions {
         match arg.as_str() {
             "-Mj" | "--json" => output.format = Format::Json,
             "-G" | "--marshalled" => output.format = Format::Marshalled,
-            "-z" | "--tagged" | "--tag" => output.format = Format::Tagged,
+            "-ztag" | "-z" | "--tagged" | "--tag" => {
+                output.format = Format::Tagged;
+                output.tag = true;
+            }
             "-s" | "--message-tags" => output.message_tags = true,
             "-I" | "--progress" => output.progress = true,
             other if other.starts_with("-M") && other.ends_with('j') => {
@@ -483,14 +486,9 @@ fn validate_local_output_options(opts: &Options, command: &str) -> Result<(), St
 }
 
 fn validate_output_options(opts: &Options, command: &str) -> Result<(), String> {
+    let _ = command;
     if opts.output.message_tags && opts.output.is_machine() {
         return Err("-s cannot be combined with -Mj, -G or -z".to_string());
-    }
-    if opts.output.format == Format::Marshalled && !marshalled_supported(command) {
-        return Err(format!(
-            "-G is not supported for '{command}'; supported commands are the record-producing \
-             commands such as files, fstat, changes, opened, clients and specs"
-        ));
     }
     if opts.batch_size.is_some() && opts.xargs.is_none() {
         return Err("option -b needs an argument file: -x FILE -b N".to_string());
@@ -552,14 +550,27 @@ const FSTAT_OPTIONS: &[Opt] = &[
 const SYNC_OPTIONS: &[Opt] = &[
     pass("-f", false),
     pass("-k", false),
+    pass("-m", true),
     pass("-n", false),
     pass("-q", false),
     refuse("-p", false),
-    refuse("-m", false),
     refuse("-L", false),
     refuse("-N", false),
     refuse("-E", false),
     refuse("--sync-time", true),
+];
+
+const ANNOTATE_OPTIONS: &[Opt] = &[
+    pass("-a", false),
+    pass("-c", false),
+    pass("-i", false),
+    pass("-I", false),
+    pass("-q", false),
+    pass("-t", false),
+    pass("-T", false),
+    pass("-u", false),
+    pass("-d", true),
+    pass("--tab", true),
 ];
 
 const SUBMIT_OPTIONS: &[Opt] = &[
@@ -576,6 +587,8 @@ const SUBMIT_OPTIONS: &[Opt] = &[
 
 const CHANGES_OPTIONS: &[Opt] = &[
     pass("-c", true),
+    pass("-E", false),
+    pass("-i", false),
     pass("-l", false),
     pass("-m", true),
     pass("-s", true),
@@ -584,8 +597,11 @@ const CHANGES_OPTIONS: &[Opt] = &[
     pass("-e", true),
     pass("-r", false),
     pass("-t", false),
+    pass("--stream", false),
+    pass("--nostream", false),
+    pass("--ignore-changeview", false),
+    pass("--me", false),
     refuse("-f", false),
-    refuse("-i", false),
 ];
 
 const DESCRIBE_OPTIONS: &[Opt] = &[
@@ -687,6 +703,7 @@ fn command_option_specs(command: &str) -> Option<&'static [Opt]> {
     match command {
         "print" => Some(PRINT_OPTIONS),
         "fstat" => Some(FSTAT_OPTIONS),
+        "annotate" | "blame" => Some(ANNOTATE_OPTIONS),
         "sync" | "update" => Some(SYNC_OPTIONS),
         "submit" => Some(SUBMIT_OPTIONS),
         "changes" | "changelists" => Some(CHANGES_OPTIONS),
@@ -795,10 +812,6 @@ fn refusal_reason(command: &str, flag: &str) -> String {
             "the sync protocol is one ordered request stream; this client has no bounded \
              parallel worker pool and will not start unsynchronized sessions"
         }
-        ("sync", "-m") => {
-            "the sync reply has no file-count limit field; stop the command after reviewing \
-             the preview instead"
-        }
         ("sync", "-L") => {
             "the sync request has no local-only selector; name workspace paths or use the \
              workspace view as the operand"
@@ -834,9 +847,6 @@ fn refusal_reason(command: &str, flag: &str) -> String {
         }
         ("changes", "-f") => {
             "the server has no restricted changelists that it could show; remove -f"
-        }
-        ("changes", "-i") => {
-            "the server does not look up the changes that came in through an integration"
         }
         ("describe", "-O") => {
             "this client has no output-file redirection for describe; redirect standard output"
@@ -977,7 +987,13 @@ fn refusal_reason(command: &str, flag: &str) -> String {
 
 /// Inline short values this client and its server understand in place.
 fn short_inline_value_supported(command: &str, flag: &str) -> bool {
-    matches!((command, flag), ("fstat", "-O"))
+    matches!(
+        (command, flag),
+        ("fstat", "-O")
+            | ("annotate" | "blame", "-d")
+            | ("changes" | "changelists", "-c" | "-e" | "-m" | "-s" | "-u")
+            | ("sync" | "update", "-m")
+    )
 }
 
 fn validate_command_options(command: &str, args: &[String]) -> Result<(), String> {
@@ -1023,16 +1039,6 @@ fn validate_command_options(command: &str, args: &[String]) -> Result<(), String
     Ok(())
 }
 
-/// Raw-content commands cannot be represented as marshalled records without
-/// changing the payload. Refuse them rather than emit a dictionary that drops
-/// or mangles the content.
-fn marshalled_supported(command: &str) -> bool {
-    !matches!(
-        command,
-        "print" | "diff" | "diff2" | "annotate" | "blame" | "grep" | "graph"
-    )
-}
-
 fn read_argument_file(path: &str) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("read argument file '{path}': {error}"))?;
@@ -1075,7 +1081,32 @@ fn write_outcome(
     func: &str,
     data: &str,
 ) {
-    if output.is_machine() {
+    if output.is_machine() && !output.legacy {
+        let bytes = match output.format {
+            Format::Json => {
+                if emits_spec(func) {
+                    output::reference_json_info(data, 0)
+                } else {
+                    output::reference_json_data(data.as_bytes())
+                }
+            }
+            Format::Marshalled => {
+                if emits_spec(func) && !output.tag {
+                    output::reference_marshal_info(data, 0)
+                } else {
+                    output::reference_marshal_text(data.as_bytes())
+                }
+            }
+            _ => {
+                write_output(out, func, data);
+                Vec::new()
+            }
+        };
+        if !bytes.is_empty() {
+            let _ = out.write_all(&bytes);
+        }
+        let _ = out.flush();
+    } else if output.is_machine() {
         let record = if emits_spec(func) {
             Record::spec(data)
         } else {
@@ -1222,7 +1253,7 @@ fn run_one(
         let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
         let mut retries_used = 0;
         let session = loop {
-            match Session::open_with_proxy(&cfg, &mut ui, proxy) {
+            match Session::open_with_proxy_output(&cfg, &mut ui, proxy, opts.output) {
                 Ok(session) => break session,
                 Err(error) => {
                     if retry_action(retries_used, opts.retries, &error) == RetryAction::Stop {
@@ -1237,7 +1268,7 @@ fn run_one(
                 }
             }
         };
-        let result = session.with_output(opts.output).run(func, &server_args);
+        let result = session.run(func, &server_args);
         match result {
             Ok(outcome) => outcome,
             Err(error) => return Err(command_timeout_error(error)),
@@ -1432,9 +1463,8 @@ fn run_clone(
 
     let cfg = config_with_address(base, &address)?;
     let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
+    let session = Session::open_with_proxy_output(&cfg, &mut ui, proxy, opts.output)?;
     let outcome = session
-        .with_output(opts.output)
         .run(
             "user-graph",
             &[
@@ -1476,9 +1506,8 @@ fn run_clone(
     let mut cfg_spec = config_with_address(base, &address)?;
     cfg_spec.input_spec = Some(spec);
     let mut ui_spec = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-    let spec_session = Session::open_with_proxy(&cfg_spec, &mut ui_spec, proxy)?;
+    let spec_session = Session::open_with_proxy_output(&cfg_spec, &mut ui_spec, proxy, opts.output)?;
     let spec_outcome = spec_session
-        .with_output(opts.output)
         .run("user-client", &["-i".to_string()])
         .map_err(command_timeout_error)?;
     if spec_outcome.error {
@@ -1787,9 +1816,8 @@ fn run_fetch(
     validate_repo_name(&source)?;
     let cfg = config_with_address(base, &address)?;
     let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
+    let session = Session::open_with_proxy_output(&cfg, &mut ui, proxy, opts.output)?;
     let outcome = session
-        .with_output(opts.output)
         .run(
             "user-graph",
             &[
@@ -1891,9 +1919,8 @@ fn run_push(
     let package = dvcs_client::build_push_package(&root, &target)?;
     let cfg = config_with_address(base, &address)?;
     let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
+    let session = Session::open_with_proxy_output(&cfg, &mut ui, proxy, opts.output)?;
     let outcome = session
-        .with_output(opts.output)
         .with_dvcs_upload(package)
         .run(
             "user-graph",
@@ -2013,15 +2040,15 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 }
                 "json" => {
                     require_no_value("--json", &inline)?;
-                    set_output_format(&mut opts, Format::Json, "--json")?;
+                    apply_json_output(&mut opts);
                 }
                 "marshalled" => {
                     require_no_value("--marshalled", &inline)?;
-                    set_output_format(&mut opts, Format::Marshalled, "--marshalled")?;
+                    apply_marshalled_output(&mut opts, true);
                 }
                 "tagged" | "tag" => {
                     require_no_value("--tagged", &inline)?;
-                    set_output_format(&mut opts, Format::Tagged, "--tagged")?;
+                    apply_tagged_output(&mut opts);
                 }
                 "message-tags" => {
                     require_no_value("--message-tags", &inline)?;
@@ -2094,18 +2121,46 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                     }
                     'M' => {
                         let rest: String = chars[j + 1..].iter().collect();
-                        if rest != "j" {
-                            return Err(if rest.is_empty() {
-                                "option -M needs a format (for example -Mj)".to_string()
-                            } else {
-                                format!("unknown -M format '-M{rest}' (the supported form is -Mj)")
-                            });
+                        let value = if rest.is_empty() {
+                            option_value(argv, &mut i, "-M", None)?
+                        } else {
+                            rest
+                        };
+                        match value.as_str() {
+                            "j" => apply_json_output(&mut opts),
+                            "g" => apply_marshalled_output(&mut opts, false),
+                            _ => {
+                                return Err(format!(
+                                    "unknown -M format '-M{value}' (the supported forms are \
+                                     -Mj and -Mg)"
+                                ))
+                            }
                         }
-                        set_output_format(&mut opts, Format::Json, "-Mj")?;
                         break;
                     }
-                    'G' => set_output_format(&mut opts, Format::Marshalled, "-G")?,
-                    'z' => set_output_format(&mut opts, Format::Tagged, "-z")?,
+                    'G' => apply_marshalled_output(&mut opts, true),
+                    'z' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest == "tag" || rest.starts_with("tag=") {
+                            apply_tagged_output(&mut opts);
+                            break;
+                        }
+                        if rest.is_empty() {
+                            // Keep the short form, and accept `-z tag` when a
+                            // command still follows the value.
+                            if i + 2 < argv.len()
+                                && argv.get(i + 1).is_some_and(|next| {
+                                    next == "tag" || next.starts_with("tag=")
+                                })
+                            {
+                                i += 1;
+                            }
+                            apply_tagged_output(&mut opts);
+                            break;
+                        }
+                        // Other protocol-variable names do not select an output
+                        // shape; keep scanning the cluster as before.
+                    }
                     's' => opts.output.message_tags = true,
                     'I' => opts.output.progress = true,
                     'k' => opts.insecure = true,
@@ -2162,14 +2217,26 @@ fn require_no_value(flag: &str, inline: &Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn set_output_format(opts: &mut Options, format: Format, flag: &str) -> Result<(), String> {
-    if opts.output.format != Format::Human && opts.output.format != format {
-        return Err(format!(
-            "choose one output format: -Mj, -G or -z (conflict at {flag})"
-        ));
+fn apply_json_output(opts: &mut Options) {
+    if opts.output.format != Format::Marshalled {
+        opts.output.format = Format::Json;
     }
-    opts.output.format = format;
-    Ok(())
+}
+
+/// Select marshalled output. `-G` also requests tagged fields; `-M g` keeps the
+/// marshal framing and only asks for form definitions unless -ztag is present.
+fn apply_marshalled_output(opts: &mut Options, tag: bool) {
+    opts.output.format = Format::Marshalled;
+    if tag {
+        opts.output.tag = true;
+    }
+}
+
+fn apply_tagged_output(opts: &mut Options) {
+    opts.output.tag = true;
+    if !matches!(opts.output.format, Format::Json | Format::Marshalled) {
+        opts.output.format = Format::Tagged;
+    }
 }
 
 fn parse_batch_size(value: &str, flag: &str) -> Result<usize, String> {
@@ -3706,11 +3773,12 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
             "options:\n\
              \x20 -f              refresh files that already match the target revision\n\
              \x20 -k              keep existing workspace files when the server offers them\n\
+             \x20 -m MAX          stop after MAX selected files\n\
              \x20 -n              preview the transfer without writing\n\
              \x20 -q              omit the per-file progress lines\n\
-             \x20 -p, -m, -L, -N, -E, --sync-time  refused: the sync request is one ordered\n\
-             \x20  stream with no parallel-pool, count-limit, local-only,\n\
-             \x20  have-suppression, alternate-comparison or client-time field\n"
+             \x20 -p, -L, -N, -E, --sync-time  refused: the sync request is one ordered\n\
+             \x20  stream with no parallel-pool, local-only, have-suppression,\n\
+             \x20  alternate-comparison or client-time field\n"
         }
         "submit" => {
             "options:\n\
@@ -3721,10 +3789,24 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
              \x20  submit-unchanged, editor, retain-lock, submit-option or\n\
              \x20  retransfer-suppression field\n"
         }
+        "annotate" | "blame" => {
+            "options:\n\
+             \x20 -a              also show lines that are no longer present\n\
+             \x20 -c              number lines by changelist\n\
+             \x20 -i              follow the file through branches and moves\n\
+             \x20 -I              follow integrations to their source lines\n\
+             \x20 -q              omit the file header\n\
+             \x20 -t              include binary files\n\
+             \x20 -T, --tab=N     align columns to tab stop N (default 8)\n\
+             \x20 -u              show the user and date for each line\n\
+             \x20 -dFLAGS         compare lines ignoring blanks, line ends or whitespace\n"
+        }
         "changes" | "changelists" => {
             "options:\n\
              \x20 -c CLIENT       list changes recorded for CLIENT\n\
+             \x20 -E              ignore case when matching -c or -u values\n\
              \x20 -e CHANGE       leave out the changes before number CHANGE\n\
+             \x20 -i              include changes integrated into the named files\n\
              \x20 -l              show the full description for each change\n\
              \x20 -L              show the first 250 bytes of each description\n\
              \x20 -m MAX          stop after MAX changes\n\
@@ -3732,8 +3814,11 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
              \x20 -s STATUS       select pending, shelved or submitted records\n\
              \x20 -t              show the time as well as the date\n\
              \x20 -u USER         list changes recorded for USER\n\
-             \x20 -f, -i          refused: the server has no restricted changelists and\n\
-             \x20  does not follow integrations here\n"
+             \x20 --stream        only changes that contain a stream specification\n\
+             \x20 --nostream      only changes without a stream specification\n\
+             \x20 --ignore-changeview  ignore the workspace ChangeView path limit\n\
+             \x20 --me            list changes recorded for the current user\n\
+             \x20 -f              refused: the server has no restricted changelists to show\n"
         }
         "describe" => {
             "options:\n\
@@ -3867,8 +3952,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "sync",
         summary: "copy depot revisions into the workspace",
-        usage: "sync [-f] [-k] [-n] [-q] [FILE[#REV|@CHANGE|@LABEL]] ...",
-        detail: "Downloads the selected revisions into the mapped workspace. `-f` forces a write, `-k` keeps a locally modified file in place, `-n` previews the plan, and `-q` suppresses up-to-date notices. A `FILE` may end in `#REV`, `#have`, `#none`, `@CHANGE`, `@LABEL`, `@CLIENT` or `@YYYY/MM/DD`, also for a folder; files that are not in it leave the workspace.",
+        usage: "sync [-f] [-k] [-m MAX] [-n] [-q] [FILE[#REV|@CHANGE|@LABEL]] ...",
+        detail: "Downloads the selected revisions into the mapped workspace. `-f` forces a write, `-k` keeps a locally modified file in place, `-m` stops after that many selected files, `-n` previews the plan, and `-q` suppresses up-to-date notices. A `FILE` may end in `#REV`, `#have`, `#none`, `@CHANGE`, `@LABEL`, `@CLIENT` or `@YYYY/MM/DD`, also for a folder; files that are not in it leave the workspace.",
     },
     CommandDoc {
         topic: "add",
@@ -3927,8 +4012,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "annotate",
         summary: "show a revision per file line",
-        usage: "annotate [-a] [-c | -i] [-q] [-t] [-u] [-db | -dl | -dw] FILE[REVISIONS] ...",
-        detail: "Puts before each line the revision it came with. `-c` shows the changelist instead, and `-i` does so across branches and moves of the file. `-u` adds the user and date, `-a` also shows lines that are gone, with the last revision that had them. `-db` and `-dw` pay no attention to changed blanks, `-dl` to line ends. `-q` leaves out the header and `-t` also shows binary files.",
+        usage: "annotate [-a] [-c | -i | -I] [-q] [-t] [-T] [--tab=N] [-u] [-db | -dl | -dw] FILE[REVISIONS] ...",
+        detail: "Puts before each line the revision it came with. `-c` shows the changelist instead, `-i` does so across branches and moves of the file, and `-I` follows integrations to their source lines. `-u` adds the user and date, `-a` also shows lines that are gone, with the last revision that had them. `-T` aligns the columns to tab stop 8, or to N with `--tab=N`. `-db` and `-dw` pay no attention to changed blanks, `-dl` to line ends. `-q` leaves out the header and `-t` also shows binary files.",
     },
     CommandDoc {
         topic: "filelog",
@@ -4005,8 +4090,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "changes",
         summary: "list changelists",
-        usage: "changes [-s STATUS] [-l | -L] [-t] [-r] [-e CHANGE] [-c CLIENT] [-u USER] [-m MAX] [FILE[REVISIONS] ...]",
-        detail: "Lists changelists, the newest first; those that touched the files named, if there are any. `-s` selects `pending`, `shelved` or `submitted`; with files the default is `submitted`. A file can have revisions, such as `//depot/a/...@10,@20`. `-l` prints full descriptions and `-L` their start; `-t` adds the time and `-r` turns the order around; `-e`, `-c` and `-u` filter by first number, client and user; `-m` caps the rows for each file named. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
+        usage: "changes [-s STATUS] [-i] [-l | -L] [-t] [-r] [-e CHANGE] [-c CLIENT] [-u USER] [-E] [--me] [-m MAX] [--stream | --nostream] [--ignore-changeview] [FILE[REVISIONS] ...]",
+        detail: "Lists changelists, the newest first; those that touched the files named, if there are any. `-s` selects `pending`, `shelved` or `submitted`; with files the default is `submitted`. A file can have revisions, such as `//depot/a/...@10,@20`. `-l` prints full descriptions and `-L` their start; `-t` adds the time and `-r` turns the order around; `-e`, `-c` and `-u` filter by first number, client and user, with `-E` matching case-insensitively; `--me` selects the current user; `-i` includes integrated changes; `--stream` or `--nostream` filter on stream specifications; `--ignore-changeview` ignores the workspace ChangeView limit; `-m` caps the rows for each file named. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
     },
     CommandDoc {
         topic: "describe",
@@ -5518,11 +5603,15 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  -G, --marshalled       Python-compatible records for record commands"
+        "  -G, --marshalled       Python-compatible records with named server fields"
     );
     let _ = writeln!(
         text,
-        "  -z, --tagged           field value lines with a blank record separator"
+        "  -Mg                    marshalled records without requesting named fields"
+    );
+    let _ = writeln!(
+        text,
+        "  -z, --tagged, -ztag    field value lines with a blank record separator"
     );
     let _ = writeln!(
         text,
@@ -7491,6 +7580,30 @@ mod tests {
 
         let (opts, _, _) = parse_args(&strings(&["-z", "files"])).unwrap();
         assert_eq!(opts.output.format, Format::Tagged);
+        assert!(opts.output.tag);
+
+        let (opts, command, _) = parse_args(&strings(&["-ztag", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Tagged);
+        assert!(opts.output.tag);
+        assert_eq!(command.as_deref(), Some("files"));
+        assert_eq!(opts.output.greeting_fields(), (true, false));
+
+        let (opts, command, _) = parse_args(&strings(&["-z", "tag", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Tagged);
+        assert_eq!(command.as_deref(), Some("files"));
+
+        let (opts, command, _) = parse_args(&strings(&["-M", "j", "-ztag", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Json);
+        assert_eq!(opts.output.greeting_fields(), (true, true));
+        assert_eq!(command.as_deref(), Some("files"));
+
+        let (opts, _, _) = parse_args(&strings(&["-Mg", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Marshalled);
+        assert_eq!(opts.output.greeting_fields(), (false, true));
+
+        let (opts, _, _) = parse_args(&strings(&["-Mg", "-ztag", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Marshalled);
+        assert_eq!(opts.output.greeting_fields(), (true, true));
 
         let (opts, _, _) = parse_args(&strings(&["-sI", "files"])).unwrap();
         assert!(opts.output.message_tags);
@@ -7554,9 +7667,30 @@ mod tests {
         for (command, accepted) in [
             ("print", vec!["-q", "-a", "-T", "mode", "--offset", "2", "--size", "4"]),
             ("fstat", vec!["-T", "headType,fileSize", "-Oa"]),
-            ("sync", vec!["-f", "-k", "-n", "-q"]),
+            ("annotate", vec!["-I", "-T", "-u", "-q", "--tab=4", "-db"]),
+            ("annotate", vec!["-d", "l", "-a", "-c", "//depot/a.txt"]),
+            ("sync", vec!["-f", "-k", "-m", "3", "-n", "-q"]),
+            ("sync", vec!["-m4"]),
             ("submit", vec!["-c", "12", "-r", "-d", "note"]),
             ("changes", vec!["-c", "ws", "-l", "-m", "5", "-s", "pending"]),
+            (
+                "changes",
+                vec![
+                    "-i",
+                    "-E",
+                    "--stream",
+                    "--nostream",
+                    "-lm1",
+                    "-m1",
+                    "-L",
+                    "-e",
+                    "0",
+                    "-r",
+                    "-t",
+                    "-u",
+                    "alice",
+                ],
+            ),
             ("describe", vec!["-s", "-d", "-ds", "12"]),
             ("reconcile", vec!["-n", "-a", "-e", "-d", "-c", "12", "src/..."]),
             ("shelve", vec!["-c", "12", "-g", "-d"]),
@@ -7586,7 +7720,6 @@ mod tests {
             ("fstat", "-m"),
             ("fstat", "-r"),
             ("sync", "-p"),
-            ("sync", "-m"),
             ("sync", "-L"),
             ("sync", "-N"),
             ("sync", "-E"),
@@ -7598,7 +7731,6 @@ mod tests {
             ("submit", "-Sx"),
             ("submit", "--noretransfer"),
             ("changes", "-f"),
-            ("changes", "-i"),
             ("describe", "-O"),
             ("describe", "-S"),
             ("describe", "-a"),
@@ -7644,12 +7776,7 @@ mod tests {
 
     #[test]
     fn inline_short_option_values_are_refused_before_a_connection() {
-        for (command, arg) in [
-            ("print", "-oPATH"),
-            ("changes", "-m1"),
-            ("submit", "-c5"),
-            ("changes", "-sverified"),
-        ] {
+        for (command, arg) in [("print", "-oPATH"), ("submit", "-c5")] {
             let error = validate_command_options(command, &strings(&[arg]))
                 .expect_err(&format!("{command} {arg} must be refused"));
             assert!(error.contains("separate value"), "{command} {arg}: {error}");
@@ -7667,6 +7794,20 @@ mod tests {
                 String::from_utf8_lossy(&err).contains("separate value"),
                 "{command} {arg}: {}",
                 String::from_utf8_lossy(&err)
+            );
+        }
+
+        // Forms the server parses in place stay accepted.
+        for (command, arg) in [
+            ("changes", "-m1"),
+            ("changes", "-lm1"),
+            ("changes", "-sverified"),
+            ("annotate", "-db"),
+            ("sync", "-m4"),
+        ] {
+            assert!(
+                validate_command_options(command, &strings(&[arg])).is_ok(),
+                "{command} {arg} must be forwarded"
             );
         }
 
@@ -7728,9 +7869,22 @@ mod tests {
         for (topic, needles) in [
             ("print", vec!["--offset N", "--size N", "-A, -K, -U, -m"]),
             ("fstat", vec!["-T FIELDS", "-F, -L, -c, -e, -m, -r"]),
-            ("sync", vec!["-f", "--sync-time"]),
+            ("sync", vec!["-f", "-m MAX", "--sync-time"]),
             ("submit", vec!["-c CHANGE", "--noretransfer"]),
-            ("changes", vec!["-c CLIENT", "-f, -i"]),
+            ("annotate", vec!["-I", "-T, --tab=N", "-i"]),
+            (
+                "changes",
+                vec![
+                    "-c CLIENT",
+                    "-i",
+                    "-E",
+                    "--stream",
+                    "--nostream",
+                    "--ignore-changeview",
+                    "--me",
+                    "-f",
+                ],
+            ),
             ("describe", vec!["-d", "-O, -S, -a, -m"]),
             ("passwd", vec!["-O, -P"]),
             ("reconcile", vec!["-c CHANGE", "-w, -l, -m"]),
@@ -7753,8 +7907,23 @@ mod tests {
 
     #[test]
     fn conflicting_or_incomplete_output_options_are_rejected() {
-        let error = parse_args(&strings(&["-Mj", "-z", "files"])).unwrap_err();
-        assert!(error.contains("choose one output format"), "{error}");
+        // Combined JSON and field requests keep JSON formatting and request
+        // named server fields, as the reference client does.
+        let (opts, command, _) = parse_args(&strings(&["-Mj", "-z", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Json);
+        assert!(opts.output.tag);
+        assert_eq!(command.as_deref(), Some("files"));
+
+        let (opts, _, _) = parse_args(&strings(&["-ztag", "-Mj", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Json);
+        assert!(opts.output.tag);
+
+        let (opts, _, _) = parse_args(&strings(&["-G", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Marshalled);
+        assert_eq!(opts.output.greeting_fields(), (true, true));
+
+        let (opts, _, _) = parse_args(&strings(&["-Mj", "files"])).unwrap();
+        assert_eq!(opts.output.greeting_fields(), (false, true));
 
         let error = parse_args(&strings(&["-Mx", "files"])).unwrap_err();
         assert!(error.contains("unknown -M format"), "{error}");
@@ -7783,16 +7952,10 @@ mod tests {
             String::from_utf8_lossy(&err)
         );
 
-        out.clear();
-        err.clear();
-        let code = run_and_report(&strings(&["-G", "print", "//depot/a"]), &mut out, &mut err);
-        assert_eq!(code, 1);
-        assert!(out.is_empty());
-        assert!(
-            String::from_utf8_lossy(&err).contains("-G is not supported for 'print'"),
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
+        let (opts, command, _) =
+            parse_args(&strings(&["-G", "print", "//depot/a"])).unwrap();
+        assert_eq!(command.as_deref(), Some("print"));
+        assert!(validate_output_options(&opts, "print").is_ok());
     }
 
     #[test]

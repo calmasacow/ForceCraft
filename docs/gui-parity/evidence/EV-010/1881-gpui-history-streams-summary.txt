@@ -1,0 +1,85 @@
+Native-window history, diff, stream and integration summary (issue #752)
+Date: 2027-01-02; review hardening verified 2027-01-02
+
+Acceptance checklist
+--------------------
+[x] Compare any two revisions with the older side on the left: Mark to
+    compare + Compare with #N; tested in both marking directions and with a
+    moved old-name title; previous/next comparison remains unchanged.
+[x] Show per-revision annotation/line-author data: Who changed each line uses
+    the shown revision spec and displays change, user, date and line text;
+    tested on #1 and #2 (and existing moved/version cases remain green).
+[x] Integrate chosen revisions/changes: history revision uses path#rev,
+    history change uses path@N,N (one change), submitted changelist uses the
+    listed depot scope with @N,N; every path asks for the target, previews the
+    server plan, and only confirms the exact shown request; stop/cancel states
+    and refusals are visible; target/source edits withdraw pending folder
+    questions or plans and reopening plans again.
+[x] Integrate branch specifications: Branch spec field, forward/reverse
+    actions, -b/-r exact arguments, plan before confirm, cancel state, server
+    refusal visible; branch-field edits withdraw a pending folder question or
+    plan; unrelated refreshes are not cancelled by field edits.
+[x] Integrate streams through the window: Copy/Merge to/from parent buttons
+    with -S, optional -P override and -r, plan via -n, confirm only shown
+    request, visible Not copied/Not merged and server refusals, stop button and
+    Escape during folder question, parent edit invalidates folder/plan, open
+    files after a real action.
+[x] Create, edit and delete streams: mainline and child templates use -o with
+    -t/-P; new path and parent are validated before any request and again in
+    template/read/delete; existing template/edited path is refused before -i;
+    form editor covers short name, parent, type, description, options, parent
+    view and paths; stale re-read before saving; target server/user shown in
+    title/delete question; connection switch refuses Save/Delete with
+    Connection changed and in-flight old-target results are not applied to the
+    new fields; server refusal keeps editor open; delete asks twice then
+    reloads; close and window close ask before discarding.
+[x] No operation silently broadened beyond shown selection: tests assert the
+    exact revision/change/scope/stream/parent arguments and no extra paths;
+    existing file/folder integration behaviour is unchanged.
+[x] Existing 55 original GPUI tests remain green (one expanded unit test);
+    total 76 passed, 0 failed, 0 ignored (63 after first commit + 13 review
+    tests).
+[x] No default feature changes; Cargo.toml untouched; no Server/Client/Gui/
+    release/README/plan edits.
+[x] Evidence records 1878-1881 added and indexed; prose/diff/evidence checks
+    pass.
+
+Residual differences and boundaries
+-----------------------------------
+- No real display screenshots were captured in this run; interaction notes
+  come from the headless GPUI ui-tests and the same client operations were
+  exercised live against ForceCraft and reference servers (1879). Visual
+  parity remains explicitly unclaimed by the GPUI mapping.
+- Reference and ForceCraft server wording differs for merge/copy preview of a
+  development stream from parent ("sync/delete ... must resolve branch" vs
+  "branch/sync") and reference did not materialize the local file in the
+  probe fixture; the window shows the server's own plan lines and opens the
+  files whichever server answers.
+- Stream deletion wording and flow remain server-owned; ForceCraft checks for
+  child streams, the reference also checks active clients, so refusals can
+  differ by server and are shown as returned.
+- The stream editor is bounded to the shown fields (short name, parent, type,
+  description, options, parent view, paths); it does not rename an existing
+  stream path, edit Owner/Update/Access, or use component/remap/ignore
+  fields beyond preserving their bytes. Invalid Stream/Parent paths and
+  control characters get field-specific local refusals; Description and Paths
+  over the multi-line input cap or with disallowed control characters get
+  "too long or contains control characters" refusals; only an over-64 KiB
+  form points to fcc stream. Stale re-read detects concurrent body changes,
+  but the server has no conditional save or create-only guard, so another
+  writer can still slip between the re-read and -i (same known gap as the
+  workspace editor).
+- Stream form/protocol operations live in GuiGpui using existing public
+  forcecraft-client session/workspace/core types because Client was off-limits
+  for this issue; no client helper was added. They use the configured
+  proxy/cancel/session path, never a direct connection.
+- Branch integration sends the whole branch mapping; it does not narrow by
+  Depot path. Copy/merge with -P uses the typed parent override; a stream
+  workspace with a static view still gets the server's direction/flow
+  refusal.
+- Changing the connection fields while a stream editor is open does not close
+  the editor automatically; it keeps the form pinned to its original target
+  (shown in the title) and refuses Save/Delete until the editor is closed, at
+  which point reloading creates rows under the new fields.
+- Every release tag remains a testing-only build not for production or
+  important data.

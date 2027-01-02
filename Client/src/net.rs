@@ -1452,6 +1452,18 @@ pub fn send_greeting(
     addr: &ServerAddr,
     host: &str,
 ) -> Result<(), String> {
+    send_greeting_fields(conn, addr, host, false, false)
+}
+
+/// Send the protocol greeting and optionally request named fields (`tag`) and
+/// form definitions (`specstring`) for this connection.
+pub fn send_greeting_fields(
+    conn: &mut Conn,
+    addr: &ServerAddr,
+    host: &str,
+    tag: bool,
+    specstring: bool,
+) -> Result<(), String> {
     let mut hello = Message::new();
     hello
         .put("cmpfile", "")
@@ -1476,6 +1488,12 @@ pub fn send_greeting(
         .put("sndbuf", "0")
         .put("rcvbuf", "0")
         .put("autoTune", "1");
+    if tag {
+        hello.put("tag", "");
+    }
+    if specstring {
+        hello.put("specstring", "");
+    }
     hello.put("func", "protocol");
     conn.write_all(&encode(&hello))
         .map_err(|e| format!("send protocol greeting: {e}"))?;

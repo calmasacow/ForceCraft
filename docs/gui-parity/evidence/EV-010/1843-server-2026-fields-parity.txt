@@ -1,0 +1,28 @@
+Parity harness summary for issue #740
+Date: 2027-01-01
+Reference server 2026.2, build 3151160, with its matching client binary.
+
+Command shape: scripts/parity-server.sh --keep --timeout 20 with P4D_BIN and
+P4BIN supplied from the reference binaries.
+
+Final result after the focused normalization and known-list update:
+  328 passed, 0 failed, 27 known differences, 355 total
+  Exit status 0; kept sandbox /tmp/forcecraft-parity-server.A4oOtZ.
+  Revalidated after the review fixes (deleted-byte and store-mode aggregates,
+  single-counter/filter values, meta-authoritative dataset id).
+
+Resolution of the three 2026.2 baseline differences:
+- spec group: exact field-for-field match after adding MaxCost, CostThreshold
+  and MaxCommands before Timeout: 43200. Removed from parity-server.known.
+- configure show: same lines/order. The per-database random
+  dataset.id=<UUID> (configure) form is now normalized to
+  dataset.id=<DATASETID> (configure) in normalize_stream, like mutable IDs.
+  Removed from parity-server.known.
+- counters: same record names/order and statistics fields; the volatile
+  lastCalculated(<epoch>);#<opaque digest> tail is normalized to
+  lastCalculated(<TIME>);#<DIGEST> because it is server-time/signature data.
+  Removed from parity-server.known.
+
+scripts/parity-server.known now has 27 active labels (the 30 from the
+2027-01-01 baseline minus spec group, configure show and counters). No other
+parity behavior changed. Evidence 1838 keeps the earlier 325/30 baseline.

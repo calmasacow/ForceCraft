@@ -1,0 +1,69 @@
+Server 2026.2 surface: counters, configuration and group fields
+Date: 2027-01-01
+Linux x86_64. Reference server 2026.2, build 3151160, observed from the outside only.
+
+The server now emits the three current reference surfaces independently.
+
+1. counters
+
+The listing stays sorted by name and now includes the records the current
+reference server adds:
+
+  change = ...
+  depotStats = revs(<revs>R/<files>F/<bytes>B/<deleted>D/0C/0U); changes(<total>T/<submitted>C/<last>:<time>L/<last>:<time>LC/<first>:<time>F/0:0FC); users(<users>); lastCalculated(<epoch>);#<digest>
+  graphDepotRefcountState = 0
+  maxCommitChange = ...
+  security = <level>
+  upgrade = 61
+
+The statistics record is computed from the stored files, revisions, bytes,
+changes and users. A deleted head (delete or move/delete) is counted in D;
+revision rows for delete/move-delete contribute to R but not to bytes, matching
+the reference's bytes for stored content. When the file map is deferred
+(FORCECRAFT_METADATA_STORE=1), the file aggregate is read in SQL from the
+metadata store rather than materializing the map. C and U remain zero because
+this server does not track compressed or unloaded revisions. The digest is a
+deterministic SHA-256 hex digest of the statistics body, not a copied reference
+signature. The security value is the effective configured level. The upgrade
+level is 61; a loaded state that still holds the previous 58 or nothing is
+raised to 61, and other stored values are preserved. Single-counter queries and
+counters -e/-m use the same computed values and filters.
+
+2. configure show
+
+The full output keeps the P4ROOT, P4PORT, P4JOURNAL, P4LOG and P4DEBUG lines
+and adds the configured values in the reference layout and order:
+
+  security=0 (configure)
+  dataset.id=<UUID> (configure)
+  server: 1 (P4DEBUG)
+  dm.user.noautocreate: 0 (configure)
+
+The remaining configured keys stay sorted, and dm.* keys use colon spacing in
+the full list. Security and dm.user.noautocreate default to 0 when they have not
+been set. The dataset identifier is an uppercase version-4-style UUID generated
+once and persisted with the local metadata (the `dataset-id` meta row stays in
+sync with the normal save transaction), so a restart returns the same value
+even when the root has only served read commands. Random-source failure is
+refused rather than substituting a predictable identifier. A single-variable
+query uses the same annotation layout.
+
+3. spec group -o
+
+The group template inserts the three current limit fields as unset between
+MaxMemory and Timeout, keeping the existing blank-line spacing. The group form
+field descriptors and the dm-UpdateGroupSpec round trip remain unchanged; only
+the `spec group -o` default template exposes these fields:
+
+  MaxMemory:	unset
+
+  MaxCost:	unset
+
+  CostThreshold:	unset
+
+  MaxCommands:	unset
+
+  Timeout:	43200
+
+No reference implementation code or fixtures were copied; the shape was taken
+from the observable output and implemented in ForceCraft's own structures.

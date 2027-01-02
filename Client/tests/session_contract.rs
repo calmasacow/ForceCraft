@@ -117,6 +117,7 @@ fn human(progress: bool) -> OutputOptions {
         format: Format::Human,
         message_tags: false,
         progress,
+        ..OutputOptions::default()
     }
 }
 
@@ -125,6 +126,7 @@ fn machine(format: Format) -> OutputOptions {
         format,
         message_tags: false,
         progress: false,
+        ..OutputOptions::default()
     }
 }
 
@@ -505,7 +507,7 @@ fn an_error_message_sets_the_flag_without_failing_the_session() {
 }
 
 #[test]
-fn json_warning_is_stderr_and_the_command_succeeds() {
+fn json_warning_is_a_message_record_and_the_command_succeeds() {
     let scratch = Scratch::new("json-warn");
     let peer = spawn(
         scratch.path(),
@@ -520,23 +522,24 @@ fn json_warning_is_stderr_and_the_command_succeeds() {
     let cfg = config(peer.port, scratch.path());
     let (result, ui) = within(move || {
         let mut ui = Capture::default();
-        let result = Session::open(&cfg, &mut ui)
-            .map(|session| session.with_output(machine(Format::Json)))
+        let result = Session::open_with_output(&cfg, &mut ui, machine(Format::Json))
             .and_then(|session| session.run("user-fstat", &args(&["//depot/readme.txt"])));
         (result, ui)
     });
     peer.finish();
     let outcome = result.expect("json warning completes");
     assert!(!outcome.error);
-    assert!(ui.text_chunks.is_empty());
-    let stderr = json_records(&ui.error_text);
-    assert_eq!(stderr.len(), 1);
-    assert_eq!(json_field(&stderr[0], "recordType"), "warning");
-    assert_eq!(json_field(&stderr[0], "severity"), "warning");
-    assert_eq!(json_field(&stderr[0], "warning"), "readme.txt is locked.");
-    assert_eq!(json_field(&stderr[0], "serverCode"), "554768749");
-    assert_eq!(json_field(&stderr[0], "file"), "readme.txt");
-    assert!(!stderr[0].contains_key("message"));
+    assert!(ui.error_text.is_empty());
+    let stdout = json_records(&ui.text_chunks.concat());
+    assert_eq!(stdout.len(), 1);
+    assert_eq!(stdout[0]["code0"], 554768749);
+    assert_eq!(json_field(&stdout[0], "data"), "readme.txt is locked.\n");
+    assert_eq!(json_field(&stdout[0], "fmt0"), "%file% is locked.");
+    assert_eq!(stdout[0]["generic"], 17);
+    assert_eq!(stdout[0]["severity"], 2);
+    assert_eq!(json_field(&stdout[0], "severityformat"), "warning");
+    assert!(!stdout[0].contains_key("recordType"));
+    assert!(!stdout[0].contains_key("file"));
 }
 
 #[test]
@@ -558,8 +561,7 @@ fn json_error_and_payloads_keep_each_stream_parsable() {
     let cfg = config(peer.port, scratch.path());
     let (result, ui) = within(move || {
         let mut ui = Capture::default();
-        let result = Session::open(&cfg, &mut ui)
-            .map(|session| session.with_output(machine(Format::Json)))
+        let result = Session::open_with_output(&cfg, &mut ui, machine(Format::Json))
             .and_then(|session| session.run("user-print", &args(&["//depot/a.txt"])));
         (result, ui)
     });
@@ -569,33 +571,29 @@ fn json_error_and_payloads_keep_each_stream_parsable() {
     assert!(ui.info.is_empty());
     assert!(ui.warnings.is_empty());
     assert!(ui.errors.is_empty());
+    assert!(ui.error_text.is_empty());
 
     let stdout = json_records(&ui.text_chunks.concat());
-    assert_eq!(stdout.len(), 3, "stdout records: {stdout:?}");
-    assert_eq!(json_field(&stdout[0], "recordType"), "message");
-    assert_eq!(json_field(&stdout[0], "serverCode"), "285219960");
-    assert_eq!(json_field(&stdout[0], "user"), "tester");
-    assert_eq!(json_field(&stdout[0], "message"), "User tester logged in.");
-    assert_eq!(json_field(&stdout[1], "recordType"), "data");
-    assert_eq!(json_field(&stdout[1], "encoding"), "utf8");
-    assert_eq!(json_field(&stdout[1], "data"), "left\nright");
-    assert_eq!(json_field(&stdout[2], "recordType"), "data");
-    assert_eq!(json_field(&stdout[2], "encoding"), "base64");
-    assert_eq!(json_field(&stdout[2], "data"), "/wAB");
-
-    let stderr = json_records(&ui.error_text);
-    assert_eq!(stderr.len(), 2, "stderr records: {stderr:?}");
-    assert_eq!(json_field(&stderr[0], "recordType"), "warning");
-    assert_eq!(json_field(&stderr[0], "warning"), "readme.txt is locked.");
-    assert_eq!(json_field(&stderr[1], "recordType"), "error");
-    assert_eq!(json_field(&stderr[1], "severity"), "error");
-    assert_eq!(json_field(&stderr[1], "error"), "Access denied.");
-    assert_eq!(json_field(&stderr[1], "serverCode"), "805306368");
-    assert!(!stderr[1].contains_key("message"));
+    assert_eq!(stdout.len(), 5, "stdout records: {stdout:?}");
+    assert_eq!(json_field(&stdout[0], "data"), "User tester logged in.");
+    assert_eq!(stdout[0]["level"], 0);
+    assert_eq!(stdout[1]["code0"], 554768749);
+    assert_eq!(json_field(&stdout[1], "data"), "readme.txt is locked.\n");
+    assert_eq!(stdout[1]["severity"], 2);
+    assert_eq!(json_field(&stdout[1], "severityformat"), "warning");
+    assert_eq!(stdout[2]["code0"], 805306368);
+    assert_eq!(json_field(&stdout[2], "data"), "Access denied.\n");
+    assert_eq!(stdout[2]["severity"], 3);
+    assert_eq!(stdout[2]["generic"], 0);
+    assert_eq!(json_field(&stdout[2], "severityformat"), "error");
+    assert_eq!(json_field(&stdout[3], "data"), "left\nright");
+    assert!(!stdout[3].contains_key("level"));
+    assert_eq!(json_field(&stdout[4], "data"), "\u{fffd}\u{0}\u{1}");
+    assert!(!stdout[4].contains_key("recordType"));
 }
 
 #[test]
-fn tagged_error_keeps_field_order_on_stderr() {
+fn tagged_error_stays_a_plain_sentence_on_stderr() {
     let scratch = Scratch::new("tagged-error");
     let peer = spawn(
         scratch.path(),
@@ -606,8 +604,7 @@ fn tagged_error_keeps_field_order_on_stderr() {
     let cfg = config(peer.port, scratch.path());
     let (result, ui) = within(move || {
         let mut ui = Capture::default();
-        let result = Session::open(&cfg, &mut ui)
-            .map(|session| session.with_output(machine(Format::Tagged)))
+        let result = Session::open_with_output(&cfg, &mut ui, machine(Format::Tagged))
             .and_then(|session| session.run("user-info", &[]));
         (result, ui)
     });
@@ -615,10 +612,8 @@ fn tagged_error_keeps_field_order_on_stderr() {
     let outcome = result.expect("tagged error completes");
     assert!(outcome.error);
     assert!(ui.text_chunks.is_empty());
-    assert_eq!(
-        std::str::from_utf8(&ui.error_text).unwrap(),
-        "recordType error\nseverity error\nerror Access denied.\nserverCode 805306368\n\n"
-    );
+    assert!(ui.error_text.is_empty());
+    assert_eq!(ui.errors, vec!["Access denied.".to_string()]);
 }
 
 #[test]

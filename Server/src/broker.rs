@@ -2286,7 +2286,7 @@ fn synthetic_protocol_reply() -> Message {
         .put("server2", "61")
         .put("serverID", "")
         .put("revver", "10")
-        .put("tzoffset", "0")
+        .put("tzoffset", crate::datetime::tz_offset_now().to_string())
         .put("extensionsEnabled", "1")
         .put("clientStatsFunc", "client-Stats")
         .put("func", "protocol");

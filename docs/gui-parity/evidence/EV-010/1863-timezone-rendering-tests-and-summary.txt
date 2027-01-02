@@ -1,0 +1,129 @@
+EV-010 1863 — Timezone rendering tests, checks and summary (issue #747, 2027-01-01)
+
+Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-747
+Branch:   issue/747-timezone-rendering
+
+Changed files
+-------------
+- Server/src/datetime.rs (new): server local date/time formatting, timezone
+  suffix and numeric offset, UTC formatters for keywords and diff headers,
+  local form/date parsing, TZif zone-file and POSIX TZ rule handling, and
+  pinned timezone tests. Ambiguous fall-back wall times prefer the candidate
+  whose offset matches the zone at the current server clock (with an explicit
+  "now" parameter for deterministic tests), falling back to the earliest
+  candidate otherwise. Invalid/name-only TZ values preserve the observed
+  reference abbreviation/empty-abbreviation and trailing-space suffix rules.
+  Test-only per-thread timezone override keeps parallel command tests
+  race-free without mutating process environment.
+- Server/src/main.rs: imports the datetime helpers; removes fixed UTC
+  helpers; uses local time for now defaults; updates info (non-tagged and
+  tagged), protocol tzoffset, keyword values, diff header timestamp; adds
+  command-level timezone tests for changes, changes -t, describe, filelog,
+  annotate, label/job/user/depot forms, info suffix/tzoffset, invalid TZ
+  labels, tagged client epoch parsing and diff header across UTC,
+  America/New_York and Australia/Sydney.
+- Server/src/pick.rs: date_seconds parses local civil wall time in the server
+  timezone using the current-clock fall-back rule and an explicit-now test
+  helper; updates existing round-trip test under pinned UTC and adds
+  local-zone and ambiguous-date-specification tests for New York, Sydney,
+  Dublin and POSIX rules.
+- Server/src/changes.rs: pins the existing synthetic-date fixture test to UTC
+  so its expectations do not depend on the host zone database's 1970 rules.
+- Server/src/lib.rs: exposes the shared datetime module to server modules.
+- Server/src/broker.rs: synthetic handshake tzoffset uses the current local
+  offset instead of fixed 0.
+- docs/gui-parity/evidence/EV-010/README.md and records 1861-1863.
+
+Targeted tests (cargo test --locked -p forcecraft <filter>)
+-----------------------------------------------------------
+- datetime::
+  -> 5 passed in the library target and 5 passed in the binary target (the
+     shared module compiles into both), 0 failed (reference formatting under
+     UTC and named zones including New York summer/winter, Sydney rollover,
+     Rome winter/summer; POSIX DST transitions; local form parsing
+     round-trips; ambiguous fall-back summer/winter clocks; invalid and
+     name-only TZ suffixes).
+- keyword_expansion
+  -> 4 passed, 0 failed (including the new timezone keyword test with exact
+     UTC, New York and Sydney expansion strings).
+- date_rendering_follows
+  -> 1 passed, 0 failed (command-level timezone matrix).
+- info_timezone_labels
+  -> 1 passed, 0 failed (invalid TZ info suffix labels).
+- date_specs_use
+  -> 1 passed, 0 failed (local date specification parsing under UTC, New
+     York and Sydney).
+- ambiguous_date_specs_prefer
+  -> 1 passed, 0 failed (date-spec fall-back choice with summer/winter
+     clocks and forward-gap normalization).
+- a_date_is_counted
+  -> 1 passed, 0 failed (calendar round-trip under pinned UTC).
+- changes_are_chosen_by_files_revisions_and_options
+  -> 1 passed, 0 failed (synthetic date fixture pinned to UTC).
+
+Full server suite
+-----------------
+cargo test --locked -p forcecraft
+  old base (before merging #741/#744), default host zone (Europe/London):
+  -> 263 library, 669 binary (1 ignored), 23 replication integration,
+     5 server_cli tests: 960 passed, 0 failed, 1 ignored.
+  old base TZ=America/New_York:
+  -> same split: 960 passed, 0 failed, 1 ignored.
+  merged master (#741/#744), default host zone:
+  -> 265 library, 708 binary (1 ignored), 23 replication integration,
+     5 server_cli tests: 1001 passed, 0 failed, 1 ignored.
+  merged latest master (#741/#743/#744), default host zone:
+  -> 265 library, 715 binary (1 ignored), 23 replication integration,
+     5 server_cli tests: 1008 passed, 0 failed, 1 ignored.
+
+Release build
+-------------
+cargo build --release --locked -p forcecraft
+  -> success; only the pre-existing unused-assignment warning for `moves`
+     remains (no datetime warnings).
+
+Checks
+------
+- ./scripts/check-original-prose.sh
+  -> original-prose: ok
+- git diff --check
+  -> clean (no output)
+- ./scripts/check-evidence-index.sh
+  -> evidence-index: ok: 1863 numbered files, contiguous 1..1863, all indexed
+
+Environment assumptions
+-----------------------
+- Tests and probes assume Linux x86_64 with /usr/share/zoneinfo present for
+  America/New_York, Australia/Sydney, Europe/Rome and Europe/Dublin.
+  Named-zone assertions are skipped when the corresponding zone file is
+  absent; UTC and POSIX TZ rule assertions do not need zoneinfo files.
+- The reference comparison uses locale C for both servers and clients.
+
+Residual boundaries
+-------------------
+- Stored timestamps and database schema are unchanged; no migration.
+- No locale translations beyond numeric date/time formatting.
+- Named-zone handling reads TZif files (TZDIR honoured) and POSIX TZ rules;
+  missing UTC/GMT, name-only, unknown-zone and invalid-path TZ values now
+  follow the observed reference suffix/abbreviation behavior, including empty
+  abbreviations with a trailing space. Obscure platform-parser edge cases not
+  cloned: right/ leap-second zones skip leap seconds (clock reads ahead by the
+  accumulated leap seconds while offset/abbreviation match); Antarctica/Troll
+  pre-2005 `-00` renders `+0000 -00` rather than `-0000 -00`; out-of-range
+  POSIX offsets are not clamped to 24 hours; malformed partial DST strings are
+  interpreted conservatively. Windows without TZ uses the UTC fallback rather
+  than a platform zone API.
+- Form and date-spec wall times use local time; ambiguous fall-back wall
+  times choose the candidate matching the current server-clock offset (earliest
+  if neither matches) and forward gaps normalize forward.
+- Optional filelog -t formatting is unchanged (not added by this issue).
+- Parity runs used wrappers solely to pin TZ through the harness's env -i
+  launch; script, reference binaries and release binary were unmodified.
+- The merged branch includes #744 depotStats timestamp normalization; the
+  post-review parity runs under the default host zone and fixed
+  America/New_York both reported 340 passed / 15 known / 0 failed (later
+  merged master #743 rerun: 349 passed / 6 known / 0 failed), with the
+  fixed-TZ sandboxes recorded in EV-010 1862.
+
+Every release tag remains a testing-only build not for production or important
+data.

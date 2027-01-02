@@ -140,9 +140,13 @@ pub fn fields(browser: &Browser, cx: &mut Context<Browser>) -> Div {
                 .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
         )
         .child(
-            button("edit-workspace", "Edit", !busy && browser.editor.is_none())
-                .aria_label("Create or edit this workspace")
-                .on_click(cx.listener(|this, _, window, cx| this.open_editor(window, cx))),
+            button(
+                "edit-workspace",
+                "Edit",
+                !busy && browser.editor.is_none() && browser.stream_editor.is_none(),
+            )
+            .aria_label("Create or edit this workspace")
+            .on_click(cx.listener(|this, _, window, cx| this.open_editor(window, cx))),
         )
 }
 

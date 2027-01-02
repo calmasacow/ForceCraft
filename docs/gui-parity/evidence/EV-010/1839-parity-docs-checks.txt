@@ -1,0 +1,19 @@
+EV-010 1839 — Parity documentation checks (issue #739, 2027-01-01)
+
+Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-739
+Branch:   issue/739-parity-docs-refresh
+
+Checks
+------
+- ./scripts/check-evidence-index.sh
+  -> evidence-index: ok: 1840 numbered files, contiguous 1..1840, all indexed
+- ./scripts/check-original-prose.sh
+  -> original-prose: ok
+- git diff --check
+  -> clean (no output)
+- Relative Markdown link check on the changed docs (PARITY.md,
+  Server/PARITY.md, docs/gui-parity/evidence/EV-010/README.md)
+  -> 1367 links checked, 0 broken.
+
+No server or client tests were run for this docs-only issue. The 2027-01-01
+parity result was recorded separately in EV-010 1838.

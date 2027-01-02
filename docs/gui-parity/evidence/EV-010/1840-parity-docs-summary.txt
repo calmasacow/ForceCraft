@@ -1,0 +1,17 @@
+EV-010 1840 — Parity documentation refresh summary (issue #739, 2027-01-01)
+
+Updated the stale 355/320/35 server parity statements in PARITY.md and
+Server/PARITY.md to the fresh 2027-01-01 measured result: 355 compared,
+325 matched, 30 known differences, 0 failed, exit 0 against reference server
+and client 2026.2, build 3151160. The 30 active labels are the entries in
+scripts/parity-server.known and are listed in EV-010 1838.
+
+The new EV-010 records are 1838 (run), 1839 (checks) and 1840 (this summary).
+The EV-010 README index status is updated to 1840 contiguous numbered records
+and lists all three new files. docs/plans/README.md was not changed: its
+refresh ledger is maintained by the orchestrator for roadmap refresh batches,
+not by an individual worker issue.
+
+No server, client, script, known-difference or release file changed. This is a
+documentation-only refresh. Every release tag remains a testing-only build not
+for production or important data.

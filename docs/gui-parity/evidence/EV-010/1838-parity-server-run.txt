@@ -1,0 +1,51 @@
+EV-010 1838 — Server parity reference run (issue #739, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #739 (parity documentation refresh)
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build 3151160;
+              the ForceCraft release server built from this branch; fresh
+              temporary roots, homes, tickets, workspaces and free loopback
+              ports.
+Result:       355 compared, 325 matched, 30 known differences, 0 failed.
+Exit status:  0
+Sandbox:      /tmp/forcecraft-parity-server.sbhDd6 (kept with --keep; local
+              temporary directory, not committed).
+Known list:   scripts/parity-server.known has exactly 30 active labels:
+
+  counters
+  configure show
+  spec group
+  move: fstat
+  move: revert
+  move: filelog
+  delete: files -e
+  delete: edit old
+  disk: revert
+  merge: outdated submit
+  merge: sync
+  change: opened -c
+  change: reopen
+  change: retype
+  change: describe pending
+  change: submit again
+  change: files
+  change: delete twice
+  change: submit empty
+  shelf: shelve again
+  shelf: describe -S
+  shelf: files
+  shelf: print
+  shelf: submit refused
+  shelf: change -d refused
+  shelf: unshelve
+  shelf: delete all
+  shelf: delete none
+  end: changes
+  end: verify
+
+The kept sandbox holds the reference and ForceCraft server logs, journals,
+workspace copies and per-case captures. No credentials, tickets or license
+values are copied into this record. This is a testing-only measurement; every
+release tag remains a testing-only build not for production or important data.

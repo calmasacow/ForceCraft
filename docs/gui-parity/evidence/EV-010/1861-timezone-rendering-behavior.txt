@@ -1,0 +1,239 @@
+EV-010 1861 — Timezone-aware server date rendering (issue #747, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #747
+Type:         acceptance
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160, observed from the outside only; ForceCraft working
+              build of branch issue/747-timezone-rendering; fixed TZ values
+              UTC, America/New_York, Australia/Sydney and Europe/Rome with
+              LC_ALL=C LANG=C and /usr/share/zoneinfo present.
+
+Stored timestamps
+-----------------
+Unix epoch seconds stored in the database and in revision metadata are
+unchanged. Only display and form parsing use the server timezone. With the
+same TZ value set for the server process, the reference server and ForceCraft
+render identical date and time strings for the covered commands.
+
+Fixed-fixture command checks (fixture epoch 1798827203)
+--------------------------------------------------------
+The stored fixture epoch is 1798827203 = 2027/01/01 18:13:23 UTC. Exact
+date/time expectations pinned by the command-level tests and matching the
+reference rendering:
+
+TZ=UTC
+  rendered local epoch        2027/01/01 18:13:23 (offset +0000 UTC)
+  changes / -t                2027/01/01 / 2027/01/01 18:13:23
+  describe -s                 2027/01/01 18:13:23
+  filelog / annotate -u       2027/01/01
+  keywords                    $Date: 2027/01/01 $ $DateTime: 2027/01/01 18:13:23 $
+                              $DateUTC: 2027/01/01 $
+                              $DateTimeUTC: 2027/01/01 18:13:23 $
+                              $DateTimeTZ: 2027/01/01 18:13:23 +0000 UTC $
+  forms (label/job/user/depot) Update/Access/Date 2027/01/01 18:13:23
+  tagged clients              Update/Access epoch 1798827203 (wall text UTC)
+  diff -du header             2027-01-01 18:13:23.000000000 0000
+
+TZ=America/New_York (winter, UTC-0500)
+  rendered local epoch        2027/01/01 13:13:23 (-0500 EST)
+  changes / -t                2027/01/01 / 2027/01/01 13:13:23
+  describe -s                 2027/01/01 13:13:23
+  filelog / annotate -u       2027/01/01
+  keywords                    $Date: 2027/01/01 $ $DateTime: 2027/01/01 13:13:23 $
+                              $DateUTC: 2027/01/01 $
+                              $DateTimeUTC: 2027/01/01 18:13:23 $
+                              $DateTimeTZ: 2027/01/01 13:13:23 -0500 EST $
+  forms                       Update/Access/Date 2027/01/01 13:13:23
+  tagged clients              Update/Access epoch 1798827203 while form text
+                              is local 2027/01/01 13:13:23
+  diff -du header             2027-01-01 18:13:23.000000000 -0500
+
+TZ=Australia/Sydney (daylight saving active, UTC+1100)
+  rendered local epoch        2027/01/02 05:13:23 (+1100 AEDT)
+  changes / -t                2027/01/02 / 2027/01/02 05:13:23
+  describe -s                 2027/01/02 05:13:23
+  filelog / annotate -u       2027/01/02
+  keywords                    $Date: 2027/01/02 $ $DateTime: 2027/01/02 05:13:23 $
+                              $DateUTC: 2027/01/01 $
+                              $DateTimeUTC: 2027/01/01 18:13:23 $
+                              $DateTimeTZ: 2027/01/02 05:13:23 +1100 AEDT $
+  forms                       Update/Access/Date 2027/01/02 05:13:23
+  tagged clients              Update/Access epoch 1798827203 with local wall
+                              text 2027/01/02 05:13:23
+  diff -du header             2027-01-01 18:13:23.000000000 1100
+
+TZ=Europe/Rome (winter, UTC+0100)
+  rendered local epoch        2027/01/01 19:13:23 (+0100 CET)
+  changes / -t                2027/01/01 / 2027/01/01 19:13:23
+  describe -s                 2027/01/01 19:13:23
+  forms                       Update/Access/Date 2027/01/01 19:13:23
+  diff -du header             2027-01-01 18:13:23.000000000 0100
+
+Live reference/ForceCraft probes (fresh fixture per run)
+---------------------------------------------------------
+Each line below is the exact date/time text observed from both servers in an
+independent fresh-fixture run; each run submitted its change at the time shown
+in that zone's block, so the displayed seconds are local renderings of that
+run's own epoch (not a shared cross-run epoch).
+
+TZ=UTC, probe run shown 2027/01/01 18:30:38 UTC:
+  info        Server date: 2027/01/01 18:30:38 +0000 UTC
+  changes -t  Change 1 on 2027/01/01 18:30:38 by tester@ws 'first change'
+  describe    Change 1 by tester@ws on 2027/01/01 18:30:38
+  keywords    $Date: 2027/01/01 $ $DateTime: 2027/01/01 18:30:38 $
+              $DateTimeUTC: 2027/01/01 18:30:38 $
+              $DateTimeTZ: 2027/01/01 18:30:38 +0000 UTC $
+
+TZ=America/New_York, probe run shown 2027/01/01 13:30:39 EST:
+  info        Server date: 2027/01/01 13:30:39 -0500 EST
+  changes -t  Change 1 on 2027/01/01 13:30:39 by tester@ws 'first change'
+  describe    Change 1 by tester@ws on 2027/01/01 13:30:39
+  keywords    $Date: 2027/01/01 $ $DateTime: 2027/01/01 13:30:39 $
+              $DateTimeUTC: 2027/01/01 18:30:39 $
+              $DateTimeTZ: 2027/01/01 13:30:39 -0500 EST $
+
+TZ=Australia/Sydney, probe run shown 2027/01/02 05:30:40 AEDT:
+  info        Server date: 2027/01/02 05:30:40 +1100 AEDT
+  changes     Change 1 on 2027/01/02 by tester@ws 'first change'
+  changes -t  Change 1 on 2027/01/02 05:30:40 by tester@ws
+  describe    Change 1 by tester@ws on 2027/01/02 05:30:40
+  keywords    $Date: 2027/01/02 $ $DateTime: 2027/01/02 05:30:40 $
+              $DateUTC: 2027/01/01 $
+              $DateTimeUTC: 2027/01/01 18:30:40 $
+              $DateTimeTZ: 2027/01/02 05:30:40 +1100 AEDT $
+
+TZ=Europe/Rome, probe run shown 2027/01/01 19:30:41 CET:
+  info        Server date: 2027/01/01 19:30:41 +0100 CET
+  changes -t  Change 1 on 2027/01/01 19:30:41 by tester@ws
+  describe    Change 1 by tester@ws on 2027/01/01 19:30:41
+
+Forms, labels, jobs, users, fstat, annotate and filelog matched the reference
+local date/time format in each of these runs as well (form creation times are
+each machine's own creation moment and are covered by the fixed-fixture checks
+above). Opened-file diff header probes on the reference at fixture head time
+1798827203 confirmed the UTC timestamp plus local offset digits without a
+leading plus: 0000 (UTC), -0500 (New York), 1100 (Sydney), 0100 (Rome).
+
+Invalid and name-only TZ probes
+-------------------------------
+Reference and ForceCraft `info` outputs matched for the invalid/name-only
+values below; all have zero numeric offset. The suffix after the local time is
+shown (the two empty-abbreviation rows end with a trailing space after the
+offset):
+
+  TZ=garbage              +0000 garbage
+  TZ=utc                  +0000 utc
+  TZ=America/NoSuchZone   +0000 America
+  TZ=:America/NoSuchZone  +0000 America
+  TZ=NoSuch/Zone/Name     +0000 NoSuch
+  TZ=Foo/Bar=Baz          +0000 Foo
+  TZ=/nonexistent         +0000 <trailing space, empty abbreviation>
+  TZ=/etc/passwd          +0000 <trailing space, empty abbreviation>
+  TZ=+05:30               +0000 <trailing space, empty abbreviation>
+  TZ=_foo                 +0000 <trailing space, empty abbreviation>
+  TZ=Foo5/Bar             +0000 <trailing space, empty abbreviation>
+  TZ=.. / TZ=./nonexistent +0000 <trailing space, empty abbreviation>
+  TZ= (empty) / TZ=:      +0000 UTC
+  TZ=UTC0                 +0000 UTC
+  TZ=GMT+5                -0500 GMT
+  TZ=EST / TZ=EST5 / EST5EDT,...  -0500 EST
+  TZ=Etc/GMT+5            -0500 -05
+  TZ=posix/UTC, right/UTC +0000 UTC (right/UTC clock seconds differ; see
+                          residual boundaries)
+  TZ=Antarctica/Troll     +0000 +00
+  TZ=/usr/share/zoneinfo/America/New_York  -0500 EST
+
+Ambiguous fall-back and current-clock probes
+--------------------------------------------
+Reference and ForceCraft both choose the fall-back candidate whose UTC offset
+equals the zone offset at the server's current clock:
+
+- Live custom POSIX rule probe (both servers, investigation run at
+  2027/01/01 19:22:53 UTC): TZ=STD0DST-1,J1/0,J1/20:07:52, server date
+  2027/01/01 19:22:53 +0000 STD (standard clock after the 19:07:52 UTC
+  transition). A change submitted at 19:22:53 lies between the two candidates
+  for wall time 2027/01/01:19:52:52 (18:52:52 UTC in DST and 19:52:52 UTC in
+  standard time). Both servers listed the change at the ambiguous wall time
+  and listed nothing at 2027/01/01:18:52:52.
+- Deterministic unit cases with explicit "now" clocks:
+  America/New_York 2024/11/03 01:30:00: summer clock -> 1730611800 (EDT),
+  winter clock -> 1730615400 (EST).
+  Australia/Sydney 2024/04/07 02:30:00: summer clock -> 1712417400 (AEDT),
+  winter clock -> 1712421000 (AEST).
+  Europe/Dublin 2024/10/27 01:30:00: summer clock -> 1729989000 (IST),
+  winter clock -> 1729992600 (GMT).
+  POSIX EST5EDT,M3.2.0,M11.1.0 2024/11/03 01:00:00: summer -> 1730610000,
+  winter -> 1730613600; spring gap 2024/03/10 02:30:00 normalizes forward to
+  1710055800 for either clock.
+- The same current-clock preference applies to date specifications
+  (`date_seconds`), job Date queries and form timestamp parsing (`spec_time`).
+
+Additional reference probes
+---------------------------
+- Date revision and job-date queries use local midnight in the server
+  timezone: under UTC+14 a change at 18:13 UTC on 2027/01/01 is listed on
+  2027/01/02 and job Date=2027/01/02 matches; under UTC-11 the same epoch is
+  local 2027/01/01 and Date=2027/01/01 matches.
+- Tagged info reports the local date/time with offset and abbreviation plus
+  tzoffset in seconds (-18000 for New York, 0 for UTC), matching the protocol
+  handshake value.
+- Client-side TZ changes did not alter server-rendered dates in the reference
+  probes; the server process TZ is authoritative.
+
+Before and after behavior
+-------------------------
+Before:
+  - fmt_date / fmt_date_time converted epoch with fixed UTC civil arithmetic.
+  - Info always showed +0000 GMT (or +0000 in tagged output) and protocol
+    tzoffset was 0.
+  - $DateTimeTZ$ always ended in +0000.
+  - diff -du headers always ended in 0000.
+  - Form and date-spec parsing interpreted stored local text as UTC.
+  - Invalid TZ values fell back to a fixed UTC label instead of the reference
+    abbreviation/empty-abbreviation convention.
+After:
+  - A server datetime helper reads the process TZ (named zone, absolute path
+    or POSIX rule) or /etc/localtime and builds local date, time, offset and
+    abbreviation from the zone database, including DST transitions.
+  - changes, describe, filelog, annotate, labels, branches, streams, jobs,
+    depots, users and forms render through that helper; stored epochs are
+    untouched.
+  - $Date$, $DateTime$ use the local zone, $DateUTC$/$DateTimeUTC$ stay UTC,
+    and $DateTimeTZ$ appends the local offset and abbreviation.
+  - Info reports the local date/time and local offset/abbreviation; tagged
+    info and the protocol handshake report the numeric offset in seconds.
+  - diff -du keeps its UTC epoch timestamp and appends the local offset digits
+    without a leading plus (matching the reference).
+  - Form timestamps and date specifications parse as local wall time in the
+    server zone; an ambiguous fall-back wall time prefers the candidate whose
+    offset matches the server's current clock offset (falling back to the
+    earliest candidate if neither matches), and forward gaps normalize forward.
+  - Name-only and unknown-zone TZ values preserve the leading abbreviation;
+    invalid absolute paths and values without a leading name produce an empty
+    abbreviation with the reference trailing space.
+
+Residual boundaries
+-------------------
+- No locale translations are introduced; formats remain YYYY/MM/DD and
+  YYYY/MM/DD HH:MM:SS.
+- Named zones require /usr/share/zoneinfo (TZDIR is honoured when set); tests
+  skip named-zone assertions when the zone file is absent, while UTC and
+  POSIX-rule tests always run.
+- Invalid/name-only TZ handling matches the observed cases above, with these
+  obscure platform-parser cases not cloned: `right/` leap-second zones skip
+  leap seconds so the clock reads ahead of the reference by accumulated leap
+  seconds (e.g. 27 seconds in 2027) while offset and abbreviation match;
+  `Antarctica/Troll` pre-2005 `-00` renders `+0000 -00` instead of the
+  reference `-0000 -00` (local time and zero offset match); out-of-range POSIX
+  offsets (such as a 123-hour value) are not clamped to 24 hours; malformed
+  partial DST strings are treated conservatively rather than interpreted like
+  the platform parser.
+- Forward-gap local times normalize forward; ambiguous fall-back wall times
+  use the current-offset preference described above.
+- Optional filelog -t rendering is not added here; the existing date-only
+  filelog line uses the local date.
+- No stored timestamp rewrite or migration is performed.
+
+Every release tag remains a testing-only build not for production or important
+data.

@@ -1,9 +1,8 @@
-recordType message
-serverCode 352327915
-depotFile //depot/a.txt
-depotRev #1
-action add
-change change 1
-type text
-message //depot/a.txt#1 - add change 1 (text)
+... depotFile //depot/a.txt
+... rev 1
+... change 1
+... action add
+... type text
+... time 1700000000
+... ... otherOpen 1
 

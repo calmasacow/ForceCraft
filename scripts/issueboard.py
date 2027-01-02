@@ -8,8 +8,9 @@ Typical flow:
     python3 scripts/issueboard.py list
     python3 scripts/issueboard.py show 12
     python3 scripts/issueboard.py claim 12 --branch issue/12-foo --worktree ../fc-wt-12 \
-        --plan "..." --eta "2026-12-05" --assign
-    python3 scripts/issueboard.py status 12 --body "done: ..." 
+        --plan "..." --eta "2026-12-05" --assign   # GitHub issue status -> Todo
+    python3 scripts/issueboard.py status 12 --body "done: ..."  # -> In progress
+    python3 scripts/issueboard.py unclaim 12 --reason "..."      # -> Todo
     python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
     python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
     python3 scripts/issueboard.py close 12
@@ -83,6 +84,7 @@ def request(method: str, path: str, data: dict | None = None, allow_missing: boo
             "Authorization": f"token {token()}",
             "Accept": "application/vnd.github+json",
             "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "forcecraft-issueboard",
         },
     )
@@ -131,6 +133,11 @@ def remove_label(repo_name: str, number: int, label: str) -> None:
 
 def comment(repo_name: str, number: int, text: str) -> None:
     request("POST", f"/repos/{repo_name}/issues/{number}/comments", {"body": text})
+
+
+def set_issue_status(repo_name: str, number: int, status: str) -> None:
+    """Set the GitHub issue UI Status (Backlog, Todo, In progress, In review, Done...)."""
+    request("PATCH", f"/repos/{repo_name}/issues/{number}", {"status": status})
 
 
 def milestone_number(repo_name: str, title: str | None) -> int | None:
@@ -636,7 +643,8 @@ def cmd_claim(repo_name: str, args) -> None:
     if args.assign:
         me = request("GET", "/user")["login"]
         request("POST", f"/repos/{repo_name}/issues/{args.number}/assignees", {"assignees": [me]})
-    print(f"issueboard: claimed #{args.number}")
+    set_issue_status(repo_name, args.number, "Todo")
+    print(f"issueboard: claimed #{args.number} (status Todo)")
 
 
 def cmd_status(repo_name: str, args) -> None:
@@ -644,6 +652,24 @@ def cmd_status(repo_name: str, args) -> None:
     remove_label(repo_name, args.number, "status:claimed")
     remove_label(repo_name, args.number, "status:blocked")
     add_labels(repo_name, args.number, ["status:in-progress"])
+    set_issue_status(repo_name, args.number, "In progress")
+
+
+def cmd_unclaim(repo_name: str, args) -> None:
+    text = "UNCLAIM\nreason: " + (args.reason or "-") + "\n"
+    comment(repo_name, args.number, text)
+    for label in ("status:claimed", "status:in-progress", "status:blocked", "status:review"):
+        remove_label(repo_name, args.number, label)
+    add_labels(repo_name, args.number, ["status:todo"])
+    set_issue_status(repo_name, args.number, "Todo")
+    if args.unassign:
+        me = request("GET", "/user")["login"]
+        request(
+            "DELETE",
+            f"/repos/{repo_name}/issues/{args.number}/assignees/{urllib.parse.quote(me)}",
+            allow_missing=True,
+        )
+    print(f"issueboard: unclaimed #{args.number} (status Todo)")
 
 
 def cmd_blocked(repo_name: str, args) -> None:
@@ -666,6 +692,7 @@ def cmd_ready(repo_name: str, args) -> None:
     remove_label(repo_name, args.number, "status:in-progress")
     remove_label(repo_name, args.number, "status:blocked")
     add_labels(repo_name, args.number, ["status:review"])
+    set_issue_status(repo_name, args.number, "In review")
 
 
 def cmd_label(repo_name: str, args) -> None:
@@ -712,7 +739,7 @@ def main() -> int:
     p.add_argument("--body-file")
     p.set_defaults(func=cmd_comment)
 
-    p = sub.add_parser("claim", help="post CLAIM and mark status:claimed")
+    p = sub.add_parser("claim", help="post CLAIM, mark status:claimed and issue status Todo")
     p.add_argument("number", type=int)
     p.add_argument("--owner")
     p.add_argument("--branch")
@@ -722,7 +749,13 @@ def main() -> int:
     p.add_argument("--assign", action="store_true")
     p.set_defaults(func=cmd_claim)
 
-    p = sub.add_parser("status", help="post STATUS and mark in-progress")
+    p = sub.add_parser("unclaim", help="post UNCLAIM and return issue status to Todo")
+    p.add_argument("number", type=int)
+    p.add_argument("--reason", default="claim released")
+    p.add_argument("--unassign", action="store_true")
+    p.set_defaults(func=cmd_unclaim)
+
+    p = sub.add_parser("status", help="post STATUS and set issue status In progress")
     p.add_argument("number", type=int)
     p.add_argument("--body")
     p.add_argument("--body-file")
@@ -736,7 +769,7 @@ def main() -> int:
     p.add_argument("--body-file")
     p.set_defaults(func=cmd_blocked)
 
-    p = sub.add_parser("ready", help="post READY and mark status:review")
+    p = sub.add_parser("ready", help="post READY and set issue status In review")
     p.add_argument("number", type=int)
     p.add_argument("--pr")
     p.add_argument("--commit")

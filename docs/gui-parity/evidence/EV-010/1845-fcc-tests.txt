@@ -1,0 +1,51 @@
+Issue #750 — focused client test results
+Date: 2027-01-01
+
+Command:
+
+$ CARGO_BUILD_JOBS=4 cargo test --locked -p forcecraft-client -- --test-threads=2
+
+Results, separate test binaries:
+
+- library unit tests: 227 passed, 0 failed, 0 ignored
+- fcc binary unit tests: 76 passed, 0 failed, 0 ignored
+- fccload: 0 tests
+- cli_parity: 13 passed, 0 failed
+- output_golden: 11 passed, 0 failed
+- proxy_contract: 12 passed, 0 failed
+- session_contract: 14 passed, 0 failed
+- doc-tests: 0 tests
+Total: 353 passed, 0 failed, 0 ignored.
+
+Added or updated coverage from the review rounds:
+
+- `-Mg client -o` emits an `info` record with integer level 0 and spec data;
+  `-Mg -ztag client -o` asks for tag and emits a `stat` field record;
+- human `fstat` sanitizes control characters in field values while `-ztag
+  fstat` keeps the raw value bytes;
+- human and tagged multi-entry messages join reversed lines and apply one
+  prefix from the first emitted entry; JSON and marshal carry the same order
+  and level;
+- partial field frames (`client-FstatPartial` followed by `client-FstatInfo`)
+  join into one record for -ztag, -Mj -ztag and -G -ztag on describe and
+  filelog;
+- diff and diff -du bodies use the reference data frames under -Mj, -G and
+  -ztag, including exact JSON and marshal byte comparisons;
+- nested information records carry levels 1 and 2 without `... ` prefixes in
+  -Mj and -Mg, and multi-entry messages keep the reference line order, level
+  and generic/severity selection;
+- -Mg greeting has specstring without tag, plain info marshals to code info
+  with integer level, and -G still requests both variables;
+- reference helper unit tests cover message kind selection and marshal
+  integer/string layout; output_golden marshalled case asserts the -G tag
+  request through greeting_fields.
+
+Earlier added coverage retained: real CLI option forwarding for sync -m,
+annotate -I/-T/--tab, changes -i/--stream/--nostream/-E/joined forms; refusal
+prose (#514); U+FFFD replacement; tagged/JSON/marshal field shapes; ticket,
+UTF-8, charset, cancellation, proxy, query and local utility tests.
+
+Release build used for parity:
+
+$ CARGO_BUILD_JOBS=4 cargo build --locked --release -p forcecraft-client -p forcecraft
+Finished cleanly (server emitted two pre-existing warnings outside Client/).

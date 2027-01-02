@@ -1,0 +1,38 @@
+Issue #750 — client checks
+Date: 2027-01-01
+
+Client parity suite against the reference client binary and the release
+ForceCraft server built from this branch:
+
+$ P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-750-work \
+  scripts/parity-client.sh
+parity-client: 69 passed, 0 failed, 69 total
+(exit 0; reference client 2026.2/3151160.)
+
+Structured-output comparisons against the reference client on one reference
+server (scratch scripts outside the repository):
+
+- 34-case command/flag matrix: 34 matched byte-for-byte in exit status, stdout
+  and stderr;
+- 31-case describe/filelog/diff/-Mg and spec-form matrix (including
+  `-Mg client -o` and `-Mg -ztag client -o`): 31 matched byte-for-byte.
+
+The compared commands and flags are listed in 1844; this is not a claim for
+other commands.
+
+Against the ForceCraft server built from this branch (35 earlier matrix cases):
+31 matched; the four remaining are the server picking a different message
+code/wording for a missing print when the program name is fcc rather than a
+foreign client (server-side surface, not client rendering).
+
+Other checks:
+
+$ scripts/check-original-prose.sh
+original-prose: ok
+
+$ git diff --check
+(no output; exit 0)
+
+$ scripts/check-evidence-index.sh
+evidence-index: ok: 1847 numbered files, contiguous 1..1847, all indexed

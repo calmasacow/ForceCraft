@@ -1,0 +1,68 @@
+Native-window history, stream and integration live probes (issue #752)
+Date: 2027-01-02; review hardening probe rerun 2027-01-02
+Linux x86_64. Reference server/client 2026.2, build 3151160, observed from
+outside only.
+
+The same forcecraft-client operations the window runs (crate::streams::read,
+template_mainline, template_child, save, delete; crate::integrate::run) were
+exercised from a temporary test against a fresh disposable ForceCraft debug
+server and a fresh disposable reference server, with the probe removed before
+commit. Both fixtures had a stream depot st with mainline //st/main and
+development child //st/dev, a dev workspace ws-dev, a plain client plain with
+//depot/src/a.txt at two revisions, and a branch pbr mapping //depot/src/...
+to //depot/dst/...
+
+Observed identical or matching results (review-hardening rerun included unless
+noted):
+- streams::read //st/dev returned the stored form (development, parent
+  //st/main) on both servers.
+- Creating a development child //st/live with template_child (form read with
+  -o -t development -P //st/main //st/live) and saving it (new-form path
+  re-read before -i) gave "Stream //st/live saved." on both; reading it back
+  had exists=true.
+- Editing its description and saving gave "Stream //st/live saved." on both;
+  re-reading showed the new description.
+- A new template whose Stream path was changed to existing //st/dev was
+  refused before -i on both with "Stream //st/dev already exists; nothing
+  saved. Select it and press Edit stream"; //st/dev stayed unchanged.
+- Invalid path/parent arguments ("-d") are refused locally before any
+  request: "Stream: enter a depot path such as //streams/dev" and "Parent
+  stream: enter a depot path such as //st/main".
+- Saving from the stale original form was refused before the write with
+  "Stream //st/live was changed meanwhile. Nothing saved; open it again".
+- Deleting //st/live gave "Stream //st/live deleted." on both; reading it
+  again returned a template with exists=false.
+- user-copy in the wrong direction (copy -S //st/dev -r) was refused by both:
+  "Stream //st/dev needs 'merge' not 'copy' in this direction." (the window
+  shows the note and its summary).
+- Branch integration trial (integrate -n -b pbr) planned the same mapping on
+  both: "//depot/dst/a.txt#1 - branch/sync from //depot/src/a.txt#1,#2".
+- Chosen revision trial (integrate -n //depot/src/a.txt#1
+  //depot/one/a.txt) planned the same on both:
+  "//depot/one/a.txt#1 - branch/sync from //depot/src/a.txt#1".
+- Chosen change trial on ForceCraft (change 1) and reference (change 4)
+  planned only the selected change and not the later #2, e.g.
+  "//depot/two/src/a.txt#1 - branch/sync from //depot/src/a.txt#1" from
+  //depot/...@1,1 and //depot/...@4,4 (reference also accepted @4,@4 and @4).
+- merge -S //st/dev -r trial succeeded on both. ForceCraft planned
+  "//st/dev/a.txt#1 - branch/sync from //st/main/a.txt#1" and its actual
+  command wrote the workspace file in the first probe. Reference planned
+  "//st/dev/a.txt#1 - sync/delete from //st/main/a.txt#1" and
+  "must resolve branch from //st/main/a.txt#1"; its open/merge flow did not
+  materialize that local file in this fixture. The server wording difference
+  is upstream of the window and recorded as a residual.
+
+Protocol findings from the reference probes:
+- The reference server treats user-stream without -o as an edit-form request
+  (client-EditData), while ForceCraft returned a template for either spelling.
+  stream template requests send -o together with -t/-P, which works on both
+  servers and is covered by the UI template assertions.
+- The reference server requires the change number, not a fixed 1 (fixture
+  changes were 4 and 5); the selector syntax accepted was @N,N, @N,@N and @N
+  on both servers. The window sends @N,N and bounds the operation to that
+  change.
+- The server has no create-only form flag: the window's safety for new names
+  is the template's stored-form check, local path validation, and the
+  pre-save re-read of the target path (same check-then-send race as the
+  workspace editor). No client/server/gui source or vendored tool was modified
+  by these probes.

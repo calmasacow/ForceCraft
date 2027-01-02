@@ -5,10 +5,10 @@ use crate::charset::Charset;
 use crate::linediff::diff_text;
 use crate::merge::{Decision, Merge};
 use crate::net::{self, CancelToken, Conn, ProxyConfig, ServerAddr, TicketStore, TrustStore};
-use crate::output::{self, OutputOptions, Record};
+use crate::output::{self, Format, OutputOptions, Record};
 use crate::protocol::{decode, encode, Message};
 use crate::ui::Ui;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -396,6 +396,50 @@ fn is_warning_or_error(code: &str) -> bool {
     code.starts_with('5') || code.starts_with('8')
 }
 
+/// Indentation level the server's continuation records expect.
+fn message_level(code: &str) -> u32 {
+    match code {
+        "335694874" | "318904554" => 2,
+        "402725097" | "318839001" | "369171432" => 1,
+        _ => 0,
+    }
+}
+
+/// The numbered `codeN`/`fmtN` pairs of one server message record, in index
+/// order. A reply can carry several messages in a single frame.
+fn message_entries(msg: &Message) -> Vec<(u32, String, String)> {
+    let mut entries: BTreeMap<u32, (String, String)> = BTreeMap::new();
+    for (key, value) in &msg.fields {
+        let (is_code, digits) = if let Some(rest) = key.strip_prefix(b"code") {
+            (true, rest)
+        } else if let Some(rest) = key.strip_prefix(b"fmt") {
+            (false, rest)
+        } else {
+            continue;
+        };
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let Some(index) = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(value).into_owned();
+        let slot = entries.entry(index).or_default();
+        if is_code {
+            slot.0 = text;
+        } else {
+            slot.1 = text;
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(index, (code, fmt))| (index, code, fmt))
+        .collect()
+}
+
 /// Select the bytes a print body contributes inside its `--offset/--size`
 /// window. The skip count is consumed across chunks; the remaining size is
 /// `None` when the caller did not name one. A fully consumed window returns
@@ -442,6 +486,9 @@ pub struct Session<'a> {
     downloads: HashMap<String, Download>,
     /// The merge being received and the file it is for.
     merge: Option<(Option<PathBuf>, Merge)>,
+    /// Fields gathered from `client-FstatPartial` frames until the record's
+    /// terminating `client-FstatInfo` frame arrives.
+    fstat_pending: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     deferred: VecDeque<Message>,
     error: bool,
     received: u64,
@@ -485,7 +532,18 @@ pub struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub fn open(cfg: &'a Config, ui: &'a mut dyn Ui) -> Result<Self, String> {
-        Self::open_inner(cfg, ui, None, None).map_err(RunFailure::message)
+        Self::open_inner(cfg, ui, None, None, OutputOptions::default())
+            .map_err(RunFailure::message)
+    }
+
+    /// Open a session with output options known before the opening handshake,
+    /// so field and form requests go out with the greeting.
+    pub fn open_with_output(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        output: OutputOptions,
+    ) -> Result<Self, String> {
+        Self::open_inner(cfg, ui, None, None, output).map_err(RunFailure::message)
     }
 
     /// Open a session through an explicit proxy. The proxy is a connection
@@ -496,7 +554,18 @@ impl<'a> Session<'a> {
         ui: &'a mut dyn Ui,
         proxy: Option<&ProxyConfig>,
     ) -> Result<Self, String> {
-        Self::open_inner(cfg, ui, None, proxy).map_err(RunFailure::message)
+        Self::open_inner(cfg, ui, None, proxy, OutputOptions::default())
+            .map_err(RunFailure::message)
+    }
+
+    /// Open a proxied session with output options known before the greeting.
+    pub fn open_with_proxy_output(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        proxy: Option<&ProxyConfig>,
+        output: OutputOptions,
+    ) -> Result<Self, String> {
+        Self::open_inner(cfg, ui, None, proxy, output).map_err(RunFailure::message)
     }
 
     /// Open a session that a front end can cancel. The token is optional so
@@ -517,7 +586,7 @@ impl<'a> Session<'a> {
         ui: &'a mut dyn Ui,
         cancel: Option<CancelToken>,
     ) -> Result<Self, RunFailure> {
-        Self::open_inner(cfg, ui, cancel, None)
+        Self::open_inner(cfg, ui, cancel, None, OutputOptions::default())
     }
 
     /// Open a session through an optional proxy while keeping a deliberate
@@ -530,7 +599,7 @@ impl<'a> Session<'a> {
         cancel: Option<CancelToken>,
         proxy: Option<&ProxyConfig>,
     ) -> Result<Self, RunFailure> {
-        Self::open_inner(cfg, ui, cancel, proxy)
+        Self::open_inner(cfg, ui, cancel, proxy, OutputOptions::default())
     }
 
     fn open_inner(
@@ -538,6 +607,7 @@ impl<'a> Session<'a> {
         ui: &'a mut dyn Ui,
         cancel: Option<CancelToken>,
         proxy: Option<&ProxyConfig>,
+        output: OutputOptions,
     ) -> Result<Self, RunFailure> {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(open_failure(cancel.as_ref(), net::cancelled_message()));
@@ -550,8 +620,14 @@ impl<'a> Session<'a> {
         let policy = net::trust_policy(cfg.ca_file.as_deref(), pinned, cfg.insecure);
         let mut link = net::connect_with_proxy(&cfg.addr, policy, cancel.as_ref(), proxy)
             .map_err(|error| open_failure(cancel.as_ref(), error))?;
-        let greeted =
-            net::send_greeting(&mut link.conn, &cfg.addr, &cfg.host);
+        let (tag, specstring) = output.greeting_fields();
+        let greeted = net::send_greeting_fields(
+            &mut link.conn,
+            &cfg.addr,
+            &cfg.host,
+            tag,
+            specstring,
+        );
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(open_failure(cancel.as_ref(), net::cancelled_message()));
         }
@@ -590,11 +666,12 @@ impl<'a> Session<'a> {
             download_resume: false,
             already_merged: false,
             merge: None,
+            fstat_pending: None,
             print_sink: None,
             print_skip: 0,
             print_remaining: None,
             mfa_prompt: None,
-            output: OutputOptions::default(),
+            output,
             dvcs_upload: None,
             dvcs_download: Vec::new(),
         })
@@ -696,10 +773,28 @@ impl<'a> Session<'a> {
                 let message = format!("fcc: write print output: {error}");
                 self.report(&message, true);
             }
-            None if self.output.is_machine() => {
+            None => self.emit_data_frame(data),
+        }
+    }
+
+    /// Write one raw output frame with the selected representation.
+    fn emit_data_frame(&mut self, data: &[u8]) {
+        if self.output.legacy {
+            if self.output.is_machine() {
                 self.write_record(Record::data(data), false);
+            } else {
+                self.ui.text(data);
             }
-            None => self.ui.text(data),
+            return;
+        }
+        if !self.output.is_machine() {
+            self.ui.text(data);
+            return;
+        }
+        match self.output.format {
+            Format::Json => self.ui.text(&output::reference_json_data(data)),
+            Format::Marshalled => self.ui.text(&output::reference_marshal_text(data)),
+            _ => self.ui.text(data),
         }
     }
 
@@ -872,10 +967,14 @@ impl<'a> Session<'a> {
             let func = msg.func().unwrap_or("").to_string();
             match func.as_str() {
                 "release" => {
+                    self.flush_fstat_pending();
                     self.send_simple("release2")?;
                     return Ok(());
                 }
-                "release2" => return Ok(()),
+                "release2" => {
+                    self.flush_fstat_pending();
+                    return Ok(());
+                }
                 // The greeting, which precedes everything else.
                 "protocol" => {
                     self.download_resume = msg.get_str("downloadResume") == Some("1");
@@ -906,7 +1005,8 @@ impl<'a> Session<'a> {
                         self.spec = Some(String::from_utf8_lossy(data).into_owned());
                     }
                 }
-                "client-FstatInfo" => self.show_fstat(&msg),
+                "client-FstatInfo" => self.finish_fstat(&msg),
+                "client-FstatPartial" => self.partial_fstat(&msg),
                 "client-Prompt" => self.answer_prompt(&msg)?,
                 "client-SetPassword" => self.take_ticket(&msg),
                 "client-Crypto" => self.answer_crypto(&msg)?,
@@ -1016,89 +1116,274 @@ impl<'a> Session<'a> {
     }
 
     fn show_message(&mut self, msg: &Message) {
-        let code = msg.get_str("code0").unwrap_or("");
-        let fmt = msg.get_str("fmt0").unwrap_or("");
-        if fmt.is_empty() {
+        if self.output.legacy {
+            let code = msg.get_str("code0").unwrap_or("");
+            let fmt = msg.get_str("fmt0").unwrap_or("");
+            if fmt.is_empty() {
+                return;
+            }
+            // p4 classifies server records by their message id: warnings (5...)
+            // and errors (8...) go to stderr, informational records go to
+            // stdout. The exit status still follows the error flag only.
+            let warning_or_error = is_warning_or_error(code);
+            if code.starts_with('8') {
+                self.error = true;
+            }
+            // p4 indents history, affected-file, and streamlog continuation
+            // records, nested stream fields by two levels.
+            let indent = match code {
+                "335694874" | "318904554" => 2,
+                "402725097" | "318839001" | "369171432" => 1,
+                _ => 0,
+            };
+            let prefix = "... ".repeat(indent);
+            let line = format!("{prefix}{}", render(fmt, msg));
+            if self.output.is_machine() {
+                let mut record = Record::new();
+                if code.starts_with('8') {
+                    record.push("recordType", "error");
+                    record.push("severity", "error");
+                    record.push("error", line.clone());
+                } else if code.starts_with('5') {
+                    record.push("recordType", "warning");
+                    record.push("severity", "warning");
+                    record.push("warning", line.clone());
+                } else {
+                    record.push("recordType", "message");
+                }
+                record.push("serverCode", code);
+                for (key, value) in &msg.fields {
+                    if key.is_empty() || matches!(key.as_slice(), b"func" | b"code0" | b"fmt0") {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key).into_owned();
+                    let value = String::from_utf8_lossy(value).into_owned();
+                    record.push(key, value);
+                }
+                if !warning_or_error {
+                    record.push("message", line);
+                }
+                self.write_record(record, warning_or_error);
+            } else if code.starts_with('5') {
+                self.ui.warning(&line);
+            } else {
+                self.ui.line(&line, warning_or_error);
+            }
             return;
         }
-        // p4 classifies server records by their message id: warnings (5...) and
-        // errors (8...) go to stderr, informational records (2..., 3..., 4...)
-        // go to stdout. The exit status still follows the error flag only.
-        let warning_or_error = is_warning_or_error(code);
-        if code.starts_with('8') {
+
+        let entries = message_entries(msg);
+        if entries.is_empty() || entries.iter().all(|entry| entry.2.is_empty()) {
+            return;
+        }
+        let codes: Vec<&str> = entries
+            .iter()
+            .filter(|entry| !entry.2.is_empty())
+            .map(|entry| entry.1.as_str())
+            .collect();
+        let warning_or_error = codes.iter().any(|code| is_warning_or_error(code));
+        if codes.iter().any(|code| code.starts_with('8')) {
             self.error = true;
         }
-        // p4 indents history, affected-file, and streamlog continuation records,
-        // nested stream fields by two levels.
-        let indent = match code {
-            "335694874" | "318904554" => 2,
-            "402725097" | "318839001" | "369171432" => 1,
-            _ => 0,
-        };
-        let prefix = "... ".repeat(indent);
-        let line = format!("{prefix}{}", render(fmt, msg));
-        if self.output.is_machine() {
-            let mut record = Record::new();
-            if code.starts_with('8') {
-                record.push("recordType", "error");
-                record.push("severity", "error");
-                record.push("error", line.clone());
-            } else if code.starts_with('5') {
-                record.push("recordType", "warning");
-                record.push("severity", "warning");
-                record.push("warning", line.clone());
-            } else {
-                record.push("recordType", "message");
-            }
-            record.push("serverCode", code);
-            for (key, value) in &msg.fields {
-                if key.is_empty() || matches!(key.as_slice(), b"func" | b"code0" | b"fmt0") {
-                    continue;
+        if self.output.is_machine() && self.output.format != Format::Tagged {
+            if warning_or_error {
+                let mut lines = Vec::new();
+                for (_, _, fmt) in entries.iter().rev() {
+                    if fmt.is_empty() {
+                        continue;
+                    }
+                    lines.push(render(fmt, msg));
                 }
-                let key = String::from_utf8_lossy(key).into_owned();
-                let value = String::from_utf8_lossy(value).into_owned();
-                record.push(key, value);
+                let data = if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", lines.join("\n"))
+                };
+                let fields: Vec<(u32, u32, String)> = entries
+                    .iter()
+                    .map(|(index, code, fmt)| {
+                        (*index, code.parse::<u32>().unwrap_or(0), fmt.clone())
+                    })
+                    .collect();
+                let (generic, severity, severity_format) =
+                    output::reference_message_kinds(&codes);
+                let bytes = match self.output.format {
+                    Format::Json => output::reference_json_message(
+                        &fields,
+                        &data,
+                        generic,
+                        severity,
+                        severity_format,
+                    ),
+                    Format::Marshalled => output::reference_marshal_message(
+                        &fields,
+                        &data,
+                        generic,
+                        severity,
+                        severity_format,
+                    ),
+                    _ => Vec::new(),
+                };
+                self.ui.text(&bytes);
+            } else {
+                let mut lines = Vec::new();
+                let mut level = 0;
+                for (_, code, fmt) in entries.iter().rev() {
+                    if fmt.is_empty() {
+                        continue;
+                    }
+                    if lines.is_empty() {
+                        level = message_level(code);
+                    }
+                    lines.push(render(fmt, msg));
+                }
+                if lines.is_empty() {
+                    return;
+                }
+                let line = lines.join("\n");
+                let bytes = match self.output.format {
+                    Format::Json => output::reference_json_info(&line, level),
+                    Format::Marshalled => output::reference_marshal_info(&line, level),
+                    _ => Vec::new(),
+                };
+                self.ui.text(&bytes);
             }
-            if !warning_or_error {
-                record.push("message", line);
+            return;
+        }
+        let mut lines = Vec::new();
+        let mut level = 0;
+        for (_, code, fmt) in entries.iter().rev() {
+            if fmt.is_empty() {
+                continue;
             }
-            self.write_record(record, warning_or_error);
-        } else if code.starts_with('5') {
+            if lines.is_empty() {
+                level = message_level(code);
+            }
+            lines.push(render(fmt, msg));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let prefix = "... ".repeat(level as usize);
+        let line = format!("{prefix}{}", lines.join("\n"));
+        if codes.iter().any(|code| code.starts_with('8')) {
+            self.ui.line(&line, true);
+        } else if codes.iter().any(|code| code.starts_with('5')) {
             self.ui.warning(&line);
         } else {
-            self.ui.line(&line, warning_or_error);
+            self.ui.line(&line, false);
+        }
+    }
+
+    /// Collect one chunk of a field record that the server split into
+    /// `client-FstatPartial` frames. The terminating `client-FstatInfo` frame
+    /// ends and emits the combined record.
+    fn partial_fstat(&mut self, msg: &Message) {
+        let pending = self.fstat_pending.get_or_insert_with(Vec::new);
+        for (key, value) in &msg.fields {
+            if !key.is_empty() && key != b"func" {
+                pending.push((key.clone(), value.clone()));
+            }
+        }
+    }
+
+    fn finish_fstat(&mut self, msg: &Message) {
+        if let Some(mut pending) = self.fstat_pending.take() {
+            for (key, value) in &msg.fields {
+                if !key.is_empty() && key != b"func" {
+                    pending.push((key.clone(), value.clone()));
+                }
+            }
+            let mut combined = Message::new();
+            combined.fields = pending;
+            combined.put("func", "client-FstatInfo");
+            self.show_fstat(&combined);
+        } else if msg
+            .fields
+            .iter()
+            .any(|(key, _)| !key.is_empty() && key != b"func")
+        {
+            self.show_fstat(msg);
+        }
+    }
+
+    fn flush_fstat_pending(&mut self) {
+        if let Some(pending) = self.fstat_pending.take() {
+            let mut combined = Message::new();
+            combined.fields = pending;
+            combined.put("func", "client-FstatInfo");
+            self.show_fstat(&combined);
         }
     }
 
     fn show_fstat(&mut self, msg: &Message) {
-        if self.output.is_machine() {
-            let mut record = Record::new().field("recordType", "fstat");
+        if self.output.legacy {
+            if self.output.is_machine() {
+                let mut record = Record::new().field("recordType", "fstat");
+                for (key, value) in &msg.fields {
+                    if key.is_empty() || key == b"func" {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key).into_owned();
+                    let value = String::from_utf8_lossy(value).into_owned();
+                    record.push(key, value);
+                }
+                self.write_record(record, false);
+                return;
+            }
             for (key, value) in &msg.fields {
                 if key.is_empty() || key == b"func" {
                     continue;
                 }
-                let key = String::from_utf8_lossy(key).into_owned();
-                let value = String::from_utf8_lossy(value).into_owned();
-                record.push(key, value);
+                let key = String::from_utf8_lossy(key);
+                let value = String::from_utf8_lossy(value);
+                let line = if value.is_empty() {
+                    format!("... {key} ")
+                } else {
+                    format!("... {key} {value}")
+                };
+                self.ui.line(&line, false);
             }
-            self.write_record(record, false);
+            // p4 separates records with a blank line, including after the last one.
+            self.ui.line("", false);
             return;
         }
-        for (key, value) in &msg.fields {
-            if key.is_empty() || key == b"func" {
-                continue;
+        let fields: Vec<(String, String)> = msg
+            .fields
+            .iter()
+            .filter(|(key, _)| !key.is_empty())
+            .map(|(key, value)| {
+                (
+                    String::from_utf8_lossy(key).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                )
+            })
+            .collect();
+        match self.output.format {
+            Format::Tagged if !self.output.message_tags => {
+                self.ui.text(&output::reference_tagged_fields(&fields));
             }
-            let key = String::from_utf8_lossy(key);
-            let value = String::from_utf8_lossy(value);
-            let line = if value.is_empty() {
-                format!("... {key} ")
-            } else {
-                format!("... {key} {value}")
-            };
-            self.ui.line(&line, false);
+            Format::Human | Format::Tagged => {
+                for (name, value) in &fields {
+                    if !output::field_visible(name) {
+                        continue;
+                    }
+                    let prefix = if name.starts_with("other") {
+                        "... ... "
+                    } else {
+                        "... "
+                    };
+                    self.ui.line(&format!("{prefix}{name} {value}"), false);
+                }
+                self.ui.line("", false);
+            }
+            Format::Json => self
+                .ui
+                .text(&output::reference_json_fields(&fields)),
+            Format::Marshalled => self
+                .ui
+                .text(&output::reference_marshal_fields(&fields)),
         }
-        // p4 separates records with a blank line, including after the last one.
-        self.ui.line("", false);
     }
 
     fn answer_prompt(&mut self, msg: &Message) -> Result<(), String> {
@@ -2281,11 +2566,7 @@ impl<'a> Session<'a> {
             // Keep the raw bytes so binary detection is not hidden by a lossy
             // text conversion.
             let rendered = diff_bytes(&dl.data, &local, unified);
-            if self.output.is_machine() {
-                self.write_record(Record::data(rendered.as_bytes()), false);
-            } else {
-                self.ui.text(rendered.as_bytes());
-            }
+            self.emit_data_frame(rendered.as_bytes());
         }
     }
 
@@ -4643,6 +4924,7 @@ mod tests {
                     format: crate::output::Format::Human,
                     message_tags: false,
                     progress: true,
+                    ..OutputOptions::default()
                 });
             session
                 .run("user-sync", &[String::from("//depot/file.txt")])

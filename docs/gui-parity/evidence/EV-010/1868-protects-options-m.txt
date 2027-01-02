@@ -1,0 +1,86 @@
+Issue #751 protects options, files and -m/-M results
+Date: 2027-01-01   Linux x86_64. Reference server 2026.2, build 3151160,
+observed from the outside only. Every release tag remains a testing-only build
+not for production or important data.
+
+Options accepted: -a, -g GROUP, -u USER, -h HOST, -H, -m, -M, -S, -A,
+-s SPEC and files. Options cluster as before; a value option takes the rest of
+its word or the next argument. Conflicts follow the reference server:
+- more than one of -a/-g/-u, or -h with -H: error 805379411 with the main
+  usage (`protects [-s spec] ... [-S | -A] [-m] [ file ... ]`);
+- -a with -M, or -M with -S/-A/-s: error 805379549 with the -M usage
+  (`protects -M [ -g group | -u user ] [ -h host | -H ] [ file ... ]`);
+- -S with -A, or -A with -m: error 805379411 main usage;
+- missing option argument: 822150149; unknown option: 822150148;
+- empty file argument: 805378144; revision mark in a file: 805378145;
+- non-super asking about another user, a group or all: 805705769.
+
+Result matrix compared on loopback against the reference server:
+  case                                  reference and branch
+  protects plain (own rows)             identical rows
+  protects -a / -u plain / -g none      identical rows / empty
+  protects -m own, hidden file          none
+  protects -m own, =read-denied file    write
+  protects -M own, hidden file          none
+  protects -m -u plain hidden file      write   (was none here)
+  protects -M -u plain hidden file      none
+  protects -m -u plain =read denied     write
+  protects -M -u plain =read denied     write
+  protects -u SELF with -m              own-query semantics (exclusions count)
+  protects -m -u a.. last grant mode    review/write ranked as reference
+  protects -S                           empty output
+  protects -A                           same file rows as default
+  protects -S -m                        none
+  protects -A -m                        main usage 805379411
+  protects -M -a                        -M usage 805379549
+  protects -M -S                        -M usage 805379549
+  protects -S -A                        main usage 805379411
+
+The -m rule: with -a, -g or another user with -u, it is the highest granted
+mode among rows for that subject and host whose path meets the file pattern,
+ignoring exclusions (hence "write" for a hidden path). With no subject option,
+or with -u naming the caller, only grants whose path intersection with the
+queried pattern has some effective access count (so a fully excluded path is
+none), and the highest raw grant among those is reported. -M evaluates
+effective access in line order, including exclusions and rights, over the
+paths a wildcard pattern covers and reports the highest resulting permission
+level (review displays as read). Both default and -M/-m file arguments still
+validate through the filespec parser.
+
+-s SPEC handling:
+- non-super is refused first (805705769);
+- relative or dot path: 822155274 `Relative paths (., ..) not allowed in
+  '%id%'.`;
+- `@` in the argument: 822155271 `Revision chars (@, #) not allowed in
+  '%id%'.`;
+- missing or non-numeric `#revision`: 822155281 `Invalid revision number
+  '%rev%'.`;
+- valid-looking `//spec/...#N` without a spec depot: 822155366
+  `Unintelligible revision specification '%arg%'.` with the path before #;
+- with a spec depot configured: a path whose first component names that
+  spec depot and lies under its map gives warning 554768782
+  `[%argc% - no|No] file(s) at that revision.` (`//spec/1#1` and
+  `//spec/a/b#1`; historical snapshots are not stored; see 1870), while a
+  path in another depot (`//depot/1#1`, `//other/1#1`) reports 822155366
+  unintelligible revision specification with the path before #;
+- wildcard path components in a validated spec report 822155275 before depot
+  resolution; left-to-right path components also report 822155274 (dot) and
+  822155273 (empty) where the reference does, and `./foo` / `./foo#1` /
+  `./foo@1` take the invalid-revision, unintelligible-spec and revision-char
+  paths respectively.
+
+The -m/-M and row-filter follow-up cases were verified on the loopback pair:
+wildcard `-M`/`-m` results follow each path's effective walk through bounded
+pattern-intersection witnesses (30 overlapping wildcard write rules complete
+in milliseconds), `%%N` numbered wildcard rows list and answer own `-m` like
+the reference (`write user plain * //depot/w/%%1/x` matches
+`//depot/w/a/x`), and own non-super file queries omit fully excluded and
+owner-only rows while super `-a`/`-u other` and fileless queries keep raw
+rows.
+
+Tests: protects::tests (11 passed) covers the option/error matrix, the -m/-M
+cases above, the multi-path wildcard cases, overlapping-wildcard bounded
+performance, row filtering, spec validation including wildcard/dot and
+non-spec depot forms, numbered wildcard matching, and canonical quoted table
+saving with trailing spaces on kept comments. The full server suite and
+scripts/parity-authz.sh (70/70) passed as recorded in 1869.

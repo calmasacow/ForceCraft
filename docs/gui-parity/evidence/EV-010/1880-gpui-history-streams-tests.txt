@@ -1,0 +1,102 @@
+GPUI history, stream and integration tests and checks (issue #752)
+Date: 2027-01-02; review hardening verified 2027-01-02
+
+Baseline on origin/master 76858a2:
+  cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+  55 passed; 0 failed; 0 ignored. Those 55 remain green; one existing unit
+  test (act::an_integration_target_is_a_file_or_folder_like_its_source) was
+  expanded with selector-bearing targets.
+
+After the first branch commit (d854b5b):
+  63 passed; 0 failed; 0 ignored.
+
+After the review-hardening follow-up:
+  cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+  76 passed; 0 failed; 0 ignored (63 previous + 13 new tests; 55 original +
+  21 new across the branch).
+
+Tests added before review (all still green):
+- integrate::tests::selectors_stay_attached_to_their_source
+- integrate::tests::requests_hold_exactly_the_chosen_selection
+- tests::any_two_revisions_compare_older_first_and_authors_follow_the_revision
+- tests::history_integrates_only_the_chosen_revision_or_change
+- tests::a_branch_spec_is_integrated_after_a_look_and_a_refusal
+- tests::a_submitted_changelist_integrates_only_within_its_listed_scope
+- tests::streams_are_created_edited_and_deleted_in_the_window (updated for the
+  new-form pre-save path re-read)
+- tests::streams_copy_and_merge_after_a_look_and_refusal
+
+Review-hardening tests added:
+- streams::tests::stream_paths_are_validated_before_any_request
+  Depot path validation for template_mainline/template_child/read/delete and
+  if the parent is invalid; no network is attempted for bad names.
+- tests::a_moved_file_compares_against_its_old_name
+  Moved history shows revision #1 under //depot/old and title/status
+  "//depot/new#2 against //depot/old#1".
+- tests::saving_a_stream_changed_meanwhile_needs_no_write
+  Re-read returns a different description body; save refuses "changed
+  meanwhile" and never sends -i; editor stays open.
+- tests::new_stream_paths_are_bounded_and_never_overwrite_existing_streams
+  "-d" new path and "-d" selected parent refuse before any request; existing
+  stream from template refuses with Edit stream guidance; edited Stream path
+  to existing stream is refused before -i and the existing stream stays
+  unchanged.
+- tests::stream_editor_pins_its_connection_and_shows_it
+  Title and delete question name target user/server; switching fields to
+  another user leaves the editor on its target and Save/Delete refuse with
+  "Connection changed" and send no command.
+- tests::all_editable_stream_fields_are_saved
+  Short name, parent, type, options, parent view and paths all round-trip in
+  the -i form alongside the fixed Stream path.
+- tests::closing_a_changed_stream_asks_and_window_close_confirms
+  Edited form asks before Close discard, closes on Confirm, and window
+  may_close asks then confirms.
+- tests::a_stream_delete_refusal_keeps_the_editor
+  Server refusal on -d keeps the panel and shows the refusal; list reloads.
+- tests::branch_folder_and_plan_steps_clear_on_edit_and_stop
+  Branch folder question has Do not integrate -> "Not integrated"; editing
+  Branch spec clears the folder question; plan edit clears the plan.
+- tests::stream_folder_and_plan_steps_clear_on_edit_and_escape
+  Stream folder question has Do not copy -> "Not copied"; editing Parent
+  override clears the folder question; Escape during the folder question
+  clears it with "Not copied"; editing parent clears a pending plan.
+- tests::editing_the_target_during_a_folder_question_clears_the_request
+  Editing Depot path clears the file folder question with a visible message
+  and stop clears the source.
+- tests::branch_and_parent_edits_do_not_cancel_unrelated_refreshes
+  Branch/parent edits while a non-branch/non-stream worker is active leave
+  the token uncancelled and stale unset; branch while Branch or parent while
+  Stream cancels and marks stale.
+- tests::an_integration_source_clears_on_back_and_reload
+  Integrate revision… then Back clears the pending source and controls;
+  reload (Ctrl+R) also clears it.
+
+Checks run on the branch:
+- cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests:
+  76 passed, 0 failed, 0 ignored.
+- cargo +1.100.0 build --locked -p forcecraft-gpui --features desktop:
+  passed.
+- git diff --check: clean.
+- ./scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: ok after records 1878-1881.
+- Temporary live probes (removed before commit) used target/debug/forcecraft
+  and target/debug/fcc built from the same tree against fresh disposable
+  ForceCraft and reference servers; results recorded in 1879 (rerun after
+  review hardening, including duplicate/invalid path refusals).
+
+Changed files on the branch (relative to master):
+  GuiGpui/src/main.rs
+  GuiGpui/src/act.rs
+  GuiGpui/src/editor.rs
+  GuiGpui/src/shell.rs
+  GuiGpui/src/preview.rs
+  GuiGpui/src/integrate.rs (new)
+  GuiGpui/src/streams.rs (new)
+  docs/gui-parity/evidence/EV-010/README.md
+  docs/gui-parity/evidence/EV-010/1878-gpui-history-streams-workflow.txt
+  docs/gui-parity/evidence/EV-010/1879-gpui-history-streams-reference.txt
+  docs/gui-parity/evidence/EV-010/1880-gpui-history-streams-tests.txt
+  docs/gui-parity/evidence/EV-010/1881-gpui-history-streams-summary.txt
+
+No Server/**, Client/**, Gui/**, release files, root README, PARITY docs,
+GuiGpui/Cargo.toml or default features were changed.

@@ -11,6 +11,7 @@ pub mod blobtransfer;
 pub mod broker;
 pub mod cache;
 pub mod charset;
+pub mod datetime;
 #[path = "../../shared/dvcs.rs"]
 pub mod dvcs;
 pub mod dvcs_transfer;

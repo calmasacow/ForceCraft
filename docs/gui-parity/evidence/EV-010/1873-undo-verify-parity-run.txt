@@ -1,0 +1,81 @@
+EV-010 1873 — Undo and verify server parity run (issue #745, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #745
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from branch
+              issue/745-undo-verify merged with master db72859 (including
+              #743, #746, #747 and #751); fresh temporary roots, homes,
+              tickets, workspaces and loopback ports.
+
+Result
+------
+  parity-server: 355 passed, 0 failed, 0 known differences, 355 total
+  exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.2mSVDx
+  (final epoch-boundary rerun on current master db72859 including
+  #743/#746/#747/#751; all 355 cases match with no active known labels)
+
+The pre-#745 baseline on current master db72859 was:
+  354 passed, 0 failed, 1 known difference, 355 total
+with the single active known label `end: verify`. Earlier #745 history before
+merging #746/#751 recorded 350 passed, 0 failed, 5 known differences
+(delete: files -e, delete: edit old, disk: revert, merge: outdated submit,
+merge: sync); master #746/#751 cleared those labels leaving only
+`end: verify`, and this issue removes that final label:
+  (no active labels)
+`end: changes` was already matching from #743 and remained passing. No
+previously passing case regressed; the per-case `undo: undo`, `undo: opened`,
+`undo: submit`, `undo: print`, `end: changes`, `end: opened`, `end: have` and
+`end: verify` captures all pass.
+
+Known-list lines removed
+------------------------
+Exact line removed from scripts/parity-server.known for `end: verify`:
+  end: verify
+The stale trailing comment line and its blank separator were also removed:
+  # Undo of a first revision, and what differs at the end because of it.
+The known file keeps only its two header comment lines; no active labels remain.
+
+Verify and undo acceptance
+--------------------------
+- `end: verify` now matches reference stdout (empty), stderr (empty) and exit
+  status 0 for `verify -q //...`.
+- The original verify differential matrix remains 66/66 command lines. The
+  review-fix differential matrix matched 188 of 191 cases; the three
+  differences are only the documented `-Z` storage-table format residual
+  (`-Z -U`, `-Z -m 1`, `-Z -b 1` print normal revision rows). A separate
+  24-case error-row probe (missing/blob-missing and readable digest mismatch
+  for depot and shelf files across plain, -q, --only, -ztag and -Mj) matched
+  reference stdout, stderr and exit status byte for byte. The undo first-
+  revision/first-change probes match reference output, exit status and
+  workspace/state transitions apart from the documented #172 addition-gone
+  selector-edge probe matched all 78 cases across pending @N/@=N ranges,
+  @0/@=0, archive warnings, -U unknown depots, date-like selectors and
+  multipart selectors. A bounded-date and missing-path probe matched all 52
+  cases, including 1e6/1e9 accepted hour/minute fields, 1e12 and 2147483648
+  rejected boundaries, 4294967295/6 wrapping, 1970 epoch boundary, extreme
+  files/print parsing without timeouts, and -A missing-path selector warnings
+  with unknown-depot refusal precedence. An epoch-boundary timezone probe
+  matched all 84 cases (28 each under UTC, Europe/London and America/New_York),
+  covering epoch-zero acceptance, local negative-epoch rejection, converted
+  epoch validation and future-day selectors across zones. Full details and
+  boundaries are in records 1871 and 1872.
+- The merged branch passes 1052 server tests with 1 ignored (including the
+  #746/#751 tests and #745 undo/verify/selector-edge/bounded-date/epoch tests),
+  and the release build and checks pass; details and exact counts are in
+  record 1872.
+- The follow-up protection probe verified the reference refusal/omission
+  wording and exit status for regular verify, `-S` shelf verify and `-A`
+  archive verify on list-denied, administrator-denied and mixed operands,
+  including pending-selector `-A` refusals and global shelves. ForceCraft
+  fails closed where the reference leaked a digest under a denied `=read`
+  right and keeps the existing #744 whole-shelf hiding rule for a global
+  shelf containing an unreadable file; no denied metadata or digest is
+  emitted. The parity totals above are unchanged because the harness user is
+  a super user.
+
+Every release tag remains a testing-only build not for production or
+important data.

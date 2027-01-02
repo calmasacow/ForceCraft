@@ -20,6 +20,7 @@ struct Asked {
     inherited: bool,
     fold: bool,
     me: bool,
+    stream: Option<bool>,
     most: Option<usize>,
     from: Option<usize>,
     status: Option<String>,
@@ -39,11 +40,31 @@ fn asked(args: &[String]) -> Result<Asked, (Refusal, bool)> {
         let mut options = options.to_string();
         if let Some(word) = options.strip_prefix('-') {
             let (word, value) = word.split_once('=').map_or((word, ""), |(word, value)| (word, value));
-            let short = match word {
+            match word {
                 "me" => {
                     asked.me = true;
                     continue;
                 }
+                "stream" | "nostream" => {
+                    if !value.is_empty() {
+                        return Err((("805372934", "Unexpected arguments.", Vec::new()), true));
+                    }
+                    let wanted = word == "stream";
+                    if asked.stream.is_some_and(|known| known != wanted) {
+                        return Err(((USAGE.0, USAGE.1, Vec::new()), false));
+                    }
+                    asked.stream = Some(wanted);
+                    continue;
+                }
+                "ignore-changeview" => {
+                    if !value.is_empty() {
+                        return Err((("805372934", "Unexpected arguments.", Vec::new()), true));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let short = match word {
                 "long" => "l",
                 "force" => "f",
                 "inherited" => "i",
@@ -108,9 +129,6 @@ fn asked(args: &[String]) -> Result<Asked, (Refusal, bool)> {
     if asked.files.iter().any(String::is_empty) {
         return Err((("805378144", "An empty string is not allowed as a file name.", Vec::new()), false));
     }
-    if asked.inherited && !asked.files.is_empty() {
-        return Err((("822220069", "Option -i is not supported here.", Vec::new()), false));
-    }
     Ok(asked)
 }
 
@@ -144,6 +162,26 @@ fn submitted(change: &ChangeRecord) -> bool {
     matches!(change.status.as_str(), "" | "submitted")
 }
 
+/// Whether a changelist carries a stream specification. New records keep
+/// their stream row pointing at the change; older records are recognised by
+/// their stream-save wording.
+fn has_stream_spec(st: &State, change: &ChangeRecord) -> bool {
+    if !change.shelf_specs.is_empty() {
+        return true;
+    }
+    if st.streams.values().any(|stream| stream.change == change.number) {
+        return true;
+    }
+    if st.archived_streams.values().any(|archived| archived.record.change == change.number) {
+        return true;
+    }
+    if !change.files.is_empty() {
+        return false;
+    }
+    let text = change.description.trim_end_matches('\n');
+    text.starts_with("Stream ") && (text.ends_with(" saved.") || text.ends_with(" deleted."))
+}
+
 /// Whether `change` is listed, apart from the files it touched.
 fn wanted(st: &State, user: &str, asked: &Asked, change: &ChangeRecord) -> bool {
     let shelf = !submitted(change) && (change.status == "shelved" || !change.shelved.is_empty());
@@ -163,14 +201,31 @@ fn wanted(st: &State, user: &str, asked: &Asked, change: &ChangeRecord) -> bool 
         None => asked.files.is_empty() || submitted(change),
     };
     status
+        && asked.stream.is_none_or(|wanted| has_stream_spec(st, change) == wanted)
         && asked.from.is_none_or(|from| change.number as usize >= from)
         && same(&asked.client, &change.client)
         && same(&asked.user, &change.user)
         && (!asked.me || names_equal(user, &change.user))
 }
 
+fn revision_change(st: &State, depot: &str, rev: u32) -> Option<u32> {
+    let file = st.files.get(depot)?;
+    file.revisions
+        .iter()
+        .find(|known| known.rev == rev)
+        .map(|known| known.change)
+        .or_else(|| (file.head_rev == rev).then_some(file.head_change))
+}
+
 /// The numbers of the changelists that touched the files of `pick`.
-fn touching(state: &Arc<RwLock<State>>, root: &str, user: &str, pick: &Pick, open: bool) -> HashSet<u32> {
+fn touching(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    pick: &Pick,
+    open: bool,
+    inherited: bool,
+) -> HashSet<u32> {
     let seen = |st: &State, depot: &str| pick.matches(depot) && has_list_access(st, user, depot);
     if open {
         // Open files have no revision yet, so none is asked for.
@@ -180,16 +235,75 @@ fn touching(state: &Arc<RwLock<State>>, root: &str, user: &str, pick: &Pick, ope
         let kept = kept.filter(|change| change.shelved.iter().any(|file| seen(&st, &file.depot_file)));
         return files.chain(kept.map(|change| change.number)).collect();
     }
-    if pick.by_change() {
+    if !inherited && pick.by_change() {
         let st = state.read_ok();
         let changes = st.changes.values().filter(|change| submitted(change) && pick.takes(change));
         return changes.filter(|c| c.files.iter().any(|depot| seen(&st, depot))).map(|c| c.number).collect();
     }
     ensure_snapshot_files(state, root);
     pick.load(state, root, true);
-    let st = state.read_ok();
-    let files = pick.files(&st).into_iter().filter(|(depot, _)| has_list_access(&st, user, depot));
-    files.flat_map(|(depot, file)| pick.revisions(&st, depot, file, true)).map(|rev| rev.2).collect()
+    let mut changes = HashSet::new();
+    let mut pending: Vec<(String, u32)> = Vec::new();
+    {
+        let st = state.read_ok();
+        let files = pick.files(&st).into_iter().filter(|(depot, _)| has_list_access(&st, user, depot));
+        for (depot, file) in files {
+            for (rev, _, change) in pick.revisions(&st, depot, file, true) {
+                changes.insert(change);
+                if inherited {
+                    pending.push((depot.clone(), rev));
+                }
+            }
+        }
+    }
+    if !inherited {
+        return changes;
+    }
+    let mut seen_revs: HashSet<(String, u32)> = HashSet::new();
+    while let Some((depot, rev)) = pending.pop() {
+        if !seen_revs.insert((depot.clone(), rev)) {
+            continue;
+        }
+        let credits: Vec<integrate::Credit> = {
+            let st = state.read_ok();
+            st.credits.get(&depot).cloned().unwrap_or_default()
+        };
+        let sources: Vec<String> = credits
+            .iter()
+            .filter(|credit| !credit.into && credit.start <= rev && rev <= credit.end)
+            .map(|credit| credit.file.clone())
+            .collect();
+        let lazy: Vec<String> = {
+            let st = state.read_ok();
+            sources
+                .iter()
+                .filter(|file| st.files.get(*file).is_some_and(|record| record.history_lazy))
+                .cloned()
+                .collect()
+        };
+        if !lazy.is_empty() {
+            hydrate_histories(state, root, &lazy);
+        }
+        let st = state.read_ok();
+        for credit in credits
+            .iter()
+            .filter(|credit| !credit.into && credit.start <= rev && rev <= credit.end)
+        {
+            if !has_list_access(&st, user, &credit.file) {
+                continue;
+            }
+            let Some(source) = st.files.get(&credit.file) else { continue };
+            for (source_rev, _, _) in integrate::revisions(source) {
+                if source_rev >= credit.file_start && source_rev <= credit.file_end {
+                    if let Some(change) = revision_change(&st, &credit.file, source_rev) {
+                        changes.insert(change);
+                    }
+                    pending.push((credit.file.clone(), source_rev));
+                }
+            }
+        }
+    }
+    changes
 }
 
 pub(super) fn short(text: &str) -> &str {
@@ -266,7 +380,7 @@ pub(super) fn answer(
                 refuse(stream, &refusal)?;
                 continue;
             }
-            touched = Some(touching(state, root, user, &pick, open));
+            touched = Some(touching(state, root, user, &pick, open, asked.inherited));
         }
         let mut records = Vec::new();
         let rows: Vec<(u32, i64, String, String, String, bool)> = {
@@ -321,6 +435,10 @@ mod tests {
 
     #[test]
     fn changes_are_chosen_by_files_revisions_and_options() {
+        crate::datetime::with_timezone("UTC", || changes_are_chosen_by_files_revisions_and_options_in_utc());
+    }
+
+    fn changes_are_chosen_by_files_revisions_and_options_in_utc() {
         let mut st = default_state();
         let record = |number: u32, status: &str, user: &str, text: &str, files: &[&str]| ChangeRecord {
             number,
@@ -411,7 +529,130 @@ mod tests {
         }
         let with = |long, medium| Asked { long, medium, ..Default::default() };
         assert_eq!(description(&with(false, false), long), " 'thirty characters are too few '");
+        assert_eq!(description(&with(false, false), "numbered\n"), " 'numbered '");
+        assert_eq!(
+            description(
+                &with(false, false),
+                &format!("{}ä{}", "A".repeat(29), "B".repeat(10)),
+            ),
+            format!(" '{}ä'", "A".repeat(29))
+        );
+        assert_eq!(
+            description(
+                &with(false, false),
+                &format!("{}ä{}", "A".repeat(30), "B".repeat(10)),
+            ),
+            format!(" '{}'", "A".repeat(30))
+        );
         assert_eq!(description(&with(true, false), "a\n\n\tb\n"), "\n\n\ta\n\t\n\t\tb\n");
         assert_eq!(description(&with(true, true), &"x".repeat(300)), format!("\n\n\t{}\n", "x".repeat(250)));
+    }
+
+    #[test]
+    fn stream_and_inherited_filters_match_reference() {
+        let mut st = default_state();
+        let change = |number: u32, description: &str, files: &[&str]| ChangeRecord {
+            number,
+            user: "ann".into(),
+            client: "ws".into(),
+            time: number as i64 * 86_400,
+            description: description.into(),
+            files: files.iter().map(|file| file.to_string()).collect(),
+            status: "submitted".into(),
+            shelved: Vec::new(),
+            shelf_specs: Vec::new(),
+            global: false,
+            unsubmitted: false,
+        };
+        for record in [
+            change(1, "one", &["//depot/a"]),
+            change(2, "two", &["//depot/b"]),
+            change(3, "Stream //streams/dev saved.", &[]),
+            change(4, "copy", &["//depot/dev/copy"]),
+            change(5, "copy again", &["//depot/dev/copyb"]),
+        ] {
+            st.changes.insert(record.number, record);
+        }
+        st.streams.insert(
+            "//streams/dev".into(),
+            StreamRecord { name: "//streams/dev".into(), change: 3, ..Default::default() },
+        );
+        for (depot, change) in [
+            ("//depot/a", 1),
+            ("//depot/b", 2),
+            ("//depot/dev/copy", 4),
+            ("//depot/dev/copyb", 5),
+        ] {
+            st.files.insert(
+                depot.into(),
+                FileRecord {
+                    head_rev: 1,
+                    head_change: change,
+                    head_action: "add".into(),
+                    revisions: vec![Revision {
+                        rev: 1,
+                        change,
+                        action: "add".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        integrate::record(
+            &mut st,
+            "//depot/dev/copy",
+            1,
+            integrate::Credit {
+                how: "branch".into(),
+                file: "//depot/a".into(),
+                file_start: 1,
+                file_end: 1,
+                ..Default::default()
+            },
+        );
+        integrate::record(
+            &mut st,
+            "//depot/dev/copyb",
+            1,
+            integrate::Credit {
+                how: "branch".into(),
+                file: "//depot/dev/copy".into(),
+                file_start: 1,
+                file_end: 1,
+                ..Default::default()
+            },
+        );
+        let state = Arc::new(RwLock::new(st));
+        let said = |args: &str| {
+            let mut msg = Message::new();
+            args.split_whitespace().for_each(|arg| drop(msg.put("", arg)));
+            let mut out = Vec::new();
+            answer(&mut out, &state, "/nonexistent", ("ws", "ann", "/ws"), &msg).unwrap();
+            let mut rest = &out[..];
+            let mut said = Vec::new();
+            while let Some(message) = decode(&mut rest).unwrap() {
+                if let Some(change) = message.get_str("change") {
+                    said.push(change.trim_start_matches("Change ").to_string());
+                } else if let Some(code) = message.get_str("code0") {
+                    said.push(code.to_string());
+                }
+            }
+            said.join(" ")
+        };
+        for (args, want) in [
+            ("--stream", "3"),
+            ("--nostream", "5 4 2 1"),
+            ("--stream --nostream", "805379285"),
+            ("--stream=1", "805372934"),
+            ("--ignore-changeview", "5 4 3 2 1"),
+            ("-i //depot/dev/copyb", "5 4 1"),
+            ("-i //depot/dev/copyb@=5", "5 4 1"),
+            ("//depot/dev/copyb", "5"),
+            ("-i -s submitted //depot/dev/copy", "4 1"),
+            ("-i --stream //depot/dev/copyb", ""),
+        ] {
+            assert_eq!(said(args), want, "{args}");
+        }
     }
 }

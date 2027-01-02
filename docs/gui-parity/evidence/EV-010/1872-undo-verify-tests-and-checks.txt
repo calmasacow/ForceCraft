@@ -1,0 +1,338 @@
+EV-010 1872 — Undo and verify tests and checks (issue #745, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #745
+Type:         tests
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160, observed from the outside only; ForceCraft branch
+              issue/745-undo-verify based on master 0ccab7b and merged with
+              master db72859 (including #743, #746, #747 and #751).
+
+Targeted tests
+--------------
+cargo test --locked -p forcecraft --bin forcecraft verify_reports
+  1 passed, 0 failed: verify_reports_revisions_options_and_refusals_like_the_reference.
+  Covers full revision rows with delete revisions skipped, uppercase digests,
+  -q, -m (including 0 unlimited and per-operand limits), -s, -v, -u,
+  --only BAD/MISSING, client/depot/glob/selector operands, #none/#0, missing
+  paths and delete-only selections (file(s) already have digests), usage and
+  invalid-option/integer/argument errors, conflicting flag usage, -t refusal,
+  and BAD! error rows with computed/expected fields and the error-severity
+  stream/exit outcome.
+
+Review-fix verify tests
+-----------------------
+cargo test --locked -p forcecraft --bin forcecraft verify
+  17 passed, 0 failed:
+  - verify_selectors_and_archive_warnings_match_reference: regular pending
+    selector refusals, unknown-depot wording, past-date/backwards/#none/missing
+    warnings with reference codes and exit status, empty-operand handling with
+    and without another operand, archive summary and #rev/#range/@change/@date
+    warnings, invalid revision/changelist tokens and pending archive selectors.
+  - verify_shelf_paths_selectors_revisions_and_deletes_match_reference:
+    path-only and local/client path shelf lookup, depot/change ordering,
+    base-revision and #none columns, delete omission, pending shelf selectors,
+    range refusals for submitted/missing/zero/date/ranged selectors, no-equal
+    selector warnings, @=abc argument preservation and bogus-depot errors.
+  - verify_error_rows_missing_content_and_blob_removal_match_reference:
+    metadata save/reload, BAD! computed/expected digest and size fields,
+    -q and --only filtering, -ztag error field order with plain rev/change,
+    -Mj/protocol error message fields, persisted blob removal and
+    content_size-without-content MISSING! rows, and shelf BAD!/MISSING! rows.
+  - verify_options_match_reference_grammar_and_conflicts: missing vs invalid
+    values for -m/-b/--compressed/--only, accepted +/whitespace/attached
+    forms, stop at first operand, -- and cluster unknown options, empty
+    operand, mutual-exclusion conflicts, -S/-U/-A/-Z/-t/-r combinations, the
+    distinct -R usage line, allowed flag combinations and -Z -U precedence.
+  - verify_pending_selector_ranges_and_unload_unknown_depots_match_reference:
+    pending shelf change 7 with bare @7/@1,7/@7,7 rows or no-such warning,
+    explicit @=7/@7,@=7/@=7,7 pending errors, archive @7/@7,7 warnings and
+    -A pending refusal, -U/-R @7 summaries/rows versus @=7 errors, -U unknown
+    depot/client must-refer errors and -U valid-depot summaries.
+  - verify_zero_dates_archive_ranges_and_multipart_selectors_match_reference:
+    @0/@=0 and zero-bound date warnings, archive @1,2/@2,3/@1,2,3 above-those
+    warnings, @1,1 at-changelist, @0,1 after-date, @=0,1 date and @=1,2
+    changelist warnings, shelf and files/print date-like selectors, @=1,2,
+    @=1,=2, @1,2,3, @1,3,2, @=2,3, @1,=2, @=3,3 rows/no-such and files
+    @0/@=0 date warnings. (Shelf/print date checks are also covered by the
+    live differential probe below.)
+  - out_of_range_dates_and_multipart_changes_match_reference (pick parser):
+    normalized month/day/clock values, day > 31 sentinel, and multipart @
+    change bounds for exact, bare and mixed components.
+  - verify_archive_missing_path_selectors_match_reference: missing valid
+    depot path keeps selector warnings for #rev, @=N, @ranges, @0/@=0,
+    date-like, bare pending @7/@7,7 and plain summary; explicit pending @=7
+    is refused; unknown depots keep must-refer errors for all selectors.
+  - verify_date_selector_bounds_match_reference: 1e6/1e9 hour/minute fields
+    and near-limit accepted dates return rows, 1e12/2147483648 fields reject
+    with invalid-date error code 822351973 exit 1, wrapped 4294967295/6 and
+    1e12-second selectors warn as past dates, UTC epoch zero is accepted, and
+    pre-epoch/future-day selectors follow reference.
+  - out_of_range_dates_bounds_match_reference_and_do_not_spin (pick parser):
+    signed-32-bit field wrapping bounds, normalized large day/month results,
+    UTC/London/New_York epoch and future-day boundaries, and bounded repeated
+    parsing under a generous timer.
+  - verify_epoch_timezone_boundaries_match_reference: UTC epoch-zero accepted
+    and pre-epoch rejected; Europe/London 00:59:59 rejected and 01:00:00
+    accepted (including -A and files); America/New_York 18:59:59 rejected,
+    19:00:00 epoch-zero and local midnight accepted; future-day 1970/01/32 and
+    1969/12/32 accepted across all three zones.
+  - verify_shelf_and_paths_apply_file_permissions_without_leaks,
+    verify_denied_read_right_and_per_file_admin_fail_closed and
+    verify_global_shelf_keeps_per_file_protections remain passing.
+
+cargo test --locked -p forcecraft --bin forcecraft out_of_range_dates
+  2 passed, 0 failed: out_of_range_dates_and_multipart_changes_match_reference
+  and out_of_range_dates_bounds_match_reference_and_do_not_spin (shared Pick
+  date normalisation, bounds and multipart change bounds).
+
+cargo test --locked -p forcecraft --bin forcecraft undo_first
+  3 passed, 0 failed:
+  - undo_first_revision_submit_leaves_no_dangling_state: preview leaves state
+    unchanged; undo opens delete at #1 over a #2 head, updates have and asks
+    the client to remove the workspace copy; submit appends delete #3 and
+    leaves no open, resolve, credit, have, or pending-change state; changes
+    output and pending/resolve/verify queries stay consistent.
+  - undo_first_change_opens_its_files_and_clears_state_after_submit: @=1 over
+    a file edited later and a file at #1 opens both deletes, records have #1
+    for both, creates no resolve/credit, submits both deletes, and leaves no
+    dangling open/resolve/credit/have/pending state with a consistent changes
+    listing.
+  - undo_first_revision_keeps_integration_history_without_dangling_state:
+    undo/submit of a file branched in its first revision preserves the
+    existing branch credit on both files, creates no undid credit or resolve
+    record, and clears open/have state after submit.
+
+Review follow-up protection tests
+---------------------------------
+cargo test --locked -p forcecraft --bin forcecraft verify
+  (included in the 12 passed above: the original verify test, four new
+  review-fix verify tests, three protection tests and the existing structured
+  verify fields, legacy password verification and hosted backup verification
+  tests.)
+  - verify_shelf_and_paths_apply_file_permissions_without_leaks: admin on
+    //... with list/read revoked on a shelved file omits it from `-S //...@=7`,
+    `-S @=7` and `-S -q //depot/open.txt@=7`; explicit shelf and regular
+    operands report protected namespace; pattern-only matches report no such
+    file(s); quiet still warns on denied explicit shelf operands; `-A`
+    matches the reference summary/protected behavior and rejects pending
+    shelf selectors.
+  - verify_denied_read_right_and_per_file_admin_fail_closed: a denied =read
+    right on an admin user fails closed with the no-permission refusal for
+    shelf, regular and archive verification and no digest is read/emitted;
+    admin rights on only some paths omit denied files from mixed patterns and
+    refuse explicit/pattern-only matches with the no-permission wording; no
+    admin grant anywhere refuses the command with the permission error.
+  - verify_global_shelf_keeps_per_file_protections: a non-owner with a
+    visible global shelf still gets per-file administrator checks and explicit
+    denials; a global shelf containing an unreadable file stays hidden as a
+    whole under the #744 rule and leaks no rows or digests.
+
+cargo test --locked -p forcecraft --bin forcecraft undo
+  10 passed, 0 failed: the three new undo tests plus the existing undo
+  module, move-undo/revert, submit-never-undoes-newer-revision, and lazy
+  undo-persistence tests.
+
+Full server suite
+-----------------
+cargo test --locked -p forcecraft
+-> 1052 passed, 0 failed, 1 ignored
+   (265 library, 759 binary with 1 ignored, 23 replication_forward,
+    5 server_cli, 0 doc-tests)
+This is merged master db72859 (#743/#746/#747/#751) at 1034 passed/1 ignored
+plus the eighteen #745 focused tests (four original, three follow-up
+protection, four review-fix verify, three selector-edge, three bounded-date
+and missing-path archive tests and one epoch-timezone boundary test); no
+existing test was removed or weakened
+except the deliberate delete-outdated expectation updated to match the
+reference (submit of an open delete at an older workspace revision no longer
+demands a resolve). The merge preserves #746/#751 behavior and tests.
+
+Reference differential probes (scratch, not committed)
+------------------------------------------------------
+A disposable two-server probe compared 66 verify command lines against the
+reference client/server, checking stdout, stderr and exit status byte for
+byte; 66 passed, 0 failed. The matrix covered plain and quiet verify, -m 0/1/
+invalid/missing/joined/clustered, -s, -v, -u, -u/-v conflicts, -t and -t -v,
+-Z -v conflict, --only BAD/MISSING/bad/missing value/path/extra operand,
+--compressed 0/2/missing, -b, -X, -R, -U, -A, -S, operand order/duplicates,
+client and depot missing paths, glob with no match, existing/delete-only
+revision selectors, #head/#none/#0/#rev/range/@change errors, and --only
+BAD/MISSING no-value arguments. Re-running the same 66-command matrix after
+the protection follow-up, the review fixes and the db72859 merge gave 66
+passed, 0 failed.
+
+A review-fix two-server probe compared 191 verify command lines against the
+reference client/server, checking stdout, stderr and exit status byte for
+byte: 188 matched and 3 differed only in the documented `-Z` storage-table
+format residual (`verify -Z -U`, `-Z -m 1`, `-Z -b 1` print normal revision
+rows here instead of the reference storage table). The rest covered option
+missing/invalid/accepted forms, stop-at-first-operand, clusters, `--`, empty
+operands and non-empty follow-up operands, the full conflict matrix including
+`-R` usage and `-S`/`-U`/`-A`/`-Z`/`-t`/`-r` combinations, regular and shelf
+selectors, path-only/local/client shelf lookup, delete omission, base
+revisions, archive selector warnings and healthy `-ztag`/`-Mj` rows.
+
+A disposable error-content two-server probe compared 24 cases across plain,
+`-q`, `--only BAD`, `--only MISSING`, `-ztag`, `-ztag -q` and `-Mj` for a
+missing depot archive/blob, a readable digest mismatch on a depot file, and
+shelf digest mismatch and missing shelf archive/blob; all 24 matched stdout,
+stderr and exit status byte for byte. The ForceCraft side deleted the stored
+content blob (or replaced its bytes for the digest mismatch) and restarted the
+server before each phase; the reference side removed, recompressed or replaced
+its archive file. The review-fix and error-content probes were rerun after the
+db72859 merge and the selector-edge fixes with the same 188/3 and 24/24 results.
+
+A selector-edge two-server probe compared 78 verify/files/print/-A/-U/-R
+command lines against the reference client/server byte for byte: 78 passed,
+0 failed. It covered pending change 7 across bare @7/@1,7/@7,7 and explicit
+@=7/@/mixed comma ranges, @0/@=0 and zero-bound selectors, archive change-range
+and date warnings, -U unknown depot/client validation, date-like out-of-range
+selectors including @2026/13/01 and normalised clock/day forms, multipart
+@=1,2/@=1,=2/@1,2,3/@1,3,2 selectors, shared files/print date and @=0
+handling, and -R rows.
+
+A bounded-date and missing-path two-server probe compared 52 command lines
+byte for byte: 52 passed, 0 failed. It covered 1e6/1e9 hour/minute fields,
+1e12 hour/minute rejection, 1e12-second wrapping, 2147483647/2147483648
+near-limit hour/minute/second/day/year fields, 4294967295/6 wrap values,
+2147483648 month wrap, 1970 epoch boundary, extreme files/print parsing
+without timeouts, and -A missing-path selectors (@=N, #rev, @ranges,
+dates/zero, bare pending @N, explicit pending refusal, plain summary) plus
+unknown-depot must-refer errors.
+
+An epoch-boundary timezone probe compared 84 command lines byte for byte
+(28 per timezone) against the reference client/server under TZ=UTC,
+TZ=Europe/London and TZ=America/New_York: 84 passed, 0 failed. It covered
+1970 local-midnight boundaries (UTC epoch zero accepted; London 00:59:59
+rejected and 01:00:00 accepted; New_York 18:59:59 rejected, 19:00:00
+epoch-zero and local midnight accepted), future-day selectors 1970/01/32 and
+1969/12/32 across all zones, and matching files/-A output and exit status.
+The 66-command, 78-case selector-edge, 188/3, 24/24 and 52-case probes were
+rerun after these fixes with the same results.
+
+A second disposable two-server probe compared undo of a first revision with a
+later edit, undo of a first change, undo into the default and numbered
+changes, and the follow-up opened/have/fstat/changes/changes -s pending/
+resolved/resolve -n/verify/submit/state/workspace tree. The undo preview,
+workspace removal, have/fstat rows, changes representation, clean submit
+delete and post-submit state match the reference. The documented #172 residual
+remains unchanged: an addition that is already gone again still counts as
+up-to-date instead of opening another delete revision.
+
+Follow-up protection probes on a disposable reference server compared:
+- write-only user with no admin: all verify forms refuse with the permission
+  error, exit 1;
+- admin on //... with list/read excluded on a shelved file (owner and
+  non-owner): wildcard/selector omission, explicit protected-namespace
+  refusal, pattern-only no-such-file(s) warning, regular verify and -A
+  refusals, mixed allowed/denied shelf rows, -S -q warnings;
+- admin on some paths only (read/list allowed on the denied file): wildcard
+  omission, explicit and pattern-only no-permission warnings, regular verify
+  and -A behavior;
+- admin with only =read denied: the reference printed a digest, which this
+  server deliberately does not do (fail-closed refusal instead);
+- -A pending/shelved selector refusal (`Can't use a pending changelist
+  number for this command.`, exit 1), submitted selector no-file warning, and
+  list-denied wildcard archive summary.
+The ForceCraft regression tests reproduce the reference wording, fields,
+stream and exit status for these cases while adding the fail-closed denial for
+the denied read right and the #744 global-shelf hiding boundary.
+
+Release build and checks
+------------------------
+- cargo build --locked --release -p forcecraft
+  -> completed successfully; the only warning is the pre-existing
+     unused-assignment warning for `moves` in Server/src/main.rs:30494.
+- ./scripts/check-original-prose.sh
+  -> original-prose: ok
+- git diff --check
+  -> clean (no output)
+- ./scripts/check-evidence-index.sh
+  -> evidence-index: ok: 1873 numbered files, contiguous 1..1873, all indexed
+
+Changed files
+-------------
+- Server/src/main.rs: verify argument parser with reference missing/invalid
+  value errors, stop-at-first-operand, clusters/-- and full conflict grammar
+  including the distinct `-R` usage; shared content verification producing
+  info rows and error-severity `BAD!`/`MISSING!` rows with computed/expected
+  digest and size fields, tagged field order and -Mj message path; regular
+  pending/selector/empty-operand handling; shelf path-only lookup, ordering,
+  base revision/#none column, delete omission, selector validation and
+  permission checks; archive selector warnings and pending refusal; per-file
+  list/read/administrator permission checks for regular, `-S` shelf and `-A`
+  archive verification; verify-specific admin-anywhere command gate;
+  read-only classification for verify; outdated_for_submit now allows an open
+  delete at an older have revision while keeping edit/integrate/move-delete
+  checks; removed the obsolete single-path depot helper; selector-edge
+  review fixes (explicit-`@=N`-only pending detection, `-U` unknown-depot
+  validation before its summary, archive range/date warning families,
+  zero-change date routing and `@=0` not treated as a shelf operand by
+  files/print); missing-path archive selector warnings before the summary
+  with unknown-depot refusal precedence; epoch-boundary timezone tests for
+  UTC/Europe/London/America/New_York; eighteen focused tests (four original,
+  three protection follow-up, four review-fix, three selector-edge, three
+  bounded-date/missing-path archive and one epoch-timezone boundary test).
+- Server/src/pick.rs: invalid `@=` selector errors preserve the `=` in the
+  reported `arg` value (so `@=abc` renders as `'@=abc'`); shared parser now
+  parses numeric date fields as signed 32-bit values with constant-time
+  civil-day normalisation, validates the converted local epoch (rejecting
+  negative epochs and overflowing conversions while accepting epoch zero;
+  future-day selectors keep the reference no-upper-date result across zones
+  and pre-epoch dates), applies reference-compatible component bounds
+  (accepting 1e6/
+  1e9 and near-limit 2147483647, rejecting 1e12 hour/minute and 2147483648
+  fields), handles multipart numeric `@` change ranges, reports zero-change
+  selectors as date warnings, and passes known-file status through print's
+  missing-result warning; a pending/shelved changelist lookup helper for
+  verify selectors; the merge preserves #751 pick/listing visibility and
+  option changes.
+- scripts/parity-server.known: removed the `end: verify` line and the stale
+  trailing comment line `# Undo of a first revision, and what differs at the
+  end because of it.` and its blank separator; no active labels remain after
+  merging master db72859.
+- PARITY.md: server parity summary updated to 355 matched, 0 known of 355
+  (orchestrator-approved integration edit).
+- Server/PARITY.md: latest run evidence updated to 1873 (355/0 of 355), no
+  active known labels noted, and earlier history (354/1, 350/5, 349/6,
+  340/15, 331/24, 328/27, 325/30) recorded alongside the earlier run records
+  (orchestrator-approved integration edit).
+- docs/gui-parity/evidence/EV-010/README.md and records 1871-1873.
+- No Client, Gui, GuiGpui, release, root README, parity script, shelf,
+  protection, timezone or structured-status behavior was changed by #745; the
+  merge to current master db72859 preserves #743/#746/#747/#751 changes and
+  tests unchanged, with the known list retaining master's single `end: verify`
+  label before its removal (0 active labels remain).
+
+Residual boundaries
+-------------------
+- Verify -Z prints normal revision rows rather than the reference storage-table
+  format (including with -U/-m/-b); -S verifies selected shelf entries in the
+  normal row shape; -U reports the no-unloaded summary; -A applies the
+  permission gate, selector validation and warnings but still reports the
+  no-archive summary without a separate archive verification pass; -R parses
+  but does not repair; -v/-u do not write digests; -s does not compare stored
+  sizes; --compressed, -b and -z are accepted without changing output.
+- Shared selector parsing covers multipart numeric `@` change components and
+  date-like selectors within signed 32-bit reference field parsing; numeric
+  fields outside that reference-compatible/wrapped shape are rejected, dates
+  converting before the local epoch are rejected while epoch zero is accepted,
+  future-day selectors keep the reference no-upper-date result across zones
+  and pre-epoch dates, and non-numeric multipart label/client/date
+  combinations and arbitrary malformed date text outside the numeric
+  date/time shape retain existing behaviour.
+- A corrupt archive that the reference reports as `BAD! (open failed)` is
+  represented here by storage rather than a gzip archive: missing or
+  unreadable blobs and `content_size > 0` bodies without content/content id
+  report `MISSING!`, while readable bodies with a mismatched MD5 report `BAD!`
+  with computed and expected fields, per the review finding. A denied `=read`
+  right is refused fail-closed instead of reproducing the reference digest; a
+  global shelf with any unreadable file remains hidden as a whole under the
+  #744 shelf-visibility rule.
+- Undo of an addition that is already gone again remains the documented #172
+  up-to-date response; undo of other first revisions and first changes now
+  submits without dangling resolve, credit, have, open or pending state.
+
+Every release tag remains a testing-only build not for production or
+important data.

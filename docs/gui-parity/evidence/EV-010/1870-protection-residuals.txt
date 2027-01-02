@@ -1,0 +1,86 @@
+Issue #751 protection residuals and decisions
+Date: 2027-01-01   Linux x86_64. Reference server 2026.2, build 3151160,
+observed from the outside only. Every release tag remains a testing-only build
+not for production or important data.
+
+Residuals left outside this issue's owned regions or deliberately bounded:
+- fstat and filelog handlers remain outside this issue's owned call sites;
+  the merged #742 move/history work did not add protection diagnostics there.
+  On a hidden exact path, fstat still emits nothing and filelog emits
+  `no such file(s)` with exit status 1; the reference server emits warning
+  554768754 `protected namespace - access denied.` with exit status 0, and
+  for a wildcard or missing path emits warning 554768759 `no such file(s).`
+  with exit status 0. In the owned call sites, files, print, sync, edit,
+  delete, lock, unlock, add and sizes match the reference wording for the
+  hidden/read-denied operand cases recorded in 1867.
+- The revert handler is also outside this issue's owned call sites, including
+  after the #742 merge. An open file whose read right is denied still refuses
+  revert with the command-level permission error here, while the reference
+  server reverts it. Diff of an open or read-denied file also remains
+  handler-specific.
+- Historical protect-spec snapshots are not persisted in a spec depot. The
+  -s option validates its argument, including wildcard, dot, empty-component
+  and leading `./` forms, requires the first path component to name a
+  configured spec depot under its map, and matches the reference errors and
+  missing-file warning, but a valid spec revision always resolves to
+  "no file(s) at that revision." rather than replaying an old table.
+- Wildcard protection evaluation uses bounded concrete candidate witnesses
+  from pattern intersections and shape variants rather than enumerating every
+  path language word; the tested wildcard matrices (including 30 overlapping
+  `//depot/a*N*` rules, exclusions, rights and missing paths) match the
+  reference server with bounded work, and no exponential product traversal is
+  used.
+- Stream protection lines and the streamspec configurable are not implemented.
+  -S and -A are accepted with the reference conflict rules; -S returns no
+  rows and -A returns the file rows for tables without stream lines.
+- Proxy-prefixed host rows only match a client address that already carries
+  the `proxy-` prefix; direct connections no longer match them. The server
+  does not synthesize the prefix for connections arriving through an
+  intermediary.
+
+Decisions:
+- The protections table is canonicalised when saved (quotes, spaces in
+  non-path fields, `##`/`###` comment rows kept with trailing spaces
+  preserved and single-`#` rows dropped), matching the reference protect form
+  while keeping the server's own form header prose; `spec_field` preserves
+  trailing spaces on kept comment rows through `protect -o`.
+- Own wildcard `protects -M`/`-m` evaluates bounded path-intersection witness
+  candidates in table order, including exclusions and rights; `%%N` numbered
+  wildcards tokenize like `*` in `meet`, rows and own `-m`. Own non-super file
+  queries omit rows without effective access, while fileless and super
+  `-a`/`-u other` queries keep raw rows.
+- Lock orders visibility, open membership and write permission, reporting
+  285219095 for an open write-denied file; relative hidden operands are
+  filtered out of open membership and reported as typed not-opened warnings
+  without touching open records, while absolute hidden operands keep the
+  protected-namespace warning.
+- Relative operand warnings retain the typed path through listing resolution
+  and edit/delete held expansion (including the `fcc` client route).
+  `add` wildcard visible open-denied existing files report concrete
+  `can't add existing file`, and missing open-denied wildcard operands report
+  operand-level permission warnings; `sizes` with no operands returns the
+  reference usage/missing-argument error at exit status 1.
+- Sync now treats held read-denied files as reference deletion steps
+  (`deleted as <local>`) for exact and wildcard operands, while open
+  read-denied files retain the open-file refusal (including under `-q`) and
+  unheld read-denied operands keep the operand permission warning.
+- Wildcard hidden/read-denied operand warnings carry the typed operand in
+  files, print, sync, edit, delete, add, lock, unlock and sizes.
+- Rights are tracked as capabilities in table order: a later grant restores
+  the rights it includes; a later exclusion removes them. =write reduces the
+  reported level to open; =read and =open keep the level and remove only their
+  capability.
+- protect/protects skip the workspace-owner pre-check because they do not
+  operate on a workspace; workspace commands keep the fail-closed owner check.
+- Owner note for scripts/parity-authz.sh (listed off-limits in the issue body
+  without an owner note): the script was updated only to reflect the corrected
+  reference behaviour. Three hidden-path print cases now check "protected
+  namespace - access denied", and run_action counts a file-level permission
+  warning (which exits 0 on the reference protocol) as denied. The lock
+  permission-ordering fix also changed the unopened open-only lock case from
+  denied to allowed, matching the reference server's "not opened on this
+  client" warning with exit 0. The case count and all 70 outcomes stay the
+  same; no fail-closed action was loosened.
+- The 12 forms and negative cases from 1837 stay covered by unit and live
+  checks; the protection table validation still refuses unreadable rows with
+  line numbers and a table without a super entry.

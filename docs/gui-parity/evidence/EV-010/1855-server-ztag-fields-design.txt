@@ -1,0 +1,121 @@
+# Server structured-answer field parity (issue #741, 2027-01-01)
+
+Reference server 2026.2, build 3151160, observed from the outside with its
+matching client and fresh disposable roots. The comparison covered `-ztag`,
+`-G`, and `-Mj -ztag` across the record-producing commands and the standard
+forms.
+
+## Fields corrected
+
+- `have`: records now carry `syncTime` after `haveRev`. The time is recorded
+  alongside the per-client have row when a sync, submit, unshelve, integrate,
+  clean or revert changes it, and it persists in the metadata store (older
+  databases gain a zero-initialised column on open). No timestamp is invented
+  for legacy rows that never recorded one.
+- `info`: adds `password enabled`, `clientLock none`, `clientCase`,
+  `monitor enabled`, `datasetID`, `allowStreamSpecInteg 1`,
+  `parentViewDefault inheritAll`, `unloadSupport disabled`,
+  `extensionsSupport enabled`, and the zero resource-pressure fields in the
+  reference order. `info -s` omits the password, client root/lock and
+  resource-pressure fields as the reference does. Non-short marshalled
+  requests (`-G` and `-Mj -ztag`, which carry `specstring`) also append
+  `depotStats` after `resourcePressureMem`, computed from the current
+  counters; `info -s` omits it, and plain `-ztag info` does not carry that
+  form marker and omits it. `depotStatsEnc` is not implemented and is omitted
+  (see Boundaries).
+- Workspace forms and listings: `client -o`/`workspace -o` and `clients`
+  append `Type writeable` and `Backup enable` (or the stored values) after
+  the view fields; user forms append `Type standard` and `AuthMethod
+  perforce`. The form text itself is unchanged, so plain form output is
+  unaffected.
+- File types: the 2026.2 reference does not add a compression marker for a
+  bare text-storage typemap row. Typemap application keeps explicit `+C`,
+  `+F`, `+x` and other modifiers, expands historical aliases, drops `+D`
+  from the reported text type and drops `+C` from binary-storage bases.
+  Client-detected reconcile adds (`ctext`, `text+Cx`) are reported without
+  the storage marker (`text`, `text+x`), matching the reference.
+- `opened -s`: structured output contains only `depotFile`, `action`,
+  `change`, `user`, `client`; plain output uses the short line form.
+- `status`: lists already-open files with `depotFile`, `clientFile`,
+  `localFile`, `workRev`, `action`, `change`, `type` before the reconcile
+  preview records, scoped to the current directory. Reconcile adds carry the
+  typemap-first normalised type; `status -s` collapses adds under a
+  subdirectory into one `dir/...` summary record with `workRev none` and
+  `type unset`. Structured `status -s` orders opened records, then the
+  non-add plan merged with grouped add summaries by local path, then
+  ungrouped adds sorted by local path; plain status/reconcile lines sort all
+  plan entries by local path. `status -A` runs the real reconcile/open path
+  (files are opened) while keeping the status local-path output shape and
+  suppressing the already-open listing. `-A`, the `-a`/`-e`/`-d` subset and
+  `-s` are mutually exclusive and refused with the reference usage line.
+  `-n` is invalid for status (including `status -A -n`) and is refused with
+  the Usage line and `Invalid option: -n.` without changing state; `-n`
+  remains a reconcile/clean preview option.
+- `review`: emits `change`, `user`, `email`, `name` instead of one text line.
+- `verify`: emits `depotFile`, `rev`, `action`, `change`, `type`, `digest`,
+  `fileSize`, `expectedDigest`, `expectedFileSize` in reference order.
+- `resolve`: preview and interactive records add `resolveFlag c` and
+  `contentResolveType` (`3waytext` for a text merge prompt, `2wayraw` for
+  binary sides and direct `-at`/`-ay` picks, text or binary). `resolved`
+  emits records for target/accepted conflicts (and falls back to the record's
+  range when no credit list was stored), with `path`, `toFile`, `fromFile`,
+  `startToRev`, `endToRev`, `startFromRev`, `endFromRev`, `how`, `resolveType`.
+- `describe`: several numbers already produce one record per change; the field
+  layout and order were re-verified with `describe -s 2 1`.
+- `protects`: flag fields (`isgroup`, `unmap`) precede `line`, followed by
+  `perm`, `user`, `host`, `depotFile`; file operands, `-a`/`-u`/`-g` and `-m`
+  use the existing protection filter with structured fields. The protections
+  table form now emits its `Update` field; legacy metadata with a non-empty
+  table and no recorded time backfills it from the database file on load
+  (falling back to the current time in memory), and the next save persists it.
+- Forms: `-G` and `-ztag` forms include the reference default fields
+  (`Type`/`Backup` for clients, `Type`/`AuthMethod` for users, `Update` for
+  protections and empty text fields such as a group description) while plain
+  forms stay unchanged. Scripted `-G form -o` / `-G form -i` round trips were
+  exercised for client, label, branch, job, group, depot, stream, user,
+  typemap, protect and change.
+
+## Before and after examples
+
+Before (parent commit 01a7ebf):
+
+  have record fields:      depotFile clientFile path haveRev
+  opened -s fields:        full opened fields (clientFile rev haveRev type ...)
+  status opened record:    not emitted; reconcile add had no type
+  review output:           Change 1 user <email> (FullName) line
+  verify fields:           depotFile rev change action type digest
+  resolve -n fields:       clientFile fromFile startFromRev endFromRev resolveType
+  client -o fields:        Client ... View0 (no Type/Backup)
+  typemap text+x result:   text+Cx (2026.2 reference reports text+x)
+
+After:
+
+  have:        depotFile clientFile path haveRev syncTime
+  opened -s:   depotFile action change user client
+  status:      opened fields (7) + reconcile fields with type
+  review:      change user email name
+  verify:      depotFile rev action change type digest fileSize expectedDigest expectedFileSize
+  resolve -n:  clientFile fromFile startFromRev endFromRev resolveType resolveFlag contentResolveType
+  resolved:    path toFile fromFile startToRev endToRev startFromRev endFromRev how resolveType
+  client -o:   ... View0 Type writeable Backup enable
+  user -o:     ... FullName Type standard AuthMethod perforce
+  typemap:     text // text+x // text+C // cxtext -> text+Cx, xtext -> text+x
+
+## Explicit boundaries
+
+- `info` does not emit `memoryManager` or `transportInfo`: this server does not
+  track an allocator identity or connection transport diagnostics, so those
+  fields are omitted rather than filled with values from another implementation.
+- `depotStatsEnc` is not implemented: the reference's opaque encrypted counter
+  blob has no equivalent signature here, so only the readable `depotStats`
+  value is emitted for non-short marshalled requests and the encrypted field is
+  omitted. `-ztag info` does not carry the `specstring` form marker and also
+  omits it.
+- A cold or restarted reference server omits `depotStats` from info until its
+  counter cache is populated; ForceCraft always reports it for non-short
+  marshalled requests.
+- `protects -g NAME` for a name that has no group record still filters through
+  the existing protection code and omits the row; protection evaluation lives in
+  `Server/src/protects.rs`, which is outside this issue's owned region.
+- Legacy databases without a stored have time report `syncTime 0` until the row
+  is next synced.

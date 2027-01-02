@@ -133,7 +133,7 @@ impl Browser {
 
     /// Reads the workspace named in the fields, or a template for a new one.
     pub fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.editor.is_some() {
+        if self.running.is_some() || self.editor.is_some() || self.stream_editor.is_some() {
             return;
         }
         let cfg = match self.fields.read(cx).config(&self.cfg) {
@@ -236,7 +236,7 @@ impl Browser {
             return false;
         }
         let Some(editor) = &self.editor else {
-            return true;
+            return self.streams_may_close(cx);
         };
         let question = match editor.writing {
             true => WAITING,

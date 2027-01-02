@@ -1,0 +1,110 @@
+EV-010 1862 — Timezone server parity runs (issue #747, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #747
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from this branch;
+              fresh temporary roots, homes, tickets, workspaces and loopback
+              ports per run.
+
+Timezone pinning note
+---------------------
+The harness starts its servers and client with env -i and therefore clears
+the caller's TZ. To run the same unmodified harness under fixed server
+timezones without editing the script or reference binaries, wrapper entry
+points in the work scratch directory exported TZ and exec'd the real server
+binaries with the same argv[0] (so the harness cleanup checks still matched).
+The wrappers and their logs live under
+/home/alessio/OpenCodeProjects/p4d/issue-747-work/.
+The reference server binary, ForceCraft release binary and official client
+binary were not modified.
+
+Run 1 — TZ=UTC
+--------------
+  P4D_BIN=.../wrappers/p4d-UTC
+  SERVER_BIN=.../wrappers/forcecraft-UTC
+  PARITY_TMPDIR=.../issue-747-work/parity-UTC
+
+Result:
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-UTC/forcecraft-parity-server.0GYg8s
+
+Run 2 — TZ=America/New_York
+---------------------------
+  P4D_BIN=.../wrappers/p4d-America_New_York
+  SERVER_BIN=.../wrappers/forcecraft-America_New_York
+  PARITY_TMPDIR=.../issue-747-work/parity-NY
+
+Result:
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-NY/forcecraft-parity-server.wQ9N5a
+
+Both old-base runs kept the identical 24 known-difference set from the
+pre-#744 baseline (EV-010 1849), so no previously passing case regressed. After
+merging master (#741/#744, which removed nine known labels — the shelf labels;
+#741 removed none — and added the depotStats timestamp normalization), the
+merged branch was rerun with the reference binaries:
+
+  P4D_BIN=.../p4d  P4BIN=.../p4  scripts/parity-server.sh --keep --timeout 20
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.dVbHJv
+
+The merged rerun had no failures and kept the 15 active labels inherited from
+master; no new known entry is needed.
+
+Post-review-fix reruns (ambiguous fall-back and invalid TZ corrections)
+-----------------------------------------------------------------------
+Default host zone run after the review fixes, with unmodified reference
+binaries and release server:
+
+  PARITY_TMPDIR=.../issue-747-work/parity-review-default
+  scripts/parity-server.sh --keep --timeout 20
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-review-default/forcecraft-parity-server.2PeDCA
+
+Fixed TZ=America/New_York run after the review fixes (same wrapper-pinned TZ
+approach as above; unmodified reference/ForceCraft binaries):
+
+  PARITY_TMPDIR=.../issue-747-work/parity-review-ny
+  scripts/parity-server.sh --keep --timeout 20
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-review-ny/forcecraft-parity-server.oYSwZF
+
+Both post-review runs kept the 15 active labels with no failures or new known
+entries.
+
+Merged latest master (#743) rerun
+---------------------------------
+After merging master 0ccab7b (which removed nine more known labels), the
+merged branch was rerun with the reference binaries:
+
+  parity-server: 349 passed, 0 failed, 6 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.0jlGOL
+
+The merged run keeps master's six active labels (2 delete, 1 disk revert,
+2 merge, 1 end verify) and no #747 changes affected known-list status.
+
+Direct read-command cross-check
+-------------------------------
+In addition to the harness matrix, the same seeded server state was compared
+between the reference server and the release server under UTC,
+America/New_York, Australia/Sydney and Europe/Rome. Info, changes, changes -t,
+describe -s, filelog, annotate -u, keyword print, labels, jobs, users, client
+and user forms, and fstat date/time strings matched exactly after normalizing
+only paths, ports, server version identity and stored spec prose that predates
+this issue. Opened-file unified diff header probes on the reference under the
+same timezones confirmed the UTC timestamp plus local offset digits format,
+which the release server reproduces.
+
+Every release tag remains a testing-only build not for production or important
+data.

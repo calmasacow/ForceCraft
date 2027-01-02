@@ -1,0 +1,123 @@
+EV-010 1860 — Changelist lifecycle tests, checks and summary (issue #743, 2027-01-01)
+
+Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-743
+Branch:   issue/743-changelist-parity (merged master 4fb760d)
+
+Targeted tests (cargo test --locked -p forcecraft <filter>)
+-----------------------------------------------------------
+- reopen_reports_default_change_and_reference_filetype: 1 passed, 0 failed
+  (reopen -c numbered/default, retype text+x -> text+Cx with no unrelated
+  change suffix, idempotent text+x/text+Cx, partial +w/+k after text+Cx
+  and their canonical order Cwx/Ckwx, combined -c 5 -t text+xw reporting
+  type before change, full types text+lx -> text+Clx, text+S2kwlx ->
+  text+CklS2wx and text+xF -> text+Fx, open type stored as canonical text).
+- opened_with_a_selection_names_the_owner_and_client: 1 passed, 0 failed
+  (plain and -m/-c default unattributed; -c numbered, -a, -u and -C
+  attributed; locked row places attribution before *locked*).
+- describe_pending_marks_the_change_and_lists_open_files: 1 passed, 0 failed
+  (*pending* header, sorted open edit/add rows, #1 add, workspace have
+  revision over a later head, Affected files list).
+- describe_pending_respects_the_file_limit: 1 passed, 0 failed (two open
+  files at workspace revision 2, recorded change file deduplicated with
+  open files, -m 1 lists only a.txt#2 edit and -m 2 lists both).
+- changelist_submit_and_delete_errors_match_the_reference: 1 passed, 0 failed
+  (pending empty submit prints Submitting change N. then No files to submit.;
+  delete twice and submit deleted print Change N unknown.; submit/delete a
+  submitted change print Change N is already committed.).
+- form_descriptions_keep_their_last_line_end_in_short_listings: 1 passed,
+  0 failed (change form description stored with a final newline, short
+  listing preserves the trailing space, 31-byte limit does not split a
+  two-byte character).
+- filelog_short_description_uses_the_31_byte_limit: 1 passed, 0 failed
+  (long submitted description is truncated to 31 bytes in non-tagged
+  filelog, matching the reference probe).
+- changes_are_chosen_by_files_revisions_and_options: 1 passed, 0 failed
+  (short-form assertions for a final newline and multibyte 31-byte
+  boundaries).
+
+Full server suite after merging master and review fixes
+-------------------------------------------------------
+cargo test --locked -p forcecraft
+-> 993 passed, 0 failed, 1 ignored (260 library, 705 binary, 23 integration,
+   5 server_cli)
+
+Release build and checks
+------------------------
+- cargo build --release --locked -p forcecraft
+  -> clean build; release server used by the parity run in EV-010 1859.
+- scripts/parity-server.sh --keep --timeout 20
+  -> 349 passed, 0 failed, 6 known differences, 355 total, exit 0;
+     kept sandbox /tmp/forcecraft-parity-server.NXVWcW.
+- ./scripts/check-original-prose.sh
+  -> original-prose: ok
+- git diff --check
+  -> clean (no output)
+- ./scripts/check-evidence-index.sh
+  -> evidence-index: ok: 1860 numbered files, contiguous 1..1860, all indexed
+
+Changed files
+-------------
+- Server/src/main.rs: opened selection attribution and lock-marker order;
+  reopen default/numbered change wording, a reopen-specific canonical type
+  helper for full and partial requests (storage, k/ko, l, S<n>, m, w, x),
+  independent of typemap applied-type behavior, and only-when-changed
+  suffix; pending describe marker, combined/deduplicated/sorted affected
+  list with one shared -m truncation, preserving master shelf -S behavior;
+  submit/delete unknown and already-committed errors and empty pending
+  submit preamble; change-form description last-line-end parsing;
+  non-tagged filelog short description uses the shared 31-byte short form;
+  focused tests and a rendered-message test helper.
+- Server/src/changes.rs: added short-form description assertions for a
+  preserved final newline and multibyte 31-byte boundaries (no production
+  change; existing short formatter already truncated on character
+  boundaries).
+- scripts/parity-server.known: resolved the merge with master and kept only
+  the 6 non-#743 labels (removed eight changelist labels and `end: changes`).
+- docs/gui-parity/evidence/EV-010/README.md,
+  1858-changelist-behavior.txt, 1859-changelist-parity-run.txt and
+  1860-changelist-tests-and-checks.txt (renumbered from the branch's
+  1852-1854 to follow master #744's 1852-1854 and #741's 1855-1857).
+- Merge of master 4fb760d carries #741 structured fields, #744 shelf changes
+  and depotStats/parity normalization unchanged; the merged README keeps all
+  master sections and appends the #743 section.
+
+Acceptance state
+----------------
+- change: opened -c matches with by user@client attribution; -m/-u/-C and
+  locked attribution ordering are covered.
+- change: reopen reports `default change` for the default changelist;
+  numbered moves keep `change N`; unchanged moves keep `nothing changed`;
+  combined move/type output puts type before change.
+- change: retype reports the reference `text+Cx` canonical type and order
+  (C,k,l,S,m,w,x; C suppressed by F) with no unrelated change suffix.
+- change: describe pending marks `*pending*` and lists combined, sorted,
+  deduplicated open/recorded files with workspace have revisions and
+  actions, respecting -m.
+- change: submit again, files, delete twice and submit empty match text,
+  stream and exit status; unknown/committed changelist errors are exit 1.
+- Description handling preserves the last line end for short-form output
+  (31-byte limit on character boundaries) in changes and non-tagged filelog,
+  making the trailing-space part of end: changes match and allowing that
+  label to be removed.
+
+Residual boundaries
+-------------------
+- Raw compression/delta storage requests such as `reopen -t text+D` remain
+  refused by the storage policy; the compatibility +C marker is a display
+  form only (full CAS blobs are still stored). Direct explicit `text+C` /
+  `text+Cx` reopen requests are accepted as the same display form.
+- Pending describe lists the files currently open in the change plus any
+  recorded change files, derives open revisions from the workspace have
+  revision (#1 when none is recorded), and applies -m to the combined list;
+  tagged pending describe was not expanded for open files.
+- Description last-line-end preservation is applied to the change form
+  parser (`dm-UpdateChangeSpec`), not to unrelated spec descriptions.
+- Pre-existing observations left out of scope: the `reopen` result line
+  still uses `#1` as workRev rather than the workspace have revision, and
+  `opened -c 0` is accepted. Both are outside this issue's acceptance.
+- The remaining 6 known labels are outside this issue's owned handlers
+  (delete wording, move/merge sync wording and end verify); no shelf-syntax,
+  undo or storage-model change was made.
+
+Every release tag remains a testing-only build not for production or
+important data.

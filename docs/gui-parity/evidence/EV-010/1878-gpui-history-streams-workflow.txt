@@ -1,0 +1,128 @@
+Native-window history, diff, stream and integration workflows (issue #752)
+Date: 2027-01-02; review hardening verified 2027-01-02
+Linux x86_64. Reference server/client 2026.2, build 3151160, observed from
+outside only.
+
+Before: the opt-in native window could compare a revision only with the one
+before it, integrated a whole file or folder without a selected revision or
+change, could not use a branch specification or stream commands to copy or
+merge, and could list or switch streams but not create, edit or delete them.
+Histories and line authors were read-only views with no integration action.
+
+Now, in GuiGpui (the native GPUI window):
+- Comparing any two revisions in a file history: "Mark to compare" remembers a
+  revision, another revision enables "Compare with #N", and the older revision
+  (by change number) is always the left side whichever of the two was marked.
+  The preview title names both sides and old names across a move are kept.
+  "Who changed each line" annotates the shown revision, showing the change,
+  user, date and line text, through moves and branches.
+- Integrating chosen revisions or changes: a history row offers "Integrate
+  revision…" (path#rev) and "Integrate its change…" (path@change,change, one
+  change only); a submitted changelist offers "Integrate changelist…" within
+  the listed depot scope as scope@change,change. Every action takes the target
+  from Depot path, runs a trial with -n, shows the server's plan lines and only
+  runs the real command after Confirm integrate. "Do not integrate" (or Escape)
+  clears the pending request and says "Not integrated". The exact shown source
+  and target stay in the request; editing the target withdraws a pending
+  folder question with a visible path-changed message and a new press of
+  Integrate here plans again. Selecting another row, going Back or reloading
+  clears the pending source.
+- Integrating by branch specification: the files bar has a Branch spec field
+  with "Integrate branch" and "Integrate branch backwards", sending
+  -b BRANCH and -b BRANCH -r. The trial plan is shown first, with Confirm
+  integrate / Do not integrate; editing the branch field withdraws a pending
+  folder question or plan with "Branch spec changed". A server refusal names
+  the unknown branch and stays visible.
+- Creating, editing and deleting streams: the Streams bar has "New stream
+  path", "New stream…" (-o -t mainline NAME), "New child stream…" (-o
+  -t development -P PARENT NAME) and "Edit stream…". The new stream path and
+  the chosen parent are validated as depot stream paths (start //, longer than
+  two characters, no whitespace/control, no leading option) before occupying
+  the worker or sending any request, and the template/read/delete functions
+  apply the same check themselves. A template that proves the name already
+  exists is refused with "select it and press Edit stream" instead of opening
+  an editor. The stream editor panel edits short name, parent, type,
+  description (multi-line), options, parent view and paths (one per line).
+  Saving an existing stream re-reads the stored form and refuses to overwrite
+  a version changed meanwhile; saving a new form re-reads its path and refuses
+  if the path has come to exist (including after editing the Stream path),
+  before the -i form is sent. The panel title and delete question name the
+  target server and user; if the connection fields change while the editor is
+  open, Save and Delete refuse with "Connection changed" and no request, and
+  an in-flight result from the old target is not relisted or closed under the
+  new fields. Server refusals keep the panel and entered text visible. "Delete
+  stream" asks once ("Confirm delete"), then sends -d and reloads the list;
+  Close asks before discarding edits and window close asks too.
+- Copying or merging between streams: selecting a stream (and optionally
+  typing a Parent override) offers "Copy to parent", "Copy from parent",
+  "Merge to parent" and "Merge from parent". They send user-copy/user-merge
+  with -S STREAM, optional -P PARENT, and -r for the reverse direction. A
+  trial with -n shows the server's plan first; Confirm copy / Confirm merge
+  runs only that shown request, while Do not copy / Do not merge says "Not
+  copied" / "Not merged". A folder question shows Allow this folder alongside
+  Do not integrate/copy/merge with the matching stop message; editing the
+  parent field or pressing Escape clears it, and editing the parent field also
+  withdraws a pending plan. Direction and flow refusals from the server stay
+  visible; after a real copy or merge the opened files are listed for resolve
+  and submit. Editing the branch or parent field does not cancel an unrelated
+  load/history/streams refresh; only a matching in-flight branch/stream
+  integration is cancelled and marked stale.
+
+Scripted interaction notes (headless GPUI ui-tests, same clicks and typing as
+the window):
+- Compare/authors: History -> Mark to compare #3 -> select #1 -> Compare with
+  #3 -> Mark to compare #1 -> select #2 -> Compare with #1 -> Who changed each
+  line on #2. Previews show -one before +three / +two; annotate reports change
+  7 user ann and change 8 user bo for //depot/a#2. A moved file compares as
+  //depot/new#2 against //depot/old#1 when #1 is under the old name.
+- Chosen revision/change: History -> Integrate revision… -> target //new/a ->
+  Integrate here -> Allow this folder -> plan -> Do not integrate; then
+  Integrate its change… -> target -> Integrate here -> plan -> Integrate here
+  (confirm). Commands were user-integrate -n //depot/a#2 //new/a and
+  user-integrate [-n] //depot/a@7,7 //new/a.
+- Branch/stream folder and plan states: branch folder question -> Do not
+  integrate; edit Branch spec -> "Branch spec changed" and the old folder
+  request is gone; branch plan -> edit Branch spec -> plan withdrawn. Stream
+  copy folder question -> Do not copy; edit Parent override -> "Parent stream
+  changed"; Escape during folder question -> "Not copied"; stream plan -> edit
+  Parent override -> plan withdrawn. Editing the target during a file/changelist
+  folder question -> "Depot path changed. Press Integrate here to look again".
+- Changelist: Submitted -> select change 7 -> Integrate changelist… -> target
+  //new -> Integrate here -> Allow this folder -> plan -> Integrate here. The
+  trial and real commands were user-integrate [-n] //depot/...@7,7 //new/...
+  and the list returned to open files afterwards.
+- Streams editor: Streams -> New stream path //st/new -> New stream… ->
+  replace Description -> Save stream (re-reads //st/new first); select //st/dev
+  -> Edit stream… -> replace Description -> Save stream -> changed-meanwhile
+  and server refusal paths stay open. All editable fields (short name, parent,
+  type, description, options, parent view, paths) save into the form. Delete
+  stream -> Confirm delete -> refusal keeps the panel / success reloads the
+  list; Close and window close ask before discarding; New child stream… uses
+  -o -t development -P //st/main //st/child.
+- Stream safety: New child stream… with path "-d" or a selected parent path
+  "-d" refuses visibly with no server command; New stream… for a name whose
+  template says exists refuses with "exists; select it and press Edit stream";
+  editing a new form's Stream path to an existing stream refuses before -i.
+  Switching the connection fields to Bob while Ann's editor is open leaves the
+  title and delete question naming Ann on server A; Save/Delete refuse with
+  "Connection changed" and no request.
+- Stream copy/merge: Streams -> select //st/dev -> Parent override //st/main
+  -> Copy to parent -> Allow this folder -> plan -> Do not copy; clear parent
+  -> Copy from parent -> server refusal visible; Merge to parent -> plan ->
+  Do not merge; Merge from parent -> plan -> Confirm merge. Only the four
+  exact command shapes were sent: user-copy/user-merge with -S //st/dev,
+  optional -P //st/main, optional -r, and -n for plans.
+- Navigation: Integrate revision… -> Back clears the pending source and its
+  target controls; Integrate revision… -> Ctrl+R reload also clears it.
+
+Boundaries:
+- Only renaming the Stream path of a created form is supported; an existing
+  stream's Stream path is fixed and the editor points to fcc stream if a form
+  changes it. The stream editor edits the fields above; Owner, Update and
+  Access are preserved from the server form.
+- Branch integration plans cover the whole branch mapping; the Depot path is
+  not also used as an implicit branch target.
+- Plan lines and counts come from the shared forcecraft-client integration
+  result; the reference server's phrasing can differ (see 1879).
+- Every release tag remains a testing-only build not for production or
+  important data.

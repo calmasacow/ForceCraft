@@ -1,0 +1,45 @@
+Small and large server checks for issue #740
+Date: 2027-01-01
+Linux x86_64.
+
+Before the change, the new targeted module had three failing tests:
+  counters_emit_the_2026_records_in_reference_order
+  configure_show_emits_the_2026_keys_in_reference_layout
+  group_spec_includes_the_2026_limit_fields_before_timeout
+
+After the change and review fixes, the focused run passes nine tests:
+  cargo test --locked -p forcecraft server_2026_surface
+  9 passed, 0 failed
+
+The added tests cover deleted/move-delete revision byte exclusion, store-backed
+counter aggregates, single-counter and filter queries, dataset-id meta
+authority after save, and random-source failure refusal.
+
+The fourth test,
+dataset_id_survives_a_restart_without_a_saved_state_row, checks that a fresh
+root that has only loaded state keeps the same dataset identifier across two
+loads and that the identifier is stored in the local metadata table.
+
+Full server suite after review fixes:
+  cargo test --locked -p forcecraft
+  260 library tests passed
+  649 binary tests passed, 1 ignored
+  23 replication_forward integration tests passed
+  5 server_cli integration tests passed
+  total: 937 passed, 0 failed, 1 ignored
+
+Release build:
+  cargo build --locked --release -p forcecraft
+  finished cleanly; only pre-existing warnings were reported
+
+Repository checks:
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+  git diff --check
+  clean
+  scripts/check-evidence-index.sh
+  ok, contiguous numbered records and all indexed
+
+The tests assert field names, order, statistics shape, UUID shape, restart
+stability and the group field spacing without emitting secrets or asserting
+environment-specific values.

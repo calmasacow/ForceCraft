@@ -1,0 +1,38 @@
+Issue #750 — client option and structured-output parity summary
+Date: 2027-01-01
+
+Delivered in Client/ and docs/client-output.md:
+
+- `fcc sync -m` accepts and forwards a file limit, including joined -mN.
+- annotate forwards the documented options including -I, -T, --tab=N and
+  joined -d flags; changes forwards -i, -E, --stream, --nostream,
+  --ignore-changeview, --me and joined value forms; changes help documents the
+  two long filters; existing refusal messages stay original prose.
+- -ztag/-G/-Mj request the protocol fields they need and render the reference
+  tagged, JSON and marshalled shapes, including forms, plain messages,
+  warnings/errors, output frames and UTF-8 replacement; `-Mg` keeps marshal
+  framing and requests only specstring unless `-ztag` is also present.
+- `client-FstatPartial` chunks are joined until the record terminator, so
+  structured describe and filelog return one record; diff bodies use the same
+  data-frame path; structured information records carry numeric levels and
+  reference multi-entry order/generic rules; human/tagged multi-entry messages
+  use one prefix; human fstat sanitizes control characters while tagged fields
+  stay raw; `-Mg` spec forms without tagged fields marshal as `info` level 0.
+- Ticket, charset, cancellation, proxy, query and local utility behaviour is
+  preserved; the desktop query stream and local diagnostics keep their
+  internal/self-described records, documented as distinct from server replies.
+
+Checks: focused client tests 353 passed (0 failed, 0 ignored); client parity
+suite 69/69; reference-server structured matrices 34/34 and 31/31 byte matches;
+original prose, diff check and evidence index checks pass.
+
+Boundaries and dependencies:
+
+- Server field additions (#741) and revision forms (#748) remain separate; the
+  client forwards them and renders whatever fields the server returns.
+- On the current server a missing print returns a different message code and
+  wording when the program is fcc, so four structured print-warning cases
+  differ in message JSON fields or exit status from the reference client while
+  field and format rendering is identical (server-side #740/#741).
+- This release tag remains a testing-only build, not for production or
+  important data.

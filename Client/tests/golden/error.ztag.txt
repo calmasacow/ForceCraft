@@ -1,5 +1,1 @@
-recordType error
-severity error
-error Access denied.
-serverCode 805306368
-
+Access denied.

@@ -500,7 +500,7 @@ pub(super) fn answer(
                 let st = state.read_ok();
                 // A deleted revision counts as no file.
                 let empty = pick.files(&st).iter().all(|(depot, file)| pick.revisions(&st, depot, file, false).is_empty());
-                pick.nothing(&st, client, !known && !plain && empty && !pick.files(&st).is_empty())
+                pick.nothing_every(&st, client, !known && !plain && empty && !pick.files(&st).is_empty(), asked.every)
             };
             refuse(search.stream, &refusal)?;
         }

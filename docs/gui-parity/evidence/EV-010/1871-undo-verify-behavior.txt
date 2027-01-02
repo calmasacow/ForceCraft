@@ -1,0 +1,276 @@
+EV-010 1871 — Undo first revision and verification behaviour (issue #745, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #745
+Type:         behavior
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160, observed from the outside only; ForceCraft working
+              build of branch issue/745-undo-verify based on master 0ccab7b
+              and merged with master db72859 (including #743, #746, #747
+              and #751).
+
+Undo of a first revision with a newer head
+-------------------------------------------
+Reference probe: a file with #1 add and #2 edit is opened for delete at #1
+by `undo path#1`: the workspace copy is removed, `have` reports #1, `fstat`
+shows headRev 2 / haveRev 1 / action delete, and a plain `submit` appends
+`delete path#3` without asking for a resolve. `changes` reports only the old
+and the new submitted changes; `resolve -n` reports no files, `have` drops
+the path after submit, and `verify -q` stays silent with exit 0.
+
+Before: submit treated an open delete whose workspace had an older revision
+as outdated, so it printed `must resolve path#2`, created a resolve record,
+moved the open delete into a new pending change and left that state behind
+after the refused submit. Undo of a first revision with newer history could
+therefore not be submitted without an unrelated resolve step.
+
+After: an open delete is not checked for newer content when submitting; only
+edit, integrate and move/delete opens require a resolve. Undo of a first
+revision (and of a first change containing still-live files, including files
+edited later) opens the deletes at the undone revision, removes the workspace
+copies as a client would, submits cleanly with a plain `submit`, and leaves
+no resolve, credit, have, open or pending-change state. Existing integration
+credits (for example a file branched in the first change) are preserved
+unchanged, matching the reference, and `changes` shows the new submitted
+change followed by the earlier changes with no pending marker.
+
+Undo changelist state and workspace
+-----------------------------------
+Reference probes observed that undoing a whole first change (`@=1`) opens
+every still-live file at its #1 revision for delete, reports each revision
+in the workspace have row, removes the workspace copies, submits the delete
+revisions, and keeps the change listing consistent. The server state after
+that sequence contains no open records, no resolve records, no new credits
+and no have rows for the deleted files.
+
+Before: the same sequence with a file edited after the first change refused
+the submit with a merge demand and left a resolve record plus a pending
+change behind. The first revision of a file open for delete also retained
+the outdated-revision path in `outdated_for_submit`.
+
+After: first-change undo and submit complete without dangling resolve,
+integration, have or open state; `changes -s pending` is empty after submit
+and `resolve -n` reports no files. The documented #172 residual remains:
+an addition that is already gone again still counts as up-to-date rather
+than opening another delete revision; the reference opens a redundant
+delete there.
+
+Verify command surface
+----------------------
+Reference probes for `verify` observed:
+- `verify //...` lists every non-delete revision newest first in depot path
+  order: `//depot/file#rev - action change N (type) MD5`. Delete revisions
+  are skipped. Client paths resolve through the workspace view.
+- `verify -q //...` prints nothing and exits 0; missing paths still print
+  `path - no such file(s).` on stderr and exit 0. A file selection containing
+  only delete revisions prints `path - file(s) already have digests.` on
+  stderr and exits 0.
+- `-m N` limits revisions per operand (0 is unlimited), `-s`, `-v`, `-z` and
+  `-R` print the normal rows, `-u` prints
+  `path - file(s) already have digests.` on stderr, `--only BAD` and
+  `--only MISSING` filter to error rows, and `-X` skips +X types.
+- Healthy rows are info-severity records (code `385882474`) on stdout with
+  exit 0 and format
+  `%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]`.
+  `BAD!` and `MISSING!` rows are error-severity records (code `922753754`) on
+  stderr with exit 1 and format
+  `%depotFile%%depotRev% - %action% %change% (%type%) %digest% %status%`.
+  A readable body whose MD5 differs from the saved digest shows the computed
+  digest plus `status BAD!`, `fileSize` and `expectedDigest`/`expectedFileSize`
+  carrying the saved values. A missing or unreadable blob, or a body with
+  `content_size > 0` and neither inline content nor a content id, shows
+  `MISSING!`; `-q` still prints error rows, `--only BAD` and `--only MISSING`
+  filter them, and `-ztag` emits the error fields in order
+  depotFile, rev, action, change, type, digest, fileSize, status,
+  expectedDigest, expectedFileSize. `-Mj` returns the error as a JSON message
+  with `code0` `922753754` and severity 3; `-ztag` exits 0 for an error row as
+  the reference does, while plain and `-Mj` runs exit 1.
+- Revision selectors follow the existing filespec rules: `#2` means up to
+  #2, `@=change` selects that change, `#1,#2` selects the range, `#none` and
+  `#0` report `path - no revision(s) below that revision.` (code `554768788`),
+  a past date reports `path - no file(s) as of that date.` (code `554768779`),
+  and an unknown path reports `path - no such file(s).` (code `554768759`), all
+  warnings on stderr with exit 0. A pending or shelved `@=change` selector
+  reports `Can't use a pending changelist number for this command.` (code
+  `805378474`, exit 1) even before depot-path validation; an unknown depot
+  reports `path - must refer to client 'client' or a depot.` (code
+  `838998116`, exit 1). An empty operand reports
+  `An empty string is not allowed as a file name.` (code `805378144`, exit 1)
+  without the usage line and continues processing the remaining operands.
+  Invalid revision or changelist/date tokens use the existing invalid-spec
+  errors and exit 1.
+- `-S` verifies visible shelf entries by path alone (`//depot/file`,
+  `//...`, local workspace paths through the view, client paths) or with a
+  pending/shelved `@=change` selector. Path-only lookup collects all matching
+  visible shelves sorted by depot path and then change descending. Shelved
+  deletes are omitted; a delete-only match reports `path - no such file(s).`.
+  The revision column uses the shelf's base revision (`#2` for an edit based
+  on #2) and `#none` for an add rather than base+1. Submitted, missing, zero,
+  date and ranged shelf change selectors report
+  `A revision range cannot be used here.` (code `805378146`, exit 1);
+  `@date`/`#rev` without `=` report no such file(s) with exit 0; `@=abc`
+  preserves the `=` in `Invalid changelist/client/label/date '@=abc'.`, and a
+  bogus depot reports the depot path without the selector.
+- `-A` accepts its alternate summary surface and validates selectors like the
+  reference: plain operands report `path - file(s) already have digests.`;
+  `#rev`, `#none`, `#0` and `#9` report `no revision(s) below that revision.`
+  (code `554768788`), revision ranges report `no revision(s) above that
+  revision.` (code `554768777`), `@=change`/`@N` report `no file(s) at that
+  changelist number.` (code `554768778`), `@=0` and dates report `no file(s)
+  as of that date.` (code `554768779`), and any pending `@=change` reports the
+  pending-changelist refusal (code `805378474`, exit 1), ahead of depot checks.
+  A missing valid-depot path keeps its selector warning when one is present
+  (`-A //depot/nope@=1` reports the changelist warning, `#2` the revision
+  warning, `@1,2` the above-those warning, dates/zero the date warning, and a
+  bare pending `@7` the changelist warning), while an unknown depot/client
+  still reports the must-refer error (code `838998116`, exit 1) and a plain
+  missing path reports the already-have-digests summary.
+- Selector edge rules: only components explicitly written as `@=N` (including
+  inside comma ranges such as `@7,@=7` and `@=7,7`) are pending/shelved
+  rejection candidates. Bare `@N` and bare ranges such as `@7`, `@1,7` and
+  `@7,7` are ordinary change bounds: `@7` and `@1,7` print the submitted rows
+  and `@7,7` reports `no such file(s).`, while a pending change does not turn
+  them into pending errors for regular, `-A`, `-U` or `-R` verification.
+  `@0` and `@=0` (and effective zero-change selectors such as `@0,0`, `@2,0`
+  and `@=0,2`) report `no file(s) as of that date.` (code `554768779`).
+  Multi-part numeric `@` selectors follow the reference: the first bare
+  component is the lower bound, later bare components cap the upper bound at
+  their minimum, and each `=N` component adds an exact-change bound intersected
+  with the others (`@=1,2` selects #1, `@=1,=2` selects nothing, `@1,2,3` and
+  `@1,3,2` select up to change 2, `@1,=2` selects change 2). Date-like
+  selectors parse numeric fields as signed 32-bit values like the reference
+  and normalise them in constant time (`@2026/13/01` normalises to
+  `2027/01/01`, `@2026/01/32` has no upper date, fields wrap in signed 32-bit
+  arithmetic, the converted local epoch is validated so negative epochs and
+  overflowing conversions are rejected while epoch zero is accepted, and a
+  day past 31 returns the no-upper-date result across time zones and pre-epoch
+  base dates). Reference-compatible bounds include hour or
+  minute values 1,000,000 and 1,000,000,000 (accepted), while
+  1,000,000,000,000 hour/minute fields and 32-bit-overflowing fields such as
+  2147483648 in hour/minute/second/day/year are rejected with
+  `Invalid changelist/client/label/date '@arg'.` (code `822351973`, exit 1) in
+  constant time rather than looping. This applies to verify, archive, shelf
+  lookup and the shared `files`/`print` handlers. `-U` validates unknown
+  depot/client references before its no-unloaded summary (`//bogus/file.txt`
+  and `//wsbogus/file.txt` report the must-refer error, code `838998116`,
+  exit 1; `//depot/nope` keeps the summary). Archive `@` ranges emit the
+  reference warning families: non-exact comma ranges with different bounds
+  report `no revision(s) above those at that changelist number.` (code
+  `554768773`), a leading bare `0,` range reports `no revision(s) after that
+  date.` (code `554768774`), equal first two bounds stay at-changelist
+  (`554768778`), and `@=...`/date/zero selectors keep the changelist/date
+  warnings. A shared `@=0` operand is no longer treated as a shelf selector
+  by `files`/`print`, so both report the date warning like the reference.
+- Options follow the reference grammar: `-m`/`-b`/`--compressed` distinguish a
+  missing value (`Option: -m needs argument.`) from an invalid one (`Option:
+  -m needs a non-negative integer argument.`), accept `+2`, leading whitespace
+  and attached `-m2` forms but reject trailing whitespace, negative values and
+  hex; `--only` distinguishes a missing value from an invalid one. Parsing
+  stops at the first operand, so later `-q`/`-m`/`--only` tokens are treated
+  as file operands; `--` is `Invalid option: --.`; unknown short clusters
+  report from the first unknown character (`-qa` -> `-a`, `-qab` -> `-ab`).
+  `-U`/`-S`/`-A` are mutually exclusive; `-S` rejects `-u`, `-z`, `-Z`, `-r`;
+  `-Z` rejects `-A`, `-S`, `-s`, `-X`, `-z`, `-u`, `-v`, `--only`; `-t` on a
+  commit server reports `Verify -t only allowed on replica servers.` (exit 1);
+  `-R` conflicts print its distinct reference usage line including the doubled
+  `] ]`, and `-R` with `-v`/`-q`/`-m`/`-s`/`-X`/`-b`/`--only`/`--compressed`
+  is accepted.
+- Usage errors print the reference usage line followed by
+  `Missing/wrong number of arguments.`, `Invalid option: -Q.`,
+  `Option: -m needs a non-negative integer argument.`,
+  `Option: --only needs argument.`, or the usage alone for conflicting flag
+  combinations, all on stderr with exit 1.
+
+Before: the handler took its first argument as a single depot path, so
+`-q` and every option were reported as missing paths (`//depot/-q - no such
+file(s).`, exit 1), `//...` was not expanded, only the head revision was
+reported, missing paths exited 1 instead of 0, and usage had no reference
+form.
+
+After: options are parsed with the reference grammar and conflict rules before
+operands; patterns and revision selections use the shared filespec matcher;
+all non-delete revisions are checked and reported with uppercase MD5 digests;
+quiet and error-only filters hide good rows while error rows, warnings and
+usage errors keep the reference stream and exit status. Error rows use the
+error code, format, computed/expected fields, tagged field order and exit
+status described above; missing or unreadable blobs and size-without-content
+bodies report `MISSING!`, readable mismatches report `BAD!`. Shelf verification
+supports path-only lookup, base-revision display, delete omission and selector
+refusals, and archive verification validates selectors before its summary.
+`verify` is classified read-only so the handler does not rewrite the state
+snapshot.
+
+Verify permission checks (follow-up)
+------------------------------------
+Reference probes with explicit protection tables observed:
+- `verify` requires administrator access somewhere: with only write access
+  anywhere it prints `You don't have permission for this operation.` on
+  stderr and exits 1.
+- Per file it requires list access and administrator rights on that path.
+  When list/read is denied on a shelved or depot file, `verify -S //...@=7`,
+  `verify -S @=7`, `verify //...` and `verify //depot/*` omit the denied rows
+  silently when other rows are visible; an explicit path prints
+  `path - protected namespace - access denied.` on stderr with exit 0
+  (`path` includes the `@=7` selector for shelf operands). A wildcard that
+  matches only list-denied files prints `pattern - no such file(s).`.
+  When list/read remains but administrator rights on the path are missing,
+  explicit or pattern-only matches print
+  `operand - no permission for operation on file(s).` on stderr with exit 0;
+  mixed results print the allowed rows only.
+- `verify -A` applies the same per-file permission gate before its summary:
+  allowed explicit operands and wildcards print
+  `operand - file(s) already have digests.`; list-denied explicit paths print
+  the protected-namespace refusal; administrator-denied explicit or
+  pattern-only matches print the no-permission refusal; list-denied wildcard
+  operands still print the already-have-digests summary, matching the
+  reference. `-A` with a pending or shelved `@=change` selector prints
+  `Can't use a pending changelist number for this command.` on stderr and
+  exits 1 before depot validation; submitted and other non-pending selectors
+  print the selector warnings described in the verify surface section.
+- A reference administrator with only the `=read` right denied on a file
+  still printed its digest; this server fails closed instead, treating a
+  denied read right as the no-permission refusal and never reading or
+  emitting the denied body or digest.
+- A visible global shelf is still checked per file for list, read and
+  administrator rights; a global shelf with a file the non-owner cannot read
+  remains hidden as a whole under the existing #744 shelf-visibility rule,
+  so no row or digest leaks. Owner shelves remain visible to the owner but
+  apply the same per-file checks, so revoking access after shelving hides
+  metadata and digests from the owner as well.
+
+Before: `verify_shelf_operand` emitted every selected shelf row/digest/type
+after only the owner/global shelf-wide visibility check; regular verify
+skipped unreadable files and reported a missing path, and `-A` returned its
+summary without per-file checks.
+
+After: regular verify, `-S` shelf verify and `-A` all use the same per-file
+list/read/administrator gate before reading content or computing a digest,
+with the reference warning wording and exit status for omitted, protected,
+permission-denied and pending-selector cases; the denied branches perform no
+content or digest read.
+
+Remaining verification depth outside this issue: `-Z` accepts the flag and
+prints the normal revision rows rather than the reference storage-table
+format (including when combined with `-U`, `-m` or `-b`); `-S` verifies a
+selected shelf's stored entries in the normal row shape; `-U` reports the
+no-unloaded summary; and `-A` applies the permission gate, selector
+validation and warnings but still reports the no-archive summary without a
+separate archive verification pass. `-R` parses and prints the normal rows but
+does not repair; `-v` and `-u` do not write digests (`-u` keeps its summary);
+`-s` does not compare stored sizes; and `--compressed`, `-b` and `-z` are
+accepted without changing output. Multi-part numeric `@` change selectors and
+date-like selectors within the signed 32-bit reference field parsing are
+covered; non-numeric multi-part label/client/date combinations and arbitrary
+malformed date text outside the numeric date/time shape keep the existing
+shared parser behaviour. A corrupt archive that the reference reports
+as `BAD! (open failed)` is represented here by storage rather than a gzip
+archive: an unreadable or missing blob reports `MISSING!`, and a readable
+body whose MD5 differs reports `BAD!` with the computed and expected fields, as
+the review finding requires. A denied `=read` right fails closed instead of
+emitting the reference digest, and a global shelf with any unreadable file
+stays hidden whole under the #744 rule. Undo of an addition that is already
+gone again remains the documented #172 residual. These depths were not needed
+by the parity case and are recorded here as residual boundaries.
+
+Every release tag remains a testing-only build not for production or
+important data.

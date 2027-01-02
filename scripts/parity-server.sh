@@ -459,11 +459,18 @@ capture_stdin() {
 #   YYYY/MM/DD or YYYY-MM-DD                      -> <DATE>
 #   HH:MM:SS(.fraction), including uptime         -> <TIME>
 #   fstat headTime/headModTime epoch seconds       -> <TIME>
+#   depotStats lastCalculated(epoch);#digest        -> <TIME>; <DIGEST>
+#   depotStats changes(...) epoch values           -> <TIME>
+#   configure show dataset.id=UUID                 -> <DATASETID>
 #   trailing +HHMM and zone                        -> <TZ>
 #
 # Deliberately NOT normalized: spec help/comment text (`reference software` vs
-# `ForceCraft` headers), default protection tables, internal p4d counters,
-# configure keys/values, error wording, counts, and exit status.
+# `ForceCraft` headers), default protection tables, internal counter names/counts,
+# other configure keys/values, error wording, counts, and exit status. Only the
+# per-database `dataset.id` random UUID, the volatile depotStats lastCalculated
+# timestamp and opaque digest suffix, and depotStats change epoch values (which
+# can cross a one-second boundary between the two server setups) are normalized
+# as environment-dependent values.
 
 # Escape a literal string for use in a sed ERE with '|' as the delimiter.
 sed_regex() {
@@ -546,6 +553,9 @@ normalize_stream() {
         -e 's|[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?|<TIME>|g' \
         -e 's|^(\.\.\. headTime )[0-9]+$|\1<TIME>|' \
         -e 's|^(\.\.\. headModTime )[0-9]+$|\1<TIME>|' \
+        -e 's|^(dataset\.id=)[0-9A-Fa-f-]+( \(configure\))$|\1<DATASETID>\2|' \
+        -e 's|(lastCalculated\()([0-9]+)(\);#)[^[:space:]]+|\1<TIME>\3<DIGEST>|' \
+        -e '/^depotStats =/ s|([0-9]+):[0-9]{9,}([A-Za-z]+)|\1:<TIME>\2|g' \
         -e 's#[+-][0-9]{4} [A-Z]+$#<TZ>#' \
         "$in" >"$out" || {
             echo "parity-server: normalization failed for $in" >&2

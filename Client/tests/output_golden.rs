@@ -102,23 +102,38 @@ fn run_case(
     format: Format,
     messages: Vec<Message>,
 ) -> (Vec<u8>, Vec<u8>, bool) {
-    run_case_range(func, args, format, messages, None)
+    run_case_range(func, args, format, false, messages, None)
 }
 
 fn run_case_range(
     func: &str,
     args: &[&str],
     format: Format,
+    tag: bool,
     messages: Vec<Message>,
     print_range: Option<PrintRange>,
 ) -> (Vec<u8>, Vec<u8>, bool) {
+    let output = OutputOptions {
+        format,
+        message_tags: false,
+        progress: false,
+        tag,
+        ..OutputOptions::default()
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let expected = func.to_string();
+    let (want_tag, want_spec) = output.greeting_fields();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let hello = decode(&mut stream).unwrap().unwrap();
         assert_eq!(hello.func(), Some("protocol"));
+        assert_eq!(hello.get(b"tag").is_some(), want_tag, "tag request");
+        assert_eq!(
+            hello.get(b"specstring").is_some(),
+            want_spec,
+            "specstring request"
+        );
         let mut greeting = Message::new();
         greeting.put("func", "protocol");
         send(&mut stream, &greeting);
@@ -160,13 +175,7 @@ fn run_case_range(
         err: Vec::new(),
     };
     let outcome = {
-        let session = Session::open(&cfg, &mut ui)
-            .unwrap()
-            .with_output(OutputOptions {
-                format,
-                message_tags: false,
-                progress: false,
-            });
+        let session = Session::open_with_output(&cfg, &mut ui, output).unwrap();
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         session.run(func, &args).unwrap()
     };
@@ -323,6 +332,7 @@ fn print_offset_and_size_window_each_body() {
         "user-print",
         &["--offset", "2", "--size", "4", "//depot/a.txt", "//depot/b.txt"],
         Format::Human,
+        false,
         vec![
             output(b"0123456789"),
             // An empty text chunk separates two print bodies and rolls the
@@ -401,25 +411,55 @@ fn tagged_output_matches_golden() {
         "user-files",
         &["//depot/..."],
         Format::Tagged,
-        vec![record(
-            "352327915",
-            "%depotFile%%depotRev% - %action% %change% (%type%)",
-            &[
-                ("depotFile", "//depot/a.txt"),
-                ("depotRev", "#1"),
-                ("action", "add"),
-                ("change", "change 1"),
-                ("type", "text"),
-            ],
-        )],
+        vec![fstat(&[
+            ("depotFile", "//depot/a.txt"),
+            ("rev", "1"),
+            ("change", "1"),
+            ("action", "add"),
+            ("type", "text"),
+            ("time", "1700000000"),
+            ("otherOpen", "1"),
+        ])],
     );
     assert!(!error);
     assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     assert_golden("files.ztag.txt", &out);
 }
 
+fn run_case_tagged(
+    func: &str,
+    args: &[&str],
+    format: Format,
+    messages: Vec<Message>,
+) -> (Vec<u8>, Vec<u8>, bool) {
+    run_case_range(func, args, format, true, messages, None)
+}
+
 #[test]
-fn error_records_match_golden_and_stay_on_stderr() {
+fn tagged_fields_are_sorted_json_without_markers() {
+    let (out, err, error) = run_case_tagged(
+        "user-files",
+        &["//depot/..."],
+        Format::Json,
+        vec![fstat(&[
+            ("depotFile", "//depot/a.txt"),
+            ("rev", "1"),
+            ("specFormatted", ""),
+            ("specdef", "ignored"),
+            ("func", "client-FstatInfo"),
+        ])],
+    );
+    assert!(!error);
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_jsonl(&out);
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "{\"depotFile\":\"//depot/a.txt\",\"rev\":\"1\"}\n"
+    );
+}
+
+#[test]
+fn error_records_match_golden_and_follow_stream_rules() {
     let (out, err, error) = run_case(
         "user-files",
         &["//depot/missing"],
@@ -427,9 +467,9 @@ fn error_records_match_golden_and_stay_on_stderr() {
         vec![record("805306368", "Access denied.", &[])],
     );
     assert!(error);
-    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-    assert_jsonl(&err);
-    assert_golden("error.mj.jsonl", &err);
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_jsonl(&out);
+    assert_golden("error.mj.jsonl", &out);
 
     let (out, err, error) = run_case(
         "user-files",
@@ -444,21 +484,20 @@ fn error_records_match_golden_and_stay_on_stderr() {
 
 #[test]
 fn marshalled_files_match_the_python_compatibility_golden() {
-    let (out, err, error) = run_case(
+    let (out, err, error) = run_case_range(
         "user-files",
         &["//depot/..."],
         Format::Marshalled,
-        vec![record(
-            "352327915",
-            "%depotFile%%depotRev% - %action% %change% (%type%)",
-            &[
-                ("depotFile", "//depot/a.txt"),
-                ("depotRev", "#1"),
-                ("action", "add"),
-                ("change", "change 1"),
-                ("type", "text"),
-            ],
-        )],
+        true,
+        vec![fstat(&[
+            ("depotFile", "//depot/a.txt"),
+            ("rev", "1"),
+            ("change", "1"),
+            ("action", "add"),
+            ("type", "text"),
+            ("time", "1700000000"),
+        ])],
+        None,
     );
     assert!(!error);
     assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));

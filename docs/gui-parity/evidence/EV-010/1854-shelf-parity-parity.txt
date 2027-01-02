@@ -1,0 +1,78 @@
+Parity harness summary for issue #744
+Date: 2027-01-01
+Reference server 2026.2, build 3151160, with its matching client binary.
+
+Command shape: scripts/parity-server.sh --keep --timeout 20 with P4D_BIN and
+P4BIN supplied from the reference binaries.
+
+Before this work:
+  328 passed, 0 failed, 27 known differences, 355 total
+  All 22 shelf cases existed; nine shelf labels were known differences and
+  every other shelf comparison already matched.
+
+After this work:
+  337 passed, 0 failed, 18 known differences, 355 total
+  Exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.gfN0ud
+  All 22 shelf cases pass, including the nine formerly known labels.
+
+Review follow-up parity rerun on the pre-merge branch:
+  337 passed, 0 failed, 18 known differences, 355 total
+  Exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.guzYl4
+  The shelf path/view/mixed/permission/describe/delete fixes did not change
+  the parity totals or the known list.
+
+Merged with master (#742/#750) rerun:
+  340 passed, 0 failed, 15 known differences, 355 total
+  Exit status 0; kept sandbox /tmp/forcecraft-parity-server.FMfSKV
+  Master had already removed the three move labels via #742 (#744 branch
+  inherited those removals), while this issue removed the nine shelf labels,
+  leaving 15 active labels.
+
+Final review-fix parity rerun:
+  340 passed, 0 failed, 15 known differences, 355 total
+  Exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.FZrOss
+  The view/permission/release follow-up left the parity totals and active
+  label list unchanged.
+
+Known-list lines removed from scripts/parity-server.known (9 shelf labels):
+  shelf: shelve again
+  shelf: describe -S
+  shelf: files
+  shelf: print
+  shelf: submit refused
+  shelf: change -d refused
+  shelf: unshelve
+  shelf: delete all
+  shelf: delete none
+
+The shelf comment block was removed with those lines. After merging master
+the combined known list has 15 active labels: delete: files -e;
+delete: edit old; disk: revert; merge: outdated submit; merge: sync;
+change: opened -c; change: reopen; change: retype; change: describe pending;
+change: submit again; change: files; change: delete twice; change: submit
+empty; end: changes; end: verify. The submitted-change selector case
+`files: only that change` remains passing.
+
+Orchestrator integration note:
+
+A repeat parity run at a one-second boundary failed only `counters`: the
+depotStats changes(...) clause embeds epoch-second change timestamps, and the
+two sequential server setups can land in adjacent seconds. scripts/parity-server.sh
+now normalizes epoch values in the depotStats changes(...) clause to <TIME>
+while preserving change counts and flag suffixes. That normalization belongs to
+the orchestrator integration note; the shelf follow-up did not add another
+normalization rule. After that change the independent rerun reported:
+
+  337 passed, 0 failed, 18 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.nk6pvr
+
+After merging current master the same normalization was present and the
+independent run reported 340 passed, 0 failed, 15 known differences, 355 total
+(exit 0; kept sandbox /tmp/forcecraft-parity-server.FMfSKV). The full server
+suite on the merged branch reported 961 passed, 0 failed, 1 ignored
+(260 library, 673 binary, 23 replication_forward, 5 server_cli). After the
+final review fixes it reported 963 passed, 0 failed, 1 ignored (260 library,
+675 binary, 23 replication_forward, 5 server_cli).

@@ -1,0 +1,81 @@
+Revision specifier and query parity run (issue #748)
+Date: 2027-01-01; review follow-up verified 2027-01-02
+
+Command:
+  P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  scripts/parity-server.sh --keep --timeout 20
+
+Final result (review follow-up rerun 2027-01-02):
+  parity-server: 355 passed, 0 failed, 0 known differences, 355 total
+  exit status 0
+  scripts/parity-server.known remains empty; no known labels were added.
+
+History:
+- First run after the implementation: 354 passed, 1 failed, 0 known of 355;
+  the failing case was `streams` on a fresh server with no streams.  The new
+  streams option parser returned no rows silently when no filter/pattern was
+  present, while the reference prints "No such stream." for a plain list.
+- Fixed the empty-streams plain-list message; final run above restored
+  355/0/0.
+- scripts/parity-server.known is unchanged and has no active labels.
+- All existing passing wildcard, shelf, undo, verify, status, timezone and
+  protections cases remain green.
+
+Additional differential probes (not part of the parity matrix):
+- 398 reference/working command comparisons across files (with/without -a),
+  print, fstat, sizes, filelog, annotate, grep, changes, sync -n, verify -q,
+  diff2, undo -n, cwd-relative operands and refusal commands matched after
+  fixes.  The remaining 31 differences were fixture-state differences
+  (reference fixture held extra copyb/stream changes) or usage prose kept
+  intentionally original ForceCraft wording; copied vendor usage lines are
+  not a compatibility target.  The streams/copy/merge usage lines were
+  restored to independent ForceCraft option summaries after the second
+  review follow-up, while option tokens, codes and primary error sentences
+  follow the reference.
+- Live reference-client checks on the working server reproduced encoded depot
+  names (%40 %23 %25 %2A), decoded workspace paths, refusal without -f,
+  edit/revert/print/sync of encoded names, changes --stream/--nostream,
+  streams -F/-T/-u and merge/copy -S direction/blocker/missing-argument
+  messages.
+- Review follow-up reference probes used to pin the fixes: verify -q -A
+  warning matrix (#/@ comparisons, equal/mixed ranges, zero/date/now);
+  streams ! terms/groups, -m bad values, --viewmatch missing arg, -U and
+  filtered empty lists, Update/Access timestamps; pick embedded marks; diff2
+  missing-side and both-none reasons/empty operand; adjacent wildcard
+  refusals across all listed commands and dirs arg; copy/merge -S root,
+  target-view/client-view/branch-view diagnostics, empty-stream and target
+  revision limits; foreign status/reconcile wildcard warning and -f add;
+  special-character workspace-root add; legacy raw %XX/@ local mapping and
+  collision refusal.  The full server suite (1069 passed, 1 ignored) and the
+  parity rerun above are green after these fixes.
+- Second review follow-up reference probes (2027-01-02): files #=none plain
+  and -a, #=none,2, #=head,2, #=0,2, #=head, #=have, #=head,3, #=head,4,
+  #=1,2, #=2,3, #=2,1, #=2,#=3, #2,#=head, #0,2, #none,2, #2,1, #2,#none,
+  #<1,2 and #<=1,2 selected revisions and warnings; verify -q -A
+  #<1,2/#<=1,2/#=head/#=have and missing-path selector warnings; -ztag diff2
+  one-sided <none> fields status right only/left only, depotFile2/rev2/type2
+  and depotFile/rev/type; status and reconcile -n explicit special-name
+  warnings with an unrelated special file and plain unmatched output;
+  reference stream-client -P behavior recorded as residual while ForceCraft
+  keeps its usage-only error.  The streams/copy/merge usage text was rewritten
+  as original clean-room wording; ./scripts/check-original-prose.sh and
+  manual token checks pass.  Full server suite after follow-up 2: 1073
+  passed, 0 failed, 1 ignored; parity rerun below remains 355/0/0.
+- Third review follow-up reference probes (bounded head/have): files
+  #=head,4 and #=have,4 select head/have #3; //depot/dir/a.txt#=have,2 selects
+  #1 when have is #1; #=head,2/#=have,2 and #=head,0/#=head,none report
+  554768788 below; no-have #=have,4 reports 554768760 not on client; -a
+  gives the same single exact selection.  sync -n #=head,4/#=have,4 and
+  dir/a #=have,2 report file(s) up-to-date; sync -n #=head,2/#=have,2 below;
+  #=none,2/#=0,2/#=2,#=3 no file(s) at that revision; all leave have state
+  unchanged (no DeleteFile/OpenFile step).  undo -n #=head,4/#=have,4
+  preview opened for integrate #3; #=head,2/#=have,2 below warning and no
+  opening.  fstat/sizes/filelog/annotate/grep/changes/verify selected #3
+  for bounded head/have and excluded it for unmatched bounded/comma forms
+  (changes silent for misses).  Corrected the prior #=head,4 probe note:
+  it selects head #3, not 554768782.  Bounded forms now compare N with each
+  file's actual head/have revision and every comma/#= form is ranged so
+  sync/undo cannot convert no matching revision into deletion.  Full server
+  suite after this follow-up: 1075 passed, 0 failed, 1 ignored; parity rerun
+  remains 355/0/0.

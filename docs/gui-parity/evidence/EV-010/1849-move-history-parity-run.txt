@@ -1,0 +1,62 @@
+EV-010 1849 — Move history server parity run (issue #742, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #742
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from this branch;
+              fresh temporary roots, homes, tickets, workspaces and loopback
+              ports.
+
+Result
+------
+After merging master (including #740) and removing the three now-matching
+known-list entries, the harness reported:
+
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0; kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-742-work/forcecraft-parity-server.GJmA2S
+
+The 24 remaining known differences are the prior 27 minus the three move cases.
+No previously passing case regressed. EV-010 1838 is the 325 matched / 30 known
+baseline; issue #740 closed three 2026.2 surface-field cases (EV-010 1843:
+328 matched / 27 known), and #742 closes the three move cases, leaving
+30 - 3 - 3 = 24 known differences.
+
+Known-list lines removed by the orchestrator
+-------------------------------------------
+  move: fstat
+  move: revert
+  move: filelog
+
+Per-command changes (before -> after)
+-------------------------------------
+move: fstat
+  Before: the two move rows were missing movedFile on both names and haveRev on
+          the move/add name.
+  After:  both rows match the reference field names, values and order
+          (movedFile on move/delete and move/add; movedRev and haveRev on
+          move/add).
+
+move: revert
+  Before: the lines were
+            //depot/wm/b3.txt#none - was move/add, deleted
+            //depot/wm/b.txt#1 - was move/delete, reverted
+  After:  the move/delete line comes first:
+            //depot/wm/b.txt#1 - was move/delete, reverted
+            //depot/wm/b3.txt#none - was move/add, deleted
+
+move: filelog
+  Before: only the new name's section and the moved from line were printed.
+  After:  the old name's section and the moved into line follow:
+            //depot/wm/b2.txt
+            ... #1 change 8 move/add on <DATE> by ... (text) 'move b'
+            ... ... moved from //depot/wm/b.txt#1
+            //depot/wm/b.txt
+            ... #1 change 7 add on <DATE> by ... (text) 'seed wm'
+            ... ... moved into //depot/wm/b2.txt#1
+
+Baseline cross-reference: EV-010 1838 records 325 matched / 30 known before
+#740 and #742. EV-010 1843 records #740's 328 matched / 27 known result.
+This run records #742's 331 matched / 24 known result. Every release tag
+remains a testing-only build not for production or important data.

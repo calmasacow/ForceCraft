@@ -1,0 +1,90 @@
+EV-010 1865 — Deleted-file and merge/sync tests and checks (issue #746, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #746
+Type:         tests
+
+Focused tests added (Server/src/main.rs, stream_creation_tests)
+--------------------------------------------------------------
+- files_exclude_deleted_reports_no_such_file: exercises both the server's own
+  files path and another client's path for a deleted head, a live `#1`
+  revision, a deleted `#2` revision, missing `#99` and date marks (preserving
+  their mark-specific wording), and the ordinary deleted-head listing.
+- edit_of_a_deleted_file_warns_with_deleted_wording: an edit opened at the
+  held revision under a deletion head emits the deleted-file warning and no
+  must-sync/resolve warning.
+- edit_of_a_moved_file_warns_with_moved_wording: an edit opened at the held
+  revision under a `move/delete` head emits the moved-file warning and no
+  must-sync/resolve warning.
+- own_client_files_excludes_deleted_before_limit_and_handles_mixed_operands:
+  checks own-client `files -e -m 1`, `-e -m 2`, `-e -m 0`, `-m 0` (unlimited),
+  deleted-only `-e -m 0`, and mixed deleted/live operands.
+- outdated_submit_uses_out_of_date_wording_and_sync_skips_duplicate: checks
+  the two out-of-date stdout lines, the out-of-date error and submit-failed
+  line, absence of the merge-pending line when none is pending, the old
+  workspace revision, the pending change and resolve record, a repeated
+  `submit -c N` before sync reporting only the pending merge, opened's newer
+  work revision, the single opened-line sync with no repeated warning, the
+  follow-up up-to-date sync, and the ordinary open-behind-head sync that still
+  warns.
+- outdated_submit_lists_pending_merges_with_out_of_date_files: checks pending
+  merge lines first, then out-of-date lines, then the out-of-date error before
+  the merge-pending error.
+- failed_submit_locks_opens_and_revert_reports_unlocked: a client-aborted
+  submit leaves the opened files locked and revert prints `was edit, unlocked
+  and reverted` for both files and clears the open records.
+
+Existing tests updated
+----------------------
+- a_submit_never_undoes_a_newer_revision now expects the workspace revision to
+  stay at the held revision when an outdated submit is refused, matching the
+  reference probe in EV-010 1864 instead of the previous head advance.
+- listing_ordering_access_and_exclude_deleted_are_unchanged now expects
+  deleted rows to be excluded before `-m` truncation, matching the reference
+  probe in EV-010 1864.
+
+Targeted run
+------------
+Command:
+  cargo test --locked -p forcecraft -- --test-threads=4 \
+    files_exclude_deleted_reports_no_such_file \
+    edit_of_a_deleted_file_warns_with_deleted_wording \
+    edit_of_a_moved_file_warns_with_moved_wording \
+    own_client_files_excludes_deleted_before_limit_and_handles_mixed_operands \
+    outdated_submit_uses_out_of_date_wording_and_sync_skips_duplicate \
+    outdated_submit_lists_pending_merges_with_out_of_date_files \
+    failed_submit_locks_opens_and_revert_reports_unlocked \
+    a_submit_never_undoes_a_newer_revision \
+    opened_shows_the_held_revision_and_what_to_resolve \
+    listing_ordering_access_and_exclude_deleted_are_unchanged
+Result: 10 passed, 0 failed, 0 ignored (713 filtered out of the server binary).
+
+Full server suite after merging current master (#743/#747)
+----------------------------------------------------------
+Command:
+  cargo test --locked -p forcecraft -- --test-threads=4
+Result:
+  lib: 265 passed, 0 failed, 0 ignored
+  server binary: 722 passed, 0 failed, 1 ignored
+  tests/replication_forward.rs: 23 passed, 0 failed, 0 ignored
+  tests/server_cli.rs: 5 passed, 0 failed, 0 ignored
+  total: 1015 passed, 0 failed, 1 ignored
+
+Release build
+-------------
+Command:
+  cargo build --locked --release -p forcecraft
+Result: exit 0.
+
+Other checks
+------------
+- ./scripts/check-original-prose.sh: original-prose: ok
+- ./scripts/check-evidence-index.sh: ok, 1866 numbered files, contiguous
+  1..1866, all indexed (after adding this issue's three artifacts).
+- git diff --check: no output (passes).
+- Server/PARITY.md history references the 331/24 #742 result in EV-010 1849
+  (the 1851 summary is no longer listed as a parity run).
+- scripts/parity-server.sh --keep --timeout 20: see EV-010 1866.
+
+Every release tag remains a testing-only build not for production or
+important data.

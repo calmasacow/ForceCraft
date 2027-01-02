@@ -6,6 +6,10 @@
 use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::charset::{Charset, CharsetError, Encoder};
+use datetime::{
+    fmt_date, fmt_date_time, fmt_date_time_utc, fmt_date_utc, local_now, spec_time,
+    timezone_suffix, tz_offset_at, tz_offset_now,
+};
 use forcecraft::dvcs_transfer;
 use forcecraft::linediff;
 use forcecraft::merge::{merge, regions, MergeStats, RegionKind};
@@ -39,6 +43,7 @@ mod hosted_review;
 mod clients;
 mod annotate;
 mod changes;
+mod datetime;
 mod grep;
 mod integrate;
 mod jobs;
@@ -46,8 +51,10 @@ mod labels;
 mod lockstat;
 mod metadata;
 mod mfa;
+mod depot_names;
 mod pick;
 mod protects;
+mod revision;
 mod spec_help;
 mod store;
 mod sync;
@@ -1072,10 +1079,12 @@ struct ShelvedSpec {
 /// Interpret a submitted stream specification. The field names and order stay
 /// compatible; the sentences around them are ForceCraft's own.
 fn stream_record_from_spec(spec: &str, user: &str, client: &str) -> StreamRecord {
+    let now = unix_now();
     StreamRecord {
         name: spec_field(spec, "Stream").unwrap_or_default(),
         owner: spec_field(spec, "Owner").unwrap_or_else(|| user.to_string()),
-        time: unix_now(),
+        time: now,
+        access: now,
         description: spec_field(spec, "Description").unwrap_or_default(),
         kind: spec_field(spec, "Type").unwrap_or_else(|| "development".to_string()),
         parent: spec_field(spec, "Parent").unwrap_or_else(|| "none".to_string()),
@@ -1394,11 +1403,17 @@ struct ViewCtx {
     root: String,
     rules: Vec<ViewRule>,
     excludes: Vec<String>,
+    /// Depot paths created by escaping local names, whose workspace spelling
+    /// decodes the four percent escapes. Legacy raw paths stay untouched.
+    escaped_paths: HashSet<String>,
 }
 
 thread_local! {
     static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
     static CLIENT_HOST: RefCell<String> = RefCell::new(String::new());
+    /// Original typed listing operands paired with the depot paths rewritten
+    /// for matching, so warnings still name the operand as typed.
+    static TYPED_LISTING_OPERANDS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// Whether this connection is another program than ours.
     static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Commit channel for a durable flush before `release`.
@@ -2658,11 +2673,12 @@ impl ViewCtx {
         map_pattern(&rule.depot, &rule.client, depot)
     }
 
-    fn depot_to_local(&self, depot: &str) -> Option<String> {
+    fn depot_to_local_with(&self, depot: &str, decode: bool) -> Option<String> {
         let rule = self.matching_rule(depot)?;
         let cp = map_pattern(&rule.depot, &rule.client, depot)?;
         let prefix = format!("//{}/", self.client);
         if let Some(rest) = cp.strip_prefix(&prefix) {
+            let rest = if decode { depot_names::decode(rest) } else { rest.to_string() };
             return Some(format!("{}/{}", self.root, rest));
         }
         if cp == format!("//{}", self.client) {
@@ -2670,17 +2686,48 @@ impl ViewCtx {
         }
         None
     }
+
+    fn depot_to_local(&self, depot: &str) -> Option<String> {
+        self.depot_to_local_with(depot, self.escaped_paths.contains(depot))
+    }
+
+    /// The workspace spelling this depot path would have if it were escaped.
+    fn depot_to_local_escaped(&self, depot: &str) -> Option<String> {
+        self.depot_to_local_with(depot, true)
+    }
+}
+
+fn depot_is_escaped(depot: &str) -> bool {
+    VIEW_CTX.with(|view| view.borrow().escaped_paths.contains(depot))
+}
+
+fn decoded_rel(depot: &str, rel: &str) -> String {
+    if depot_is_escaped(depot) {
+        depot_names::decode(rel)
+    } else {
+        rel.to_string()
+    }
 }
 
 /// Rebuild the per-connection view context from the client and stream specs.
 fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
     if client.is_empty() {
-        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let escaped_paths = state.read_ok().escaped_paths.clone();
+        VIEW_CTX.with(|v| {
+            *v.borrow_mut() = ViewCtx {
+                escaped_paths,
+                ..Default::default()
+            }
+        });
         return;
     }
-    let (spec, streams) = {
+    let (spec, streams, escaped_paths) = {
         let st = state.read_ok();
-        (stored_get(&st.clients, client).cloned(), st.streams.clone())
+        (
+            stored_get(&st.clients, client).cloned(),
+            st.streams.clone(),
+            st.escaped_paths.clone(),
+        )
     };
     let root = spec
         .as_ref()
@@ -2727,6 +2774,7 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
             root,
             rules,
             excludes,
+            escaped_paths,
         }
     });
 }
@@ -2822,6 +2870,8 @@ struct StreamRecord {
     owner: String,
     #[serde(default)]
     time: i64,
+    #[serde(default)]
+    access: i64,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -3389,6 +3439,10 @@ struct State {
     clients: DirtyMap<String, String>,
     #[serde(default)]
     files: DirtyMap<String, FileRecord>,
+    /// Depot paths whose local names were escaped by this server. Absent in
+    /// older snapshots so their raw percent-looking names stay raw.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    escaped_paths: HashSet<String>,
     /// False when the flag-on load deferred the file/revision map to the store.
     /// A fallback query materializes it from `metadata.db` exactly once. Never
     /// serialized, so snapshots and the meta row keep their existing shape.
@@ -3402,6 +3456,8 @@ struct State {
     have: DirtyMap<String, String>, // have_key(client, depot) -> local path
     #[serde(default)]
     have_rev: DirtyMap<String, u32>, // have_key(client, depot) -> synced revision
+    #[serde(default)]
+    have_time: DirtyMap<String, i64>, // have_key(client, depot) -> last sync time
     #[serde(default)]
     resolves: DirtyMap<String, ResolveRecord>, // have_key(client, depot) -> conflict
     #[serde(default)]
@@ -3436,9 +3492,15 @@ struct State {
     #[serde(default)]
     protects: String,
     #[serde(default)]
+    protects_time: i64,
+    #[serde(default)]
     protects_seeded: bool,
     #[serde(default)]
     config: DirtyMap<String, String>,
+    /// Identifier for this server database, stable across restarts and
+    /// reported by `configure show`.
+    #[serde(default)]
+    dataset_id: String,
     #[serde(default)]
     tickets: DirtyMap<String, String>,
     // Retained only for on-disk state compatibility. Authentication derives the
@@ -4780,6 +4842,22 @@ fn hex_bytes(data: &[u8]) -> String {
 
 fn random_hex(len: usize) -> Result<String, RandomError> {
     Ok(hex_bytes(&random_bytes(len)?))
+}
+
+/// A random identifier for this server database, in the reference layout.
+fn new_dataset_id() -> Result<String, RandomError> {
+    let mut bytes = random_bytes(16)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = hex_bytes(&bytes).to_ascii_uppercase();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
 }
 
 const PASSWORD_ITERATIONS: u32 = 120_000;
@@ -6152,7 +6230,7 @@ fn next_journal_path(journal: &Path, prefix: Option<&str>) -> PathBuf {
 }
 
 fn write_checkpoint_and_rotate(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
-    let state = Arc::new(RwLock::new(load_state(&config.root)));
+    let state = Arc::new(RwLock::new(load_state(&config.root)?));
     save_state_to(&config.root, "state.json", &state)?;
     let destination = next_checkpoint_path(&config.root, cli.prefix.as_deref());
     metadata::checkpoint(&config.root, &destination)?;
@@ -6185,7 +6263,7 @@ fn dump_checkpoint(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<
             "-jd needs a checkpoint file",
         ));
     };
-    let state = Arc::new(RwLock::new(load_state(&config.root)));
+    let state = Arc::new(RwLock::new(load_state(&config.root)?));
     save_state_to(&config.root, "state.json", &state)?;
     let destination = PathBuf::from(file);
     metadata::checkpoint(&config.root, &destination)?;
@@ -6214,7 +6292,7 @@ fn write_checkpoint_manifests(
 }
 
 fn rotate_journal_only(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
-    let state = Arc::new(RwLock::new(load_state(&config.root)));
+    let state = Arc::new(RwLock::new(load_state(&config.root)?));
     rotate_journal(
         cli,
         config,
@@ -6464,7 +6542,7 @@ fn run_inetd_server(config: &ResolvedConfig) -> std::io::Result<()> {
     let root = config.root.clone();
     set_blob_root(&root);
     clean_stale_spools(&root);
-    let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+    let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)?));
     apply_case_mode(config, &root, &state);
     {
         let st = state.read_ok();
@@ -6753,7 +6831,7 @@ fn run_server() -> std::io::Result<()> {
     }
 
     // Shared state, loaded from disk if a previous run left one.
-    let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+    let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)?));
     if let Some(mode) = explicit_case_mode_from_env() {
         apply_case_mode_value(mode, &root, &state);
     }
@@ -7107,15 +7185,17 @@ fn default_state() -> State {
     counters.insert("maxCommitChange".to_string(), "0".to_string());
     // Server-internal counters exposed by the reference server.
     counters.insert("graphDepotRefcountState".to_string(), "0".to_string());
-    counters.insert("upgrade".to_string(), "58".to_string());
+    counters.insert("upgrade".to_string(), "61".to_string());
     State {
         clients: DirtyMap::new(),
         files: DirtyMap::new(),
+        escaped_paths: HashSet::new(),
         files_loaded: true,
         changes: DirtyMap::new(),
         opened: DirtyMap::new(),
         have: DirtyMap::new(),
         have_rev: DirtyMap::new(),
+        have_time: DirtyMap::new(),
         resolves: DirtyMap::new(),
         credits: DirtyMap::new(),
         users: DirtyMap::new(),
@@ -7131,8 +7211,10 @@ fn default_state() -> State {
         user_specs: DirtyMap::new(),
         groups: DirtyMap::new(),
         protects: String::new(),
+        protects_time: 0,
         protects_seeded: false,
         config: DirtyMap::new(),
+        dataset_id: String::new(),
         tickets: DirtyMap::new(),
         ticket_checks: DirtyMap::new(),
         ticket_expiry: DirtyMap::new(),
@@ -7250,15 +7332,13 @@ fn confirm_synced(
         let hk = have_key(client, &depot);
         let mut st = state.write_ok();
         if rev == 0 {
-            st.have.remove(&hk);
-            st.have_rev.remove(&hk);
+            forget_have(&mut st, &hk);
             return;
         }
         if let Some(old) = over {
             sync::forget_at(&mut st, client, &old, &local);
         }
-        st.have.insert(hk.clone(), local);
-        st.have_rev.insert(hk, rev);
+        remember_have(&mut st, hk, local, rev);
     }
 }
 
@@ -8798,6 +8878,7 @@ fn mark_metadata_dirty(state: &mut State) {
     state.opened.mark_all_dirty();
     state.have.mark_all_dirty();
     state.have_rev.mark_all_dirty();
+    state.have_time.mark_all_dirty();
     state.resolves.mark_all_dirty();
     state.credits.mark_all_dirty();
     state.clients.mark_all_dirty();
@@ -8866,12 +8947,19 @@ fn mark_replicated_removals(previous: &State, incoming: &mut State) {
         if !incoming.have.contains_key(key) {
             incoming.have.drop_missing(key.clone());
             incoming.have_rev.drop_missing(key.clone());
+            incoming.have_time.drop_missing(key.clone());
         }
     }
     for key in previous.have_rev.keys() {
         if !incoming.have_rev.contains_key(key) {
             incoming.have.drop_missing(key.clone());
             incoming.have_rev.drop_missing(key.clone());
+            incoming.have_time.drop_missing(key.clone());
+        }
+    }
+    for key in previous.have_time.keys() {
+        if incoming.have.contains_key(key) && !incoming.have_time.contains_key(key) {
+            incoming.have_time.insert(key.clone(), 0);
         }
     }
     drop_absent_map!(resolves);
@@ -9094,6 +9182,9 @@ fn install_replicated_state(
     // A flag-on load may have deferred the old file map. Materialize it so the
     // removal comparison can see every row the incoming snapshot replaces.
     ensure_snapshot_files(state, root);
+    if incoming.dataset_id.is_empty() {
+        incoming.dataset_id = new_dataset_id()?;
+    }
     mark_metadata_dirty(&mut incoming);
     hydrate_blobs(root, &mut incoming);
     let archive_snapshot = {
@@ -9227,7 +9318,31 @@ fn normalize_legacy_opens(st: &mut State) -> usize {
     fixed + dropped.len()
 }
 
-fn load_state(root: &str) -> State {
+fn load_state(root: &str) -> std::io::Result<State> {
+    let mut state = load_state_inner(root);
+    let stored = metadata::load_dataset_id(root)?;
+    if let Some(id) = stored.as_ref().filter(|id| !id.is_empty()) {
+        state.dataset_id = id.clone();
+    } else if state.dataset_id.is_empty() {
+        state.dataset_id = new_dataset_id()?;
+    }
+    if stored.as_deref() != Some(state.dataset_id.as_str()) {
+        // Keep the identifier with the other local metadata so a fresh root
+        // that only served reads still returns the same value after restart.
+        metadata::store_dataset_id(root, &state.dataset_id)?;
+    }
+    if state
+        .counters
+        .get("upgrade")
+        .map(|value| value == "58")
+        .unwrap_or(true)
+    {
+        state.counters.insert("upgrade".to_string(), "61".to_string());
+    }
+    Ok(state)
+}
+
+fn load_state_inner(root: &str) -> State {
     let metadata_present = metadata::exists(root);
     // An existing SQLite store is authoritative. Falling back to a stale JSON
     // snapshot after a transient read failure can roll back authenticated
@@ -10166,10 +10281,12 @@ fn resolve_stream_parent_name(
 }
 
 fn new_mainline_record(depot: &str, depth: usize, user: &str) -> StreamRecord {
+    let now = unix_now();
     StreamRecord {
         name: default_mainline_name(depot, depth),
         owner: user.to_string(),
-        time: unix_now(),
+        time: now,
+        access: now,
         description: format!("Created by {user}."),
         kind: "mainline".to_string(),
         parent: "none".to_string(),
@@ -10192,11 +10309,12 @@ fn spec_list_block(raw: &str) -> String {
 
 /// Render a stream record in the same spec shape used by `p4 stream -o`.
 fn stream_spec_text(stream: &StreamRecord) -> String {
+    let access = if stream.access > 0 { stream.access } else { stream.time };
     format!(
         "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
         stream.name,
         fmt_date_time(stream.time),
-        fmt_date_time(stream.time),
+        fmt_date_time(access),
         stream.owner,
         stream.name.rsplit('/').next().unwrap_or(""),
         if stream.parent.is_empty() {
@@ -10478,6 +10596,292 @@ fn send_archived_labels(
         )?;
     }
     Ok(())
+}
+
+const STREAM_FIELDS: &[&str] = &[
+    "Stream",
+    "Update",
+    "Access",
+    "Owner",
+    "Name",
+    "Parent",
+    "Type",
+    "desc",
+    "Options",
+    "firmerThanParent",
+    "changeFlowsToParent",
+    "changeFlowsFromParent",
+    "baseParent",
+    "ParentView",
+];
+
+fn stream_fields(s: &StreamRecord) -> Vec<(&'static str, String)> {
+    let title = if s.name.contains('/') {
+        s.name.rsplit('/').next().unwrap_or("").to_string()
+    } else {
+        s.description.clone()
+    };
+    let parent = if s.parent.is_empty() { "none".to_string() } else { s.parent.clone() };
+    let kind = if s.kind.is_empty() { "mainline".to_string() } else { s.kind.clone() };
+    let desc = if s.description.is_empty() {
+        String::new()
+    } else if s.description.ends_with('\n') {
+        s.description.clone()
+    } else {
+        format!("{}\n", s.description)
+    };
+    let firmer = match kind.as_str() {
+        "mainline" => "n/a",
+        "release" | "sparserel" => "true",
+        _ => "false",
+    };
+    let options = s.options.split_whitespace().collect::<Vec<_>>();
+    let flows_to = options.contains(&"toparent");
+    let flows_from = options.contains(&"fromparent");
+    let mut values = HashMap::new();
+    values.insert("Stream", s.name.clone());
+    values.insert("Update", s.time.to_string());
+    values.insert(
+        "Access",
+        if s.access > 0 { s.access } else { s.time }.to_string(),
+    );
+    values.insert("Owner", s.owner.clone());
+    values.insert("Name", title);
+    values.insert("Parent", parent.clone());
+    values.insert("Type", kind);
+    values.insert("desc", desc);
+    values.insert("Options", s.options.clone());
+    values.insert("firmerThanParent", firmer.to_string());
+    values.insert("changeFlowsToParent", flows_to.to_string());
+    values.insert("changeFlowsFromParent", flows_from.to_string());
+    values.insert("baseParent", if parent == "none" { "none".to_string() } else { parent });
+    values.insert(
+        "ParentView",
+        if s.parent_view.is_empty() { "inherit".to_string() } else { s.parent_view.clone() },
+    );
+    STREAM_FIELDS
+        .iter()
+        .map(|name| (*name, values.remove(name).unwrap_or_default()))
+        .collect()
+}
+
+enum StreamFilter {
+    Never,
+    Field(String),
+    Eq(String, String),
+    And(Vec<StreamFilter>),
+    Or(Vec<StreamFilter>),
+}
+
+const MAX_STREAM_FILTER_DEPTH: usize = 64;
+
+struct StreamFilterParser<'a> {
+    text: &'a str,
+    at: usize,
+    depth: usize,
+    negated_group: bool,
+}
+
+impl<'a> StreamFilterParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(ch) = self.peek() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            self.at += ch.len_utf8();
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.text[self.at..].chars().next()
+    }
+
+    fn parse(&mut self) -> Result<StreamFilter, &'a str> {
+        self.skip_space();
+        let filter = self.parse_or()?;
+        self.skip_space();
+        if self.at < self.text.len() {
+            return Err(self.rest());
+        }
+        if self.negated_group {
+            return Ok(StreamFilter::Never);
+        }
+        Ok(filter)
+    }
+
+    fn parse_or(&mut self) -> Result<StreamFilter, &'a str> {
+        let mut parts = vec![self.parse_and()?];
+        loop {
+            self.skip_space();
+            if self.peek() == Some('|') {
+                self.at += 1;
+                parts.push(self.parse_and()?);
+            } else {
+                break;
+            }
+        }
+        Ok(if parts.len() == 1 { parts.pop().unwrap() } else { StreamFilter::Or(parts) })
+    }
+
+    fn parse_and(&mut self) -> Result<StreamFilter, &'a str> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip_space();
+            match self.peek() {
+                None | Some('|') | Some(')') => break,
+                Some('&') => {
+                    self.at += 1;
+                    continue;
+                }
+                _ => parts.push(self.parse_unary()?),
+            }
+        }
+        match parts.len() {
+            0 => Err(self.rest()),
+            1 => Ok(parts.pop().unwrap()),
+            _ => Ok(StreamFilter::And(parts)),
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<StreamFilter, &'a str> {
+        self.skip_space();
+        if self.depth >= MAX_STREAM_FILTER_DEPTH {
+            return Err("...");
+        }
+        match self.peek() {
+            Some('!') => {
+                self.at += 1;
+                self.skip_space();
+                if self.peek() == Some('(') {
+                    self.at += 1;
+                    self.depth += 1;
+                    let _ = self.parse_or()?;
+                    self.depth -= 1;
+                    self.skip_space();
+                    if self.peek() != Some(')') {
+                        return Err(self.rest());
+                    }
+                    self.at += 1;
+                    self.negated_group = true;
+                    Ok(StreamFilter::Never)
+                } else if matches!(self.peek(), None | Some(')') | Some('|') | Some('&')) {
+                    Ok(StreamFilter::Never)
+                } else {
+                    self.depth += 1;
+                    let _ = self.parse_unary()?;
+                    self.depth -= 1;
+                    Ok(StreamFilter::Never)
+                }
+            }
+            Some('(') => {
+                self.at += 1;
+                self.depth += 1;
+                let inner = self.parse_or()?;
+                self.depth -= 1;
+                self.skip_space();
+                if self.peek() != Some(')') {
+                    return Err(self.rest());
+                }
+                self.at += 1;
+                Ok(inner)
+            }
+            Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => {
+                let start = self.at;
+                while let Some(ch) = self.peek() {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '!' | '*' | '?') {
+                        self.at += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let name = self.text[start..self.at].to_string();
+                if self.peek() != Some('=') {
+                    return Ok(StreamFilter::Field(name));
+                }
+                self.at += 1;
+                let value_start = self.at;
+                while let Some(ch) = self.peek() {
+                    if ch.is_whitespace() || matches!(ch, '&' | '|' | ')') {
+                        break;
+                    }
+                    let allowed = ch.is_ascii_alphanumeric()
+                        || matches!(ch, '_' | '-' | '.' | '/' | ':' | '%' | '*' | '?' | '+' | '~' | '@' | ',')
+                        || ch.is_ascii_whitespace();
+                    if !allowed {
+                        return Err(&self.text[self.at..]);
+                    }
+                    self.at += ch.len_utf8();
+                }
+                if value_start == self.at {
+                    return Err(&self.text[value_start..]);
+                }
+                Ok(StreamFilter::Eq(name, self.text[value_start..self.at].to_string()))
+            }
+            _ => Err(self.rest()),
+        }
+    }
+}
+
+fn stream_glob(pattern: &str, value: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let value = value.as_bytes();
+    let (mut p, mut v) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while v < value.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            p += 1;
+            mark = v;
+        } else if p < pattern.len() && pattern[p] == value[v] {
+            p += 1;
+            v += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            mark += 1;
+            v = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn stream_filter_matches(filter: &StreamFilter, fields: &[(&'static str, String)]) -> bool {
+    let value = |name: &str| {
+        fields
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value.as_str())
+    };
+    match filter {
+        StreamFilter::Never => false,
+        StreamFilter::Field(name) => value(name).is_some_and(|text| !text.is_empty()),
+        StreamFilter::Eq(name, pattern) => value(name).is_some_and(|text| stream_glob(pattern, text)),
+        StreamFilter::And(parts) => parts.iter().all(|part| stream_filter_matches(part, fields)),
+        StreamFilter::Or(parts) => parts.iter().any(|part| stream_filter_matches(part, fields)),
+    }
+}
+
+fn streams_usage() -> &'static str {
+    "Usage: %'streams [ -U ] [ -F filter ] [ -T fields ] [ -m max ] [ -a ] [ --viewmatch depotPath ] [ streamPath ... ]'%"
+}
+
+fn streams_option_error(stream: &mut impl Write, code: &str, text: &str, values: &[(&str, String)]) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("code0", code).put("fmt0", text);
+    m.put("code1", "805379459").put("fmt1", streams_usage());
+    for (name, value) in values {
+        m.put(*name, value.as_str());
+    }
+    m.put("func", "client-Message");
+    send(stream, &m)
 }
 
 /// Print archived streams using the `user-streams` row shape and an `unloaded`
@@ -15741,6 +16145,27 @@ fn user_reference(st: &State, user: &str) -> Option<String> {
     None
 }
 
+/// Whether `client` belongs to another user and this connection is not super.
+/// The protections commands do not operate on the workspace, so the reference
+/// lets them run with any client name.
+fn client_owner_conflict(
+    st: &State,
+    client: &str,
+    user: &str,
+    func: &str,
+) -> Option<(String, bool)> {
+    if client.is_empty()
+        || user.is_empty()
+        || matches!(func, "user-protects" | "user-protect")
+    {
+        return None;
+    }
+    stored_get(&st.clients, client)
+        .and_then(|spec| spec_field(spec, "Owner"))
+        .filter(|owner| !owner.is_empty() && owner != user)
+        .map(|owner| (owner.to_string(), is_super_user(st, user)))
+}
+
 /// Periodic admission summary interval. `0` disables the line; the default
 /// keeps a low-volume heartbeat without a protocol command.
 fn parse_admission_stats_secs(value: Option<&str>) -> u64 {
@@ -15843,7 +16268,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut revert_restored = 0usize;
     // Set while `revert -a` asks for the unchanged files; true for a preview.
     let mut revert_unchanged: Option<bool> = None;
-    let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
+    let mut revert_targets: HashMap<String, (String, String, bool, bool)> = HashMap::new(); // local -> (depot, action, already reported, locked)
     // Workspace paths belong to the client. The server may touch them only for
     // a local (loopback) client; a remote client must not turn the server into
     // a file oracle or an arbitrary-path writer. The env override exists for
@@ -16141,24 +16566,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
         // A client name is not an identity. Refuse to operate on a workspace
         // owned by another user unless this connection is super.
-        if !client.is_empty() && !user.is_empty() {
-            let owner_conflict = {
-                let st = state.read_ok();
-                stored_get(&st.clients, &client)
-                    .and_then(|spec| spec_field(spec, "Owner"))
-                    .filter(|owner| !owner.is_empty() && owner != &user)
-                    .map(|owner| (owner, is_super_user(&st, &user)))
-            };
-            if let Some((owner, false)) = owner_conflict {
-                send_message_line(
-                    &mut stream,
-                    "805705769",
-                    "Client '%client%' is owned by '%owner%'.",
-                    &[("client", &client), ("owner", &owner)],
-                )?;
-                send_release(&mut stream)?;
-                continue;
-            }
+        let owner_conflict = if !client.is_empty() && !user.is_empty() {
+            let st = state.read_ok();
+            client_owner_conflict(&st, &client, &user, msg.func().unwrap_or(""))
+        } else {
+            None
+        };
+        if let Some((owner, false)) = owner_conflict {
+            send_message_line(
+                &mut stream,
+                "805705769",
+                "Client '%client%' is owned by '%owner%'.",
+                &[("client", &client), ("owner", &owner)],
+            )?;
+            send_release(&mut stream)?;
+            continue;
         }
 
         // A forwarded frame is authenticated by the replica HMAC, not by the
@@ -16373,6 +16795,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         refresh_view_ctx(state, &client, &cwd);
         set_case_insensitive_mode(state.read_ok().case_insensitive);
         split_max(&mut msg);
+        TYPED_LISTING_OPERANDS.with(|operands| operands.borrow_mut().clear());
         if !pick::answers(&msg) {
             resolve_listing_operands(&fname, &cwd, &mut msg);
         }
@@ -17331,9 +17754,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 } else {
                     "sensitive"
                 };
+                let short = msg.args().iter().any(|a| *a == b"-s".as_slice());
                 send_info(
-                    &mut stream, root, &peer, &local, &started, &host, &user, &client, &cwd,
-                    &client_root, client_known, case_handling,
+                    &mut stream, state, root, &peer, &local, &started, &host, &user, &client, &cwd,
+                    &client_root, client_known, case_handling, short,
                 )?;
             }
 
@@ -17601,7 +18025,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-files" => {
                 let args = msg.args();
-                if pick::answers(&msg) {
+                let operands = file_operands(&args, &["-m"]);
+                if !tagged::on()
+                    && operands
+                        .iter()
+                        .any(|operand| operand_is_shelf(state, operand))
+                {
+                    answer_shelf_files(
+                        &mut stream,
+                        state,
+                        root,
+                        (&client, &user, &cwd),
+                        &msg,
+                        &args,
+                        &operands,
+                    )?;
+                } else if pick::answers(&msg) {
                     pick::files(&mut stream, state, root, (&client, &user, &cwd), &args)?;
                 } else {
                     send_files(&mut stream, state, root, &client, &user, &msg)?;
@@ -18053,7 +18492,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-counters" => send_counters(&mut stream, state)?,
+            "user-counters" => send_counters(&mut stream, state, root, &msg)?,
 
             "user-counter" => {
                 let args = msg.args();
@@ -18077,7 +18516,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let name = positional.first().cloned().unwrap_or_default();
                 let value = positional.get(1).cloned();
                 let delete = args.contains(&b"-d".as_slice());
-                send_counter(&mut stream, state, &user, &name, value.as_deref(), delete)?;
+                send_counter(&mut stream, state, root, &user, &name, value.as_deref(), delete)?;
             }
 
             "user-dirs" => {
@@ -18093,6 +18532,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                if !pattern.contains("...") {
+                    let checked = format!("{}/...", pattern.trim_end_matches('/'));
+                    if let Some(refusal) = pick::wildcard_juxtaposition(&checked) {
+                        pick::refuse(&mut stream, &refusal)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                let pattern = if revision::find_mark(&pattern).is_some() {
+                    match pick::Pick::parse(&state.read_ok(), &client, &cwd, &pattern) {
+                        Ok(pick) => pick.pattern,
+                        Err(refusal) => {
+                            pick::refuse(&mut stream, &refusal)?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    }
+                } else {
+                    pattern
+                };
                 let prefix = pattern.trim_end_matches('*');
                 let dirs = directory_children(state, root, &user, prefix, metadata_store_reads());
                 for d in dirs {
@@ -18102,7 +18561,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-sizes" => {
-                send_sizes(&mut stream, state, root, &msg, &user, metadata_store_reads())?
+                send_sizes_at(&mut stream, state, root, &msg, &user, metadata_store_reads(), &cwd, &client)?
             }
 
             "user-label" => {
@@ -18625,16 +19084,38 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else {
-                    let stored = { state.read_ok().protects.clone() };
+                    let (stored, time) = {
+                        let st = state.read_ok();
+                        (st.protects.clone(), st.protects_time)
+                    };
                     let table = stored;
                     let body = table
                         .lines()
-                        .map(|l| format!("\t{}", l.trim()))
+                        .map(|line| {
+                            let trimmed_start = line.trim_start();
+                            if trimmed_start.starts_with("##") {
+                                format!("\t{trimmed_start}")
+                            } else {
+                                format!("\t{}", line.trim())
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let time = if time > 0 {
+                        time
+                    } else if !table.trim().is_empty() {
+                        unix_now()
+                    } else {
+                        0
+                    };
+                    let update = if time > 0 {
+                        format!("Update:\t{}\n\n", fmt_date_time(time))
+                    } else {
+                        String::new()
+                    };
                     send_spec(&mut stream, &format!(
-                        "# A ForceCraft Protections Specification.\n#\n#  Protections: a list of access rules.\n#\n\nProtections:\n{}\n",
-                        body
+                        "# A ForceCraft Protections Specification.\n#\n#  Protections: a list of access rules.\n#\n\n{}Protections:\n{}\n",
+                        update, body
                     ))?;
                 }
             }
@@ -18649,11 +19130,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                    let table = spec_field(&spec, "Protections").unwrap_or_default();
+                    let raw_table = spec_field(&spec, "Protections").unwrap_or_default();
+                    let table = protects::canonical(&raw_table);
                     {
                         let mut st = state.write_ok();
                         if st.protects != table {
                             st.protects = table;
+                            st.protects_time = unix_now();
                             note_state_mutation();
                         }
                         // An explicit table supersedes the invisible bootstrap
@@ -18773,27 +19256,64 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 grep::answer(&mut stream, state, root, (&client, &user, &cwd), &msg)?;
             }
 
-            "user-print" if pick::answers(&msg) => {
-                let who = (client.as_str(), user.as_str(), cwd.as_str());
-                pick::print(&mut stream, &mut deferred, state, root, who, &msg, download_resume, wire_charset)?;
-            }
-
             "user-print" => {
-                send_print(
-                    &mut stream,
-                    &mut deferred,
-                    state,
-                    root,
-                    &user,
-                    &msg,
-                    download_resume,
-                    wire_charset,
-                )?;
+                let can_read = {
+                    let st = state.read_ok();
+                    read_access_somewhere(&st, &user)
+                };
+                if !can_read {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                } else {
+                    let args = msg.args();
+                    let operands = file_operands(&args, &["-m", "-T", "-o"]);
+                    if !tagged::on()
+                        && operands
+                            .iter()
+                            .any(|operand| operand_is_shelf(state, operand))
+                    {
+                        answer_shelf_print(
+                            &mut stream,
+                            &mut deferred,
+                            state,
+                            root,
+                            (&client, &user, &cwd),
+                            &msg,
+                            &args,
+                            &operands,
+                            download_resume,
+                            wire_charset,
+                        )?;
+                    } else if pick::answers(&msg) {
+                        let who = (client.as_str(), user.as_str(), cwd.as_str());
+                        pick::print(
+                            &mut stream,
+                            &mut deferred,
+                            state,
+                            root,
+                            who,
+                            &msg,
+                            download_resume,
+                            wire_charset,
+                        )?;
+                    } else {
+                        send_print(
+                            &mut stream,
+                            &mut deferred,
+                            state,
+                            root,
+                            &user,
+                            &msg,
+                            download_resume,
+                            wire_charset,
+                        )?;
+                    }
+                }
             }
 
             "user-filelog" => {
                 for pattern in listing_operands(&msg, &["-m"]) {
-                    send_filelog(&mut stream, state, root, &pattern, &msg, &user)?;
+                    send_filelog(&mut stream, state, root, &pattern, &msg, &user, &client, &cwd)?;
                 }
                 send_release(&mut stream)?;
             }
@@ -18802,18 +19322,49 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 annotate::answer(&mut stream, state, root, (&client, &user, &cwd), wire_charset, &msg)?;
             }
 
-            "user-opened" => send_opened(&mut stream, state, &client, &cwd, &user, &msg)?,
+            "user-opened" => {
+                let operands = file_operands(&msg.args(), &["-c", "-C", "-m", "-u"]);
+                let refusal = {
+                    let st = state.read_ok();
+                    operands.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
+                };
+                if let Some(refusal) = refusal {
+                    pick::refuse(&mut stream, &refusal)?;
+                    send_release(&mut stream)?;
+                } else {
+                    send_opened(&mut stream, state, &client, &cwd, &user, &msg)?;
+                }
+            }
 
             "user-have" => {
                 let operands = file_operands(&msg.args(), &[]);
-                send_have(&mut stream, state, &client, &cwd, &operands)?
+                let refusal = {
+                    let st = state.read_ok();
+                    operands.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
+                };
+                if let Some(refusal) = refusal {
+                    pick::refuse(&mut stream, &refusal)?;
+                    send_release(&mut stream)?;
+                } else {
+                    send_have(&mut stream, state, &client, &cwd, &operands)?
+                }
             }
 
             "user-where" => {
-                for pattern in listing_operands(&msg, &[]) {
-                    send_where(&mut stream, state, root, &client, &user, &cwd, &pattern, metadata_store_reads())?;
+                let operands = listing_operands(&msg, &[]);
+                let refusal = {
+                    let st = state.read_ok();
+                    operands.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
+                };
+                if let Some(refusal) = refusal {
+                    pick::refuse(&mut stream, &refusal)?;
+                    send_release(&mut stream)?;
+                } else {
+                    for pattern in operands {
+                        send_where(&mut stream, state, root, &client, &user, &cwd, &pattern, metadata_store_reads())?;
+                    }
+                    send_release(&mut stream)?;
                 }
-                send_release(&mut stream)?;
             }
 
             "user-change" | "user-changelist" => {
@@ -18840,7 +19391,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 send_message_line(
                                     &mut stream,
                                     "805379477",
-                                    "Change %change% still has a shelf, which would be lost. Delete it with 'shelve -d -c %change%' first.",
+                                    "Change %change% has shelved files associated with it and can't be deleted.",
                                     &[("change", &n.to_string())],
                                 )?;
                             } else if count > 0 {
@@ -18870,13 +19421,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 )?;
                             }
                         }
+                        Some(rec) if matches!(rec.status.as_str(), "" | "submitted") => {
+                            drop(st);
+                            send_message_line(
+                                &mut stream,
+                                "822286363",
+                                "%change% is already committed.",
+                                &[("change", &format!("Change {}", n))],
+                            )?;
+                        }
                         _ => {
                             drop(st);
                             send_message_line(
                                 &mut stream,
-                                "554768749",
-                                "[%argc% - no|No] such changelist.",
-                                &[("argc", &n.to_string())],
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
                             )?;
                         }
                     }
@@ -18904,6 +19464,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-sync" | "user-update" => {
+                let can_read = {
+                    let st = state.read_ok();
+                    raw_level_somewhere(&st, &user, 2)
+                };
+                if !can_read {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let asker = sync::Asker {
                     client: &client,
                     user: &user,
@@ -18922,11 +19491,75 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-add" => {
+                let can_open = {
+                    let st = state.read_ok();
+                    raw_level_somewhere(&st, &user, 3)
+                };
+                if !can_open {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let args = msg.args();
                 let explicit_type = flag_value(&args, "-t");
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let forced = args.iter().any(|a| *a == b"-f".as_slice());
-                let files = file_operands(&args, &["-t", "-c"]);
+                let mut files = file_operands(&args, &["-t", "-c"]);
+                let mut kept = Vec::new();
+                for arg in files.drain(..) {
+                    if is_pattern(&arg) && arg.starts_with("//") {
+                        let pattern = depot_for(&cwd, &arg);
+                        let (hidden, visible, openable, visible_depots) = {
+                            let st = state.read_ok();
+                            let (mut hidden, mut visible, mut openable) = (false, false, false);
+                            let mut visible_depots = Vec::new();
+                            for depot in st.files.keys() {
+                                if !depot_matches(&pattern, depot) {
+                                    continue;
+                                }
+                                if has_list_access(&st, &user, depot) {
+                                    visible = true;
+                                    visible_depots.push(depot.clone());
+                                    if has_open_access(&st, &user, depot) {
+                                        openable = true;
+                                    }
+                                } else {
+                                    hidden = true;
+                                }
+                            }
+                            visible_depots.sort();
+                            (hidden, visible, openable, visible_depots)
+                        };
+                        if hidden && !visible {
+                            send_hidden_path(&mut stream, &arg)?;
+                            continue;
+                        }
+                        if visible && !openable {
+                            let refused = if is_foreign(&prog) { "301996326" } else { "805379477" };
+                            for depot in visible_depots {
+                                send_message_line(
+                                    &mut stream,
+                                    refused,
+                                    "%depotFile% - can't add existing file",
+                                    &[("depotFile", &depot)],
+                                )?;
+                            }
+                            continue;
+                        }
+                        if !visible {
+                            let allowed = {
+                                let st = state.read_ok();
+                                has_open_access(&st, &user, &pattern)
+                            };
+                            if !allowed {
+                                send_file_permission_denied(&mut stream, &arg)?;
+                                continue;
+                            }
+                        }
+                    }
+                    kept.push(arg);
+                }
+                let files = kept;
                 let change = match open_change(&state.read_ok(), &args, &user, &client) {
                     Ok(change) => change,
                     Err(number) => {
@@ -18948,7 +19581,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 opening = 0;
                 for arg in files {
-                    if is_foreign(&prog) && !forced && depot_for(&cwd, &arg).contains(['@', '#', '%', '*']) {
+                    let checked_name = VIEW_CTX.with(|view| {
+                        let root = view.borrow().root.trim_end_matches('/').to_string();
+                        arg.strip_prefix(&format!("{root}/")).unwrap_or(&arg).to_string()
+                    });
+                    if is_foreign(&prog) && !forced && checked_name.contains(['@', '#', '%', '*']) {
                         refuse_wildcards(&mut stream, &arg)?;
                         continue;
                     }
@@ -18958,26 +19595,47 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
                         continue;
                     }
-                    let depot = depot_for(&cwd, &arg);
+                    let raw_depot = depot_for(&cwd, &arg);
+                    let depot = depot_for_add(&cwd, &arg);
+                    let escaped_name = raw_depot != depot;
                     let local = local_for(&cwd, &arg);
-                    let allowed = {
+                    let (hidden, allowed) = {
                         let st = state.write_ok();
-                        has_open_access(&st, &user, &depot)
+                        (
+                            !has_list_access(&st, &user, &depot),
+                            has_open_access(&st, &user, &depot),
+                        )
                     };
+                    if hidden {
+                        send_hidden_path(&mut stream, &arg)?;
+                        continue;
+                    }
                     if !allowed {
-                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_file_permission_denied(&mut stream, &arg)?;
                         continue;
                     }
                     // Add is only for a path that is not in the depot and is
                     // not already open. Never turn a checked-out file into an
-                    // add, and never add over a tracked file.
-                    let (tracked, open_action) = {
+                    // add, and never add over a tracked file. An escaped name
+                    // also collides with a raw legacy name for the same local
+                    // spelling at either depot spelling.
+                    let (existing_depot, open_action) = {
                         let st = state.write_ok();
-                        (
-                            stored_get(&st.files, &depot).is_some_and(|rec| {
+                        let active = |key: &str| {
+                            stored_get(&st.files, key).is_some_and(|rec| {
                                 !deletes_file(&rec.head_action)
-                                    || (case_insensitive() && !st.files.contains_key(&depot))
-                            }),
+                                    || (case_insensitive() && !st.files.contains_key(key))
+                            })
+                        };
+                        let existing = if active(&depot) {
+                            Some(depot.clone())
+                        } else if escaped_name && active(&raw_depot) {
+                            Some(raw_depot.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            existing,
                             st.opened
                                 .values()
                                 .find(|opened| {
@@ -18992,12 +19650,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         true => ("301996326", "318773535"),
                         false => ("805379477", "805379477"),
                     };
-                    if tracked && !(is_foreign(&prog) && open_action.is_some()) {
+                    if existing_depot.is_some() && !(is_foreign(&prog) && open_action.is_some()) {
                         send_message_line(
                             &mut stream,
                             refused.0,
                             "%depotFile% - can't add existing file",
-                            &[("depotFile", &depot)],
+                            &[(
+                                "depotFile",
+                                existing_depot.as_deref().unwrap_or(&depot),
+                            )],
                         )?;
                         continue;
                     }
@@ -19106,6 +19767,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 file_type: filetype.clone(),
                             },
                         );
+                        if escaped_name {
+                            st.escaped_paths.insert(depot.clone());
+                        }
                     }
                     let token = new_token();
                     let workrec = make_work_rec(&client, &user, &local, &depot);
@@ -19138,7 +19802,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let pattern = depot_for(&cwd, &folder);
                 let mut found: Vec<String> = (0..)
                     .map_while(|i| msg.get_str(&format!("file{i}")).map(str::to_string))
-                    .filter(|file| depot_matches(&pattern, &depot_for(&cwd, file)))
+                    .filter(|file| {
+                        let depot = depot_for(&cwd, file);
+                        let st = state.read_ok();
+                        depot_matches(&pattern, &depot) && has_list_access(&st, &user, &depot)
+                    })
                     .collect();
                 if found.is_empty() {
                     let text = "[%argc% - no|No] such file(s).";
@@ -19154,6 +19822,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-edit" | "user-open" | "user-delete" => {
+                let can_open = {
+                    let st = state.read_ok();
+                    raw_level_somewhere(&st, &user, 3)
+                };
+                if !can_open {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let args = msg.args();
                 let filetype = match flag_value(&args, "-t") {
                     Some(kind) => match validate_filetype(&kind) {
@@ -19178,22 +19855,81 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     None => String::new(),
                 };
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
-                let mut files = Vec::new();
+                let mut files: Vec<(String, String)> = Vec::new();
                 for arg in file_operands(&args, &["-t", "-c"]) {
+                    let operand_pattern = depot_for(&cwd, &arg);
+                    if is_pattern(&arg) {
+                        let (hidden, visible, openable) = {
+                            let st = state.read_ok();
+                            let (mut hidden, mut visible, mut openable) = (false, false, false);
+                            for depot in st.files.keys() {
+                                if !depot_matches(&operand_pattern, depot) {
+                                    continue;
+                                }
+                                if !has_list_access(&st, &user, depot) {
+                                    hidden = true;
+                                } else {
+                                    visible = true;
+                                    if has_open_access(&st, &user, depot) {
+                                        openable = true;
+                                    }
+                                }
+                            }
+                            (hidden, visible, openable)
+                        };
+                        if hidden && !visible {
+                            if arg.starts_with("//") {
+                                send_hidden_path(&mut stream, &arg)?;
+                            } else {
+                                send_file_permission_denied(&mut stream, &arg)?;
+                            }
+                            continue;
+                        }
+                        if visible && !openable {
+                            send_file_permission_denied(&mut stream, &arg)?;
+                            continue;
+                        }
+                    } else {
+                        let hidden = {
+                            let st = state.read_ok();
+                            hidden_path(&st, &user, &operand_pattern)
+                        };
+                        if hidden {
+                            if arg.starts_with("//") {
+                                send_hidden_path(&mut stream, &arg)?;
+                            } else {
+                                files.push((arg.clone(), arg));
+                            }
+                            continue;
+                        }
+                    }
                     let named = is_foreign(&prog) && !args.iter().any(|a| *a == b"-v".as_slice());
                     if !is_pattern(&arg) && !named {
-                        files.push(arg);
+                        files.push((arg.clone(), arg));
                         continue;
                     }
                     // Only files the workspace has, or has open.
-                    let held = held_by_operand(&state.read_ok(), &client, &cwd, &arg);
+                    let held_all = held_by_operand(&state.read_ok(), &client, &cwd, &arg);
+                    let held: Vec<String> = if is_pattern(&arg) {
+                        let st = state.read_ok();
+                        held_all
+                            .into_iter()
+                            .filter(|depot| has_list_access(&st, &user, depot))
+                            .collect()
+                    } else {
+                        held_all
+                    };
                     if held.is_empty() && VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) {
                         let text = "[%argc% - file(s)|File(s)] not on client.";
                         send_message_line(&mut stream, "554768760", text, &[("argc", &arg)])?;
                     } else if held.is_empty() {
-                        files.push(arg);
+                        files.push((arg.clone(), arg.clone()));
                     }
-                    files.extend(held);
+                    let patterned = is_pattern(&arg);
+                    files.extend(held.into_iter().map(|depot| {
+                        let display = if patterned { depot.clone() } else { arg.clone() };
+                        (depot, display)
+                    }));
                 }
                 let change = match open_change(&state.read_ok(), &args, &user, &client) {
                     Ok(change) => change,
@@ -19203,11 +19939,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 };
                 opening = 0;
-                for arg in files {
+                for (arg, display) in files {
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
                 if !in_view {
                     let root = VIEW_CTX.with(|v| v.borrow().root.clone());
-                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
+                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &display), ("root", &root)])?;
                     continue;
                 }
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
@@ -19217,15 +19953,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     stored_key(&st.files, &requested_depot).unwrap_or(requested_depot)
                 };
                 let local = local_for(&cwd, &arg);
-                let (allowed, target_exists) = {
+                let (hidden, allowed, target_exists) = {
                     let st = state.write_ok();
                     (
+                        arg.starts_with("//") && hidden_path(&st, &user, &depot),
                         has_open_access(&st, &user, &depot),
                         open_target_exists(&st, &client, &depot, &local, allow_local_io),
                     )
                 };
+                if hidden {
+                    send_hidden_path(&mut stream, &display)?;
+                    continue;
+                }
                 if !allowed {
-                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_file_permission_denied(&mut stream, &display)?;
                     continue;
                 }
                 if !target_exists {
@@ -19294,14 +20035,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_message_line(&mut stream, code, text, &args)?;
                     continue;
                 }
-                let (head_rev, head_type) = {
+                let (head_rev, head_type, head_action) = {
                     let st = state.write_ok();
+                    let head = stored_get(&st.files, &depot);
                     (
-                        stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1),
-                        st.files
-                            .get(&depot)
-                            .map(|r| r.head_type.clone())
+                        head.map(|r| r.head_rev).unwrap_or(1),
+                        head.map(|r| r.head_type.clone())
                             .unwrap_or_else(|| "text".to_string()),
+                        head.map(|r| r.head_action.clone()).unwrap_or_default(),
                     )
                 };
                 // The head type owns the automatic exclusive lock. A `-t` may
@@ -19373,17 +20114,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     ],
                 )?;
                 if had.is_none() && action == "edit" && held < head_rev {
-                    let missing = if held + 1 < head_rev {
-                        format!("#{},#{head_rev}", held + 1)
-                    } else {
-                        format!("#{head_rev}")
+                    let warning = match head_action.as_str() {
+                        "delete" => Some("%depotFile% - warning: %action% of deleted file"),
+                        "move/delete" => Some("%depotFile% - warning: %action% of moved file"),
+                        _ => None,
                     };
-                    send_message_line(
-                        &mut stream,
-                        "302061865",
-                        "%depotFile% - must sync/resolve %workRev% before submitting",
-                        &[("depotFile", &depot), ("workRev", &missing)],
-                    )?;
+                    if let Some(fmt) = warning {
+                        send_message_line(
+                            &mut stream,
+                            "302061865",
+                            fmt,
+                            &[("depotFile", &depot), ("action", action)],
+                        )?;
+                    } else {
+                        let missing = if held + 1 < head_rev {
+                            format!("#{},#{head_rev}", held + 1)
+                        } else {
+                            format!("#{head_rev}")
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "302061865",
+                            "%depotFile% - must sync/resolve %workRev% before submitting",
+                            &[("depotFile", &depot), ("workRev", &missing)],
+                        )?;
+                    }
                 }
                 if !preview {
                     let open = OpenedFile {
@@ -19785,9 +20540,37 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 };
                 let operands = file_operands(&args, &["-c"]);
-                let (mut targets, missed) =
-                    opened_by_operands(&state.read_ok(), &client, &cwd, &operands, change);
-                add_move_halves(&state.read_ok(), &mut targets);
+                let (targets, specials, missed) = {
+                    let st = state.read_ok();
+                    revert_operand_targets(&st, &client, &cwd, &operands, change, is_foreign(&prog))
+                };
+                for source in &specials {
+                    let rev = {
+                        let st = state.read_ok();
+                        let key = have_key(&client, &source.depot_file);
+                        let head = stored_get(&st.files, &source.depot_file)
+                            .map(|record| record.head_rev);
+                        let held = match head {
+                            Some(head_rev) => fstat_have_rev(
+                                &st.have,
+                                &st.have_rev,
+                                &client,
+                                &source.depot_file,
+                                head_rev,
+                            )
+                            .or(Some(head_rev)),
+                            None => st.have_rev.get(&key).copied(),
+                        };
+                        held.map(|rev| format!("#{rev}"))
+                            .unwrap_or_else(|| "#none".to_string())
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile%%haveRev% - has been moved, not reverted",
+                        &[("depotFile", &source.depot_file), ("haveRev", &rev)],
+                    )?;
+                }
                 for path in &missed {
                     send_message_line(
                         &mut stream,
@@ -19801,6 +20584,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 for opened_entry in targets {
                     let local = opened_entry.local_file.clone();
                     let depot = opened_entry.depot_file.clone();
+                    let locked = opened_entry.locked;
                     if !has_read_access(&state.read_ok(), &user, &depot) {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                         continue;
@@ -19821,7 +20605,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(rec) = rec.filter(|_| action == "edit" && same_type && !merged) {
                             let digest = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).1;
                             send_copy_check(&mut stream, "revert", &local, &rec.head_type, &digest)?;
-                            revert_targets.insert(local, (depot, action));
+                            revert_targets.insert(local, (depot, action, false, locked));
                             touched = true;
                         }
                         continue;
@@ -19837,38 +20621,40 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.resolves.remove(&resolve_key(&client, &depot));
                         if lacked && !keep {
                             let hk = have_key(&client, &depot);
-                            st.have.remove(&hk);
-                            st.have_rev.remove(&hk);
+                            forget_have(&mut st, &hk);
                         }
                     }
                     if keep {
+                        let fmt = revert_result_fmt(locked, "cleared");
                         send_message_line(
                             &mut stream,
                             "318773563",
-                            "%depotFile%%haveRev% - was %action%, cleared",
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                         touched = true;
                         continue;
                     }
                     if lacked && action == "delete" {
-                        let text = "%depotFile%%haveRev% - was %action%, cleared";
+                        let text = revert_result_fmt(locked, "cleared");
                         let args = [("depotFile", depot.as_str()), ("haveRev", "#none"), ("action", &action)];
-                        send_message_line(&mut stream, "318773563", text, &args)?;
+                        send_message_line(&mut stream, "318773563", &text, &args)?;
                     } else if lacked || action == "add" || action == "branch" || action == "move/add" {
                         // Revert of an add keeps the local file; it becomes an
                         // untracked file. Only Delete Local File removes it.
                         // A moved file is back under its first name.
                         // One that an integration brought was never the user's.
                         let gone = lacked || (action == "move/add" && is_foreign(&prog));
+                        let result = match gone {
+                            true => "deleted",
+                            false if is_foreign(&prog) => "abandoned",
+                            false => "reverted",
+                        };
+                        let fmt = revert_result_fmt(locked, result);
                         send_message_line(
                             &mut stream,
                             if gone { "318773564" } else { "318773565" },
-                            match gone {
-                                true => "%depotFile%%haveRev% - was %action%, deleted",
-                                false if is_foreign(&prog) => "%depotFile%%haveRev% - was %action%, abandoned",
-                                false => "%depotFile%%haveRev% - was %action%, reverted",
-                            },
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
                         )?;
                         if gone && !preview {
@@ -19878,13 +20664,27 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send(&mut stream, &delete)?;
                         }
                     } else if preview {
+                        let fmt = revert_result_fmt(locked, "reverted");
                         send_message_line(
                             &mut stream,
                             "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                     } else if rec.is_some() {
+                        // For the source half of a move the line comes before
+                        // the target half is reported; the release exchange
+                        // still restores the file in the workspace.
+                        let source_move = action == "move/delete";
+                        if source_move {
+                            let fmt = revert_result_fmt(locked, "reverted");
+                            send_message_line(
+                                &mut stream,
+                                "318773565",
+                                &fmt,
+                                &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
+                            )?;
+                        }
                         // Preflight: ask the client to release the file to us.
                         if let Some(rec) = &rec {
                             let token = new_token();
@@ -19903,13 +20703,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("confirm", "server-ReleaseFile")
                                 .put("func", "client-CheckFile");
                             send(&mut stream, &ck)?;
-                            revert_targets.insert(local.clone(), (depot.clone(), action.clone()));
+                            revert_targets.insert(
+                                local.clone(),
+                                (depot.clone(), action.clone(), source_move, locked),
+                            );
                         }
                     } else {
+                        let fmt = revert_result_fmt(locked, "reverted");
                         send_message_line(
                             &mut stream,
                             "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                     }
@@ -19961,8 +20765,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let mut st = state.write_ok();
                         // The same sync may have put the file elsewhere by now.
                         if st.have.get(&hk) == gone.held.as_ref() {
-                            st.have.remove(&hk);
-                            st.have_rev.remove(&hk);
+                            forget_have(&mut st, &hk);
                         }
                     } else {
                         let why = match gone.asked || out_of_reach {
@@ -20005,7 +20808,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .cloned();
                     key.and_then(|k| revert_targets.remove(&k))
                 };
-                if let (Some(preview), Some((depot, _))) = (revert_unchanged, &target) {
+                if let (Some(preview), Some((depot, _, _, locked))) = (revert_unchanged, &target) {
                     let gone = matches!(msg.get_str("status"), Some("same" | "missing"));
                     if gone && !preview {
                         let mut st = state.write_ok();
@@ -20014,10 +20817,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     } else {
                         if gone {
                             let rev = state.read_ok().have_rev.get(&have_key(&client, depot)).copied().unwrap_or(1);
+                            let fmt = revert_result_fmt(*locked, "reverted");
                             send_message_line(
                                 &mut stream,
                                 "318773565",
-                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &fmt,
                                 &[("depotFile", depot), ("haveRev", &format!("#{rev}")), ("action", "edit")],
                             )?;
                         }
@@ -20028,7 +20832,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                if let Some((depot, action)) = target {
+                if let Some((depot, action, reported, locked)) = target {
                     let rec = held_record(&mut state.write_ok(), root, &client, &depot);
                     if let Some(rec) = rec {
                         if !has_read_access(&state.read_ok(), &user, &depot) {
@@ -20038,12 +20842,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         let status = msg.get_str("status").unwrap_or_default().to_string();
                         let rev = rec.head_rev;
-                        send_message_line(
-                            &mut stream,
-                            "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
-                            &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
-                        )?;
+                        if !reported {
+                            let fmt = revert_result_fmt(locked, "reverted");
+                            send_message_line(
+                                &mut stream,
+                                "318773565",
+                                &fmt,
+                                &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
+                            )?;
+                        }
                         if status != "same" {
                             let binary = wire_binary_type(&rec.head_type);
                             if !binary && !wire_charset.is_utf8() {
@@ -20115,8 +20922,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         revert_restored += 1;
                         let hk = have_key(&client, &depot);
                         let mut st = state.write_ok();
-                        st.have.insert(hk.clone(), path.clone());
-                        st.have_rev.insert(hk, rec.head_rev);
+                        remember_have(&mut st, hk, path.clone(), rec.head_rev);
                         drop(st);
                     }
                     fseq += 1;
@@ -20132,6 +20938,66 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     Some(scan) => scan,
                     None => continue 'session,
                 };
+                if msg.func() == Some("user-status") && !scan.restricted {
+                    let mut opened: Vec<OpenedFile> = {
+                        let st = state.read_ok();
+                        st.opened
+                            .values()
+                            .filter(|of| {
+                                of.client == client
+                                    && path_below(&scan.dir, &of.local_file)
+                                    && scan.covers(&of.depot_file)
+                            })
+                            .filter(|of| scan.change == 0 || of.change == scan.change)
+                            .cloned()
+                            .collect()
+                    };
+                    opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+                    for of in opened {
+                        let st = state.read_ok();
+                        let work_rev = st
+                            .have_rev
+                            .get(&have_key(&client, &of.depot_file))
+                            .copied()
+                            .filter(|rev| *rev > 0)
+                            .or_else(|| st.files.get(&of.depot_file).map(|rec| rec.head_rev))
+                            .unwrap_or(1);
+                        let ftype = if !of.file_type.is_empty() {
+                            of.file_type.clone()
+                        } else {
+                            st.files
+                                .get(&of.depot_file)
+                                .map(|rec| rec.head_type.clone())
+                                .filter(|kind| !kind.is_empty())
+                                .unwrap_or_else(|| "text".to_string())
+                        };
+                        let local = if of.local_file.is_empty() {
+                            of.local_file.clone()
+                        } else {
+                            relative_to(&cwd, &of.local_file)
+                        };
+                        let change = if of.change == 0 { "default".to_string() } else { of.change.to_string() };
+                        let work_rev = work_rev.to_string();
+                        if tagged::on() {
+                            let fields = [
+                                ("depotFile", of.depot_file.as_str()),
+                                ("clientFile", of.local_file.as_str()),
+                                ("localFile", local.as_str()),
+                                ("workRev", work_rev.as_str()),
+                                ("action", of.action.as_str()),
+                                ("change", change.as_str()),
+                                ("type", ftype.as_str()),
+                            ];
+                            tagged::record(&mut stream, &fields)?;
+                        } else {
+                            let line = format!(
+                                "{} - submit change {} to {} {}#{}",
+                                local, change, of.action, of.depot_file, work_rev
+                            );
+                            send_message_line(&mut stream, "352327982", "%line%", &[("line", &line)])?;
+                        }
+                    }
+                }
                 reconcile_seen.clear();
                 reconcile_queue.clear();
                 let mut have: Vec<(String, String, Option<u32>)> = Vec::new();
@@ -20143,7 +21009,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let Some(depot) = key.strip_prefix(&prefix) else { continue };
                         // Every tracked file of the folder: the client takes
                         // the others there for new ones.
-                        if scan.dir != cwd && !local.starts_with(&format!("{}/", scan.dir)) {
+                        if !path_below(&scan.dir, local) {
                             continue;
                         }
                         let head = st.files.get(depot).map(|rec| rec.head_rev);
@@ -20224,7 +21090,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     i += 1;
                 }
-                adds.retain(|path| VIEW_CTX.with(|v| v.borrow().allows_local(path, &cwd)));
+                adds.retain(|path| {
+                    path_below(&scan.dir, path)
+                        && VIEW_CTX.with(|v| v.borrow().allows_local(path, &cwd))
+                });
                 adds.truncate(10_000);
                 if clean_mode {
                     clean_mode = false;
@@ -20283,7 +21152,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         sync::take_answers(&mut deferred, state, &asker, &mut flight);
                     }
                     for path in &adds {
-                        let depot = depot_for(&cwd, path);
+                        let depot = depot_for_add(&cwd, path);
                         if !scan.add || !scan.covers(&depot) {
                             continue;
                         }
@@ -20325,6 +21194,40 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut flush = Message::new();
                 flush.put("func", "client-ReconcileFlush");
                 send(&mut stream, &flush)?;
+                let mut reconcile_adds: Vec<(String, String, bool)> = Vec::new();
+                for path in &adds {
+                    let raw_depot = depot_for(&cwd, path);
+                    let depot = depot_for_add(&cwd, path);
+                    let escaped = raw_depot != depot;
+                    if !scan.covers(&depot) {
+                        continue;
+                    }
+                    if escaped && is_foreign(&prog) && !scan.force {
+                        let pattern_operand = scan.names.iter().any(|(typed, name)| {
+                            (name == &depot || depot_matches_strict(name, &depot))
+                                && is_pattern(typed)
+                        });
+                        let shown = if scan.names.is_empty() || pattern_operand {
+                            depot.clone()
+                        } else {
+                            let relative = relative_to(&cwd, path);
+                            if relative.is_empty() || relative.starts_with("//") {
+                                depot.clone()
+                            } else {
+                                relative
+                            }
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "553917093",
+                            "%file% - can't reconcile filename with wildcards [@#%*]. Use -f to force reconcile.",
+                            &[("file", &shown)],
+                        )?;
+                        scan.warned.push(depot.clone());
+                        continue;
+                    }
+                    reconcile_adds.push((path.clone(), depot, escaped));
+                }
                 let changed: HashMap<&str, &str> = reconcile_seen
                     .iter()
                     .filter(|(_, status)| status != "same")
@@ -20352,19 +21255,30 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         plan.push((depot.to_string(), local.clone(), rev, action));
                     }
                     plan.sort_by(|a, b| a.1.cmp(&b.1));
-                    for path in &adds {
-                        let depot = depot_for(&cwd, path);
+                    for (path, depot, escaped) in &reconcile_adds {
                         // A reconcile add must not turn a tracked path into a
                         // second add. `stored_get` applies the active case rule,
                         // so `//depot/A.txt` cannot be added beside `a.txt`.
-                        let rec = stored_get(&st.files, &depot);
+                        // An escaped name must also not duplicate a raw legacy
+                        // file with the same local spelling.
+                        let rec = stored_get(&st.files, depot);
                         if rec.is_some_and(|rec| {
-                            !deletes_file(&rec.head_action) || !st.files.contains_key(&depot)
+                            !deletes_file(&rec.head_action) || !st.files.contains_key(depot)
                         }) {
                             continue;
                         }
+                        let raw_depot = depot_for(&cwd, path);
+                        if *escaped
+                            && raw_depot != *depot
+                            && stored_get(&st.files, &raw_depot).is_some_and(|rec| {
+                                !deletes_file(&rec.head_action)
+                                    || (case_insensitive() && !st.files.contains_key(&raw_depot))
+                            })
+                        {
+                            continue;
+                        }
                         let rev = rec.map_or(1, |rec| rec.head_rev + 1);
-                        plan.push((depot, path.clone(), rev, "add"));
+                        plan.push((depot.clone(), path.clone(), rev, "add"));
                     }
                     plan.retain(|(depot, local, _, action)| {
                         let open = st.opened.get(&open_key(&client, local));
@@ -20376,24 +21290,72 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     });
                 }
                 let named: Vec<String> = plan.iter().map(|(depot, ..)| depot.clone()).collect();
+                let mut grouped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                let mut summaries: Vec<ScanEntry> = Vec::new();
+                if scan.status && scan.preview && scan.summary {
+                    let mut dirs: Vec<String> = Vec::new();
+                    for (_, local, _, action) in &plan {
+                        if *action != "add" {
+                            continue;
+                        }
+                        let relative = relative_to(&cwd, local);
+                        if let Some((dir, _)) = relative.split_once('/') {
+                            grouped.insert(local.clone());
+                            if !dirs.iter().any(|known| known == dir) {
+                                dirs.push(dir.to_string());
+                            }
+                        }
+                    }
+                    dirs.sort();
+                    for dir in dirs {
+                        let shown = format!("{dir}/...");
+                        let depot_dir = depot_for(&cwd, &shown);
+                        let client_file = format!("{}/{}", cwd.trim_end_matches('/'), shown);
+                        summaries.push(ScanEntry {
+                            depot: depot_dir,
+                            local: client_file,
+                            display: shown,
+                            rev: 0,
+                            action: "add".to_string(),
+                            kind: "unset".to_string(),
+                            summary: true,
+                        });
+                    }
+                }
+                let mut emitted: Vec<ScanEntry> = Vec::new();
                 for (depot, local, rev, action) in plan {
-                    let work_rev = format!("#{rev}");
-                    // The type of a new file is known when its text arrives.
-                    let kind = state.read_ok().files.get(&depot).filter(|_| action != "add").map(|rec| rec.head_type.clone());
-                    let kind = kind.unwrap_or_default();
+                    if grouped.contains(&local) {
+                        continue;
+                    }
+                    // A typemap row wins over detection, matching `add`.
+                    let kind = if action == "add" {
+                        let st = state.read_ok();
+                        match typemap_lookup(&st.typemap, &depot) {
+                            Some(kind) => typemap_effective_type(&kind),
+                            None => add_types
+                                .get(&local)
+                                .map(|type_name| reconcile_effective_type(type_name))
+                                .unwrap_or_else(|| "text".to_string()),
+                        }
+                    } else {
+                        state
+                            .read_ok()
+                            .files
+                            .get(&depot)
+                            .map(|rec| rec.head_type.clone())
+                            .unwrap_or_default()
+                    };
+                    let entry = ScanEntry {
+                        depot: depot.clone(),
+                        local: local.clone(),
+                        display: relative_to(&cwd, &local),
+                        rev,
+                        action: action.to_string(),
+                        kind: kind.clone(),
+                        summary: false,
+                    };
                     if scan.preview {
-                        send_message_line(
-                            &mut stream,
-                            "335551148",
-                            "%localfile% - reconcile to %action% %depotFile%%workRev%",
-                            &[
-                                ("localfile", &relative_to(&cwd, &local)),
-                                ("action", action),
-                                ("depotFile", &depot),
-                                ("workRev", &work_rev),
-                                ("+type", &kind),
-                            ],
-                        )?;
+                        emitted.push(entry);
                         continue;
                     }
                     let (allowed, conflict) = {
@@ -20416,35 +21378,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         )?;
                         continue;
                     }
-                    send_message_line(
-                        &mut stream,
-                        "318773544",
-                        "%depotFile%%workRev% - opened for %action%",
-                        &[("depotFile", &depot), ("workRev", &work_rev), ("action", action), ("+type", &kind)],
-                    )?;
+                    let escaped_add = action == "add" && depot_for(&cwd, &local) != depot;
                     let mut st = state.write_ok();
                     let key = open_key(&client, &local);
                     if let Some(open) = st.opened.get_mut(&key) {
                         open.action = action.to_string();
+                        drop(st);
+                        emitted.push(entry);
                         continue;
                     }
                     let (file_type, locked) = if action == "add" {
-                        // A typemap row wins over detection, matching `add`.
-                        // Without a row, use the detector's report and fall
-                        // back to plain text for clients that do not send one.
-                        let kind = match typemap_lookup(&st.typemap, &depot) {
-                            Some(kind) => typemap_effective_type(&kind),
-                            None => add_types
-                                .get(&local)
-                                .and_then(|kind| validate_filetype(kind).ok())
-                                .unwrap_or_else(|| "text".to_string()),
-                        };
                         let locked = filetype_is_exclusive(&kind);
                         (kind, locked)
                     } else {
                         let kind = st.files.get(&depot).map(|rec| rec.head_type.as_str());
                         (String::new(), kind.is_some_and(filetype_is_exclusive))
                     };
+                    if escaped_add {
+                        st.escaped_paths.insert(depot.clone());
+                    }
                     st.opened.insert(
                         key,
                         OpenedFile {
@@ -20459,6 +21411,41 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             file_type,
                         },
                     );
+                    drop(st);
+                    emitted.push(entry);
+                }
+                if tagged::on() {
+                    if scan.status && scan.preview && scan.summary {
+                        let mut first: Vec<&ScanEntry> =
+                            emitted.iter().filter(|entry| entry.action != "add").collect();
+                        first.extend(summaries.iter());
+                        first.sort_by(|a, b| a.display.cmp(&b.display));
+                        for entry in first {
+                            emit_scan_entry(&mut stream, entry, scan.status, scan.preview)?;
+                        }
+                        let mut adds: Vec<&ScanEntry> =
+                            emitted.iter().filter(|entry| entry.action == "add").collect();
+                        adds.sort_by(|a, b| a.display.cmp(&b.display));
+                        for entry in adds {
+                            emit_scan_entry(&mut stream, entry, scan.status, scan.preview)?;
+                        }
+                    } else {
+                        let mut entries: Vec<&ScanEntry> = emitted.iter().collect();
+                        entries.sort_by(|a, b| {
+                            (a.action == "add", a.display.as_str())
+                                .cmp(&(b.action == "add", b.display.as_str()))
+                        });
+                        for entry in entries {
+                            emit_scan_entry(&mut stream, entry, scan.status, scan.preview)?;
+                        }
+                    }
+                } else {
+                    let mut entries: Vec<&ScanEntry> =
+                        emitted.iter().chain(summaries.iter()).collect();
+                    entries.sort_by(|a, b| a.display.cmp(&b.display));
+                    for entry in entries {
+                        emit_scan_entry(&mut stream, entry, scan.status, scan.preview)?;
+                    }
                 }
                 scan.report_unmatched(&mut stream, &named)?;
                 send_release(&mut stream)?;
@@ -20541,17 +21528,30 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let records = {
                             let st = state.read_ok();
                             let records = resolve_records_for(&st, &client, Some(false), &patterns, &cwd);
-                            records.into_iter().map(|rec| (resolve_range(&st, &rec), rec)).collect::<Vec<_>>()
+                            records
+                                .into_iter()
+                                .map(|rec| {
+                                    let binary = resolve_is_binary(&st, &rec);
+                                    (resolve_range(&st, &rec), rec, binary)
+                                })
+                                .collect::<Vec<_>>()
                         };
-                        for (range, rec) in records {
+                        for (range, rec, binary) in records {
                             let (before, last) = tagged::ends(&range);
-                            let fields = [
+                            let resolve_type = if rec.kind.is_empty() { "content" } else { rec.kind.as_str() };
+                            let (resolve_flag, content_type) = resolve_meta(rec.kind.is_empty(), binary);
+                            let mut fields = vec![
                                 ("clientFile", rec.local.as_str()),
                                 ("fromFile", if rec.source_depot.is_empty() { &rec.depot } else { &rec.source_depot }),
-                                ("startFromRev", &before),
-                                ("endFromRev", &last),
-                                ("resolveType", if rec.kind.is_empty() { "content" } else { &rec.kind }),
+                                ("startFromRev", before.as_str()),
+                                ("endFromRev", last.as_str()),
+                                ("resolveType", resolve_type),
+                                ("resolveFlag", resolve_flag),
+                                ("contentResolveType", content_type),
                             ];
+                            if content_type.is_empty() {
+                                fields.retain(|(name, _)| *name != "contentResolveType");
+                            }
                             tagged::record(&mut stream, &fields)?;
                         }
                     } else {
@@ -20809,6 +21809,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let delete = args.iter().any(|a| *a == b"-d".as_slice());
+                let force = args.iter().any(|a| *a == b"-f".as_slice());
                 let promote = args
                     .iter()
                     .any(|a| *a == b"-g".as_slice() || *a == b"--global".as_slice());
@@ -20883,72 +21884,148 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 if delete {
-                    let owner_ok = {
-                        let st = state.write_ok();
+                    let state_check: Result<Vec<String>, u8> = {
+                        let st = state.read_ok();
                         match st.changes.get(&n) {
-                            Some(rec) => rec.user == user || is_super_user(&st, &user),
-                            None => true,
+                            None => Err(0),
+                            Some(rec) if rec.user != user && !is_super_user(&st, &user) => Err(1),
+                            Some(rec) if rec.status != "pending" && rec.status != "shelved" => Err(2),
+                            Some(rec) => Ok(rec
+                                .shelved
+                                .iter()
+                                .map(|f| f.depot_file.clone())
+                                .collect()),
                         }
                     };
-                    if !owner_ok {
-                        deny_permission(&mut stream)?;
-                        send_release(&mut stream)?;
-                        continue;
-                    }
-                    let mut st = state.write_ok();
-                    let removed = if let Some(rec) = st.changes.get_mut(&n) {
-                        let before = rec.shelved.len() + rec.shelf_specs.len();
-                        if operands.is_empty() {
-                            rec.shelved.clear();
-                            rec.shelf_specs.clear();
-                        } else {
-                            let named = |depot: &str| operands.iter().any(|path| operand_names(&cwd, path, depot));
-                            rec.shelved.retain(|file| !named(&file.depot_file));
-                            rec.files.retain(|depot| !named(depot));
-                        }
-                        let left = rec.shelved.len() + rec.shelf_specs.len();
-                        if left > 0 {
-                            drop(st);
-                            let (left_text, number) = (left.to_string(), n.to_string());
+                    let shelved_paths = match state_check {
+                        Ok(value) => value,
+                        Err(0) => {
                             send_message_line(
                                 &mut stream,
-                                "285220253",
-                                match left < before {
-                                    true => "Shelved change %change% partially deleted, still contains %left% file(s).",
-                                    false => "No shelved file in change %change% matches the selected paths.",
-                                },
-                                &[("change", &number), ("left", &left_text)],
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
                             )?;
                             send_release(&mut stream)?;
                             continue;
                         }
-                        let had = before > 0;
-                        // A deleted shelf is gone; a later private shelf on the
-                        // same changelist must not inherit global visibility.
-                        rec.global = false;
-                        if rec.status == "shelved" {
-                            rec.status = "pending".to_string();
+                        Err(1) => {
+                            deny_permission(&mut stream)?;
+                            send_release(&mut stream)?;
+                            continue;
                         }
-                        had
-                    } else {
-                        false
+                        Err(_) => {
+                            send_message_line(
+                                &mut stream,
+                                "822286363",
+                                "%change% is already committed.",
+                                &[("change", &format!("Change {}", n))],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
                     };
-                    drop(st);
-                    if removed {
-                        send_message_line(
-                            &mut stream,
-                            "285220253",
-                            "%change% shelved files deleted.",
-                            &[("change", &format!("Change {}", n))],
-                        )?;
-                    } else {
-                        send_message_line(
-                            &mut stream,
-                            "285220254",
-                            "%change% has no shelved files.",
-                            &[("change", &format!("Change {}", n))],
-                        )?;
+                    let mut unmatched = Vec::new();
+                    for operand in &operands {
+                        if !shelved_paths
+                            .iter()
+                            .any(|depot| operand_names(&cwd, operand, depot))
+                        {
+                            unmatched.push(depot_for(&cwd, operand));
+                        }
                     }
+                    if !unmatched.is_empty() {
+                        for path in &unmatched {
+                            send_message_line(
+                                &mut stream,
+                                "554768759",
+                                "%depotFile% - file(s) not opened in that changelist.",
+                                &[("depotFile", path)],
+                            )?;
+                        }
+                        if unmatched.len() == operands.len() {
+                            send_message_line(
+                                &mut stream,
+                                "805379471",
+                                "No shelved files in changelist to delete.",
+                                &[],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    }
+                    let mut st = state.write_ok();
+                    let Some(rec) = st.changes.get_mut(&n) else {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Change %change% unknown.",
+                            &[("change", &n.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    let before = rec.shelved.len() + rec.shelf_specs.len();
+                    let deleted_any = if operands.is_empty() {
+                        rec.shelved.clear();
+                        rec.shelf_specs.clear();
+                        before > 0
+                    } else {
+                        let named = |depot: &str| {
+                            operands.iter().any(|path| operand_names(&cwd, path, depot))
+                        };
+                        let old = rec.shelved.len();
+                        rec.shelved.retain(|file| !named(&file.depot_file));
+                        rec.files.retain(|depot| !named(depot));
+                        rec.shelved.len() < old
+                    };
+                    let left = rec.shelved.len() + rec.shelf_specs.len();
+                    if left > 0 {
+                        drop(st);
+                        if deleted_any {
+                            let (left_text, number) = (left.to_string(), n.to_string());
+                            send_message_line(
+                                &mut stream,
+                                "285220253",
+                                "Shelved change %change% partially deleted, still contains %left% file(s).",
+                                &[("change", &number), ("left", &left_text)],
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "805379471",
+                                "No shelved files in changelist to delete.",
+                                &[],
+                            )?;
+                        }
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    if before == 0 {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "805379471",
+                            "No shelved files in changelist to delete.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    // A deleted shelf is gone; a later private shelf on the
+                    // same changelist must not inherit global visibility.
+                    rec.global = false;
+                    if rec.status == "shelved" {
+                        rec.status = "pending".to_string();
+                    }
+                    drop(st);
+                    send_message_line(
+                        &mut stream,
+                        "285220253",
+                        "Shelved change %change% deleted.",
+                        &[("change", &n.to_string())],
+                    )?;
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -21096,6 +22173,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                let mut subset_unmatched = Vec::new();
+                if subset {
+                    for operand in &operands {
+                        if !opened
+                            .iter()
+                            .any(|of| operand_names(&cwd, operand, &of.depot_file))
+                        {
+                            subset_unmatched.push(depot_for(&cwd, operand));
+                        }
+                    }
+                }
                 let mut opened: Vec<OpenedFile> = opened
                     .into_iter()
                     .filter(|of| {
@@ -21106,26 +22194,50 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     })
                     .collect();
                 opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
-                if subset && opened.is_empty() {
-                    send_message_line(
-                        &mut stream,
-                        "285220264",
-                        "No open file in change %change% matches the selected paths.",
-                        &[("change", &n.to_string())],
-                    )?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
                 send_message_line(
                     &mut stream,
                     "285220241",
                     "Shelving files for change %change%.",
                     &[("change", &n.to_string())],
                 )?;
+                for path in &subset_unmatched {
+                    send_message_line(
+                        &mut stream,
+                        "554768759",
+                        "%depotFile% - file(s) not opened in that changelist.",
+                        &[("depotFile", path)],
+                    )?;
+                }
                 if opened.is_empty() {
                     send_message_line(&mut stream, "805379471", "No files to shelve.", &[])?;
                     send_release(&mut stream)?;
                     continue;
+                }
+                if !force {
+                    let conflict = {
+                        let st = state.read_ok();
+                        st.changes.get(&n).and_then(|rec| {
+                            opened
+                                .iter()
+                                .find(|of| {
+                                    rec.shelved.iter().any(|sf| {
+                                        names_equal(&sf.depot_file, &of.depot_file)
+                                            || sf.depot_file == of.depot_file
+                                    })
+                                })
+                                .map(|of| of.depot_file.clone())
+                        })
+                    };
+                    if let Some(depot) = conflict {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - already shelved, use -f to update.",
+                            &[("depotFile", &depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
                 let mut files = Vec::new();
                 let mut file_types = HashMap::new();
@@ -21342,7 +22454,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 match rec {
                     Some(rec) if !rec.shelved.is_empty() => {
-                        let files: Vec<ShelvedFile> = rec
+                        let mut files: Vec<ShelvedFile> = rec
                             .shelved
                             .into_iter()
                             .filter(|file| {
@@ -21352,6 +22464,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     })
                             })
                             .collect();
+                        files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
                         if files.is_empty() {
                             send_message_line(
                                 &mut stream,
@@ -21410,9 +22523,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 client: client.clone(),
                                 file_type: kind.clone(),
                             };
-                            let rev = match f.base_rev {
-                                0 => record.as_ref().map_or(1, |record| record.head_rev),
-                                base => base,
+                            let rev = if matches!(
+                                f.action.as_str(),
+                                "add" | "branch" | "move/add"
+                            ) {
+                                "none".to_string()
+                            } else {
+                                let rev = match f.base_rev {
+                                    0 => record.as_ref().map_or(1, |record| record.head_rev),
+                                    base => base,
+                                };
+                                rev.to_string()
                             };
                             let said = format!(
                                 "{}#{rev} - unshelved, opened for {}",
@@ -21533,8 +22654,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     Some(_) => {
                         send_message_line(
                             &mut stream,
-                            "285220254",
-                            "%change% has no shelved files.",
+                            "554768759",
+                            "%change% - no file(s) to unshelve.",
                             &[("change", &format!("Change {}", n))],
                         )?;
                         send_release(&mut stream)?;
@@ -21542,9 +22663,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     None => {
                         send_message_line(
                             &mut stream,
-                            "822286363",
-                            "%change% is already committed.",
-                            &[("change", &format!("Change {}", n))],
+                            "822220069",
+                            "Change %change% unknown.",
+                            &[("change", &n.to_string())],
                         )?;
                         send_release(&mut stream)?;
                     }
@@ -21569,8 +22690,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     };
                     let mut st = state.write_ok();
                     let hk = have_key(&client, &depot);
-                    st.have.insert(hk.clone(), local);
-                    st.have_rev.insert(hk, rev);
+                    remember_have(&mut st, hk, local, rev);
                 }
                 send_message_line(&mut stream, "554768772", "[%argc% - file(s)|File(s)] up-to-date.", &[("argc", &depot)])?;
                 send_release(&mut stream)?;
@@ -21608,6 +22728,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 for of in targets {
                     let (depot, local) = (of.depot_file.clone(), of.local_file.clone());
                     let mut type_arg = type_arg.clone();
+                    let mut type_changed = false;
                     if !type_arg.is_empty() {
                         let current = if of.file_type.is_empty() {
                             state
@@ -21619,8 +22740,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         } else {
                             of.file_type.clone()
                         };
-                        match merge_partial_filetype(&current, &type_arg) {
-                            Ok(kind) => type_arg = kind,
+                        // A partial `+modifier` merges onto the current type.
+                        // A full type follows the reference's stored form: a
+                        // text-storage base carries the compatibility `+C`
+                        // display marker unless it selects another storage form.
+                        let partial = type_arg.starts_with('+');
+                        let resolved = if partial {
+                            merge_partial_filetype(&current, &type_arg)
+                                .map(|kind| reopen_effective_type(&kind))
+                        } else {
+                            validate_typemap_type(&type_arg)
+                                .map(|kind| reopen_effective_type(&kind))
+                        };
+                        match resolved {
+                            Ok(kind) => {
+                                type_arg = kind;
+                                type_changed = type_arg != current;
+                            }
                             Err(reason) => {
                                 send_message_line(
                                     &mut stream,
@@ -21659,7 +22795,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                     let new_change = change_arg.unwrap_or(of.change);
-                    if new_change == of.change && type_arg.is_empty() {
+                    if new_change == of.change && !type_changed {
                         let held = state.read_ok().have_rev.get(&have_key(&client, &depot)).copied();
                         let work = format!("#{}", held.filter(|rev| *rev > 0).unwrap_or(1));
                         send_message_line(
@@ -21669,7 +22805,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &[("depotFile", &depot), ("workRev", &work), ("user", ""), ("type", ""), ("change", "")],
                         )?;
                     } else {
-                        if !type_arg.is_empty() {
+                        if type_changed {
                             let head_type = {
                                 let st = state.read_ok();
                                 st.files
@@ -21741,12 +22877,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(o) = state.write_ok().opened.get_mut(&open_key(&client, &local)) {
                             o.change = new_change;
                         }
-                        let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
+                        let change = if new_change == of.change {
+                            String::new()
+                        } else if new_change > 0 {
+                            format!("change {}", new_change)
+                        } else {
+                            "default change".to_string()
+                        };
+                        let type_out = if type_changed { type_arg.as_str() } else { "" };
                         send_message_line(
                             &mut stream,
                             "352328002",
                             "%depotFile%%workRev% - reopened[; user %user%][; type %type%][; %change%]",
-                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", &type_arg), ("change", &change)],
+                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", type_out), ("change", &change)],
                         )?;
                     }
                 }
@@ -22001,12 +23144,58 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let right = diff_side(state, root, &user, &client, &cwd, right);
                 let (left, right) = match (left, right) {
                     (Ok(left), Ok(right)) => (left, right),
-                    (Err((code, fmt, spec)), _) | (_, Err((code, fmt, spec))) => {
-                        send_message_line(&mut stream, code, fmt, &[("path", &spec)])?;
+                    (Err(refusal), _) | (_, Err(refusal)) => {
+                        pick::refuse(&mut stream, &refusal)?;
                         send_release(&mut stream)?;
                         continue;
                     }
                 };
+                if left.none || right.none {
+                    if left.none && right.none {
+                        let fields = [("argc", left.spec.as_str())];
+                        if left.missing_file {
+                            send_message_line(
+                                &mut stream,
+                                "554768759",
+                                "[%argc% - no|No] such file(s).",
+                                &fields,
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "554768782",
+                                "[%argc% - no|No] file(s) at that revision.",
+                                &fields,
+                            )?;
+                        }
+                    } else if left.none {
+                        send_message_line(
+                            &mut stream,
+                            "301996253",
+                            "==== <none> - %depotFile%%depotRev% ====",
+                            &[
+                                ("depotFile", &right.path),
+                                ("depotRev", &right.rev),
+                                ("+type2", &right.kind),
+                                ("+status", "right only"),
+                            ],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "301996252",
+                            "==== %depotFile%%depotRev% - <none> ===",
+                            &[
+                                ("depotFile", &left.path),
+                                ("depotRev", &left.rev),
+                                ("+type", &left.kind),
+                                ("+status", "left only"),
+                            ],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 // Old records may come without a digest.
                 let equal = !left.digest.is_empty() && left.digest == right.digest;
                 let same = equal && left.kind == right.kind;
@@ -22054,6 +23243,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-lock" | "user-unlock" => {
                 let lock = msg.func() == Some("user-lock");
+                let can_write = {
+                    let st = state.read_ok();
+                    raw_level_somewhere(&st, &user, 4)
+                };
+                if !can_write {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let raw: Vec<String> = msg
                     .args()
                     .iter()
@@ -22184,11 +23382,71 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 for arg in paths {
                     if !is_pattern(&arg) {
-                        files.push((local_for(&cwd, &arg), depot_for(&cwd, &arg), arg));
+                        let depot = depot_for(&cwd, &arg);
+                        let (hidden, visible) = {
+                            let st = state.read_ok();
+                            (
+                                arg.starts_with("//") && hidden_path(&st, &user, &depot),
+                                has_list_access(&st, &user, &depot),
+                            )
+                        };
+                        if hidden {
+                            send_hidden_path(&mut stream, &arg)?;
+                            continue;
+                        }
+                        if !visible {
+                            send_message_line(
+                                &mut stream,
+                                "554768766",
+                                "[%argc% - file(s)|File(s)] not opened on this client.",
+                                &[("argc", &arg)],
+                            )?;
+                            continue;
+                        }
+                        files.push((local_for(&cwd, &arg), depot, arg));
                         continue;
                     }
-                    let (open, missed) =
-                        opened_by_operands(&state.read_ok(), &client, &cwd, std::slice::from_ref(&arg), None);
+                    if arg.starts_with("//") {
+                        let pattern = depot_for(&cwd, &arg);
+                        let (hidden, visible) = {
+                            let st = state.read_ok();
+                            let mut hidden = false;
+                            let mut visible = false;
+                            for depot in st.files.keys() {
+                                if depot_matches(&pattern, depot) {
+                                    if has_list_access(&st, &user, depot) {
+                                        visible = true;
+                                    } else {
+                                        hidden = true;
+                                    }
+                                }
+                            }
+                            (hidden, visible)
+                        };
+                        if hidden && !visible {
+                            send_hidden_path(&mut stream, &arg)?;
+                            continue;
+                        }
+                    }
+                    let (open, missed) = {
+                        let st = state.read_ok();
+                        let (open, missed) =
+                            opened_by_operands(&st, &client, &cwd, std::slice::from_ref(&arg), None);
+                        let open: Vec<OpenedFile> = open
+                            .into_iter()
+                            .filter(|o| has_list_access(&st, &user, &o.depot_file))
+                            .collect();
+                        (open, missed)
+                    };
+                    if !arg.starts_with("//") && open.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "554768766",
+                            "[%argc% - file(s)|File(s)] not opened on this client.",
+                            &[("argc", &arg)],
+                        )?;
+                        continue;
+                    }
                     files.extend(open.into_iter().map(|o| (o.local_file, o.depot_file, arg.clone())));
                     for path in missed {
                         let text = "[%argc% - file(s)|File(s)] not opened on this client.";
@@ -22197,15 +23455,34 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 }
                 for (local, depot, arg) in files {
+                    let matches_open = {
+                        let st = state.read_ok();
+                        st.opened
+                            .get(&open_key(&client, &local))
+                            .is_some_and(|o| o.depot_file == depot)
+                    };
+                    if !matches_open {
+                        send_message_line(
+                            &mut stream,
+                            "554768766",
+                            "[%argc% - file(s)|File(s)] not opened on this client.",
+                            &[("argc", &arg)],
+                        )?;
+                        continue;
+                    }
                     if lock {
                         let allowed = {
-                            let st = state.write_ok();
+                            let st = state.read_ok();
                             has_write_access(&st, &user, &depot)
                         };
                         if !allowed {
-                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                            send_release(&mut stream)?;
-                            continue 'session;
+                            send_message_line(
+                                &mut stream,
+                                "285219095",
+                                "%depotFile% - no permission to lock file",
+                                &[("depotFile", &depot)],
+                            )?;
+                            continue;
                         }
                     }
                     let authority_epoch = server_epoch(root);
@@ -22347,8 +23624,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "dm-UnshelveFile" | "dm-UnshelveFileFailed" => {
                 // Answers come in the order the files were sent.
                 let sent = unshelving.pop_front();
-                if let Some((file, base, said)) = sent.filter(|_| msg.func() == Some("dm-UnshelveFile")) {
-                    open_unshelved(&mut state.write_ok(), file, base);
+                if let Some((file, base, said)) = sent {
+                    if msg.func() == Some("dm-UnshelveFile") {
+                        open_unshelved(&mut state.write_ok(), file, base);
+                    }
                     tell_unshelved(&mut stream, &said)?;
                 }
                 if unshelving.is_empty() {
@@ -23441,6 +24720,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .filter(|arg| !arg.starts_with('-'))
                     .cloned()
                     .collect();
+                let refusal = {
+                    let st = state.read_ok();
+                    patterns.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
+                };
+                if let Some(refusal) = refusal {
+                    pick::refuse(&mut stream, &refusal)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let records = {
                     let st = state.read_ok();
                     resolve_records_for(&st, &client, Some(true), &patterns, &cwd)
@@ -23452,20 +24740,46 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     for rec in records {
                         if tagged::on() {
                             let place = VIEW_CTX.with(|view| view.borrow().depot_to_client(&rec.depot)).unwrap_or_default();
-                            for took in rec.credits() {
-                                let (before, last) = tagged::ends(&integrate::span(took.file_start, took.file_end));
+                            let credits = rec.credits();
+                            let resolve_type = if rec.kind.is_empty() { "content" } else { rec.kind.as_str() };
+                            if credits.is_empty() {
+                                let range = resolve_range(&state.read_ok(), &rec);
+                                let (before, last) = tagged::ends(&range);
+                                let source = if rec.source_depot.is_empty() { &rec.depot } else { &rec.source_depot };
+                                let how = resolve_action(&rec.accepted);
+                                let start = format!("#{before}");
+                                let end = format!("#{last}");
                                 let fields = [
                                     ("path", rec.local.as_str()),
-                                    ("toFile", &place),
-                                    ("fromFile", &took.file),
+                                    ("toFile", place.as_str()),
+                                    ("fromFile", source.as_str()),
                                     ("startToRev", "#none"),
                                     ("endToRev", "#none"),
-                                    ("startFromRev", &format!("#{before}")),
-                                    ("endFromRev", &format!("#{last}")),
-                                    ("how", &took.text()),
-                                    ("resolveType", if rec.kind.is_empty() { "content" } else { &rec.kind }),
+                                    ("startFromRev", start.as_str()),
+                                    ("endFromRev", end.as_str()),
+                                    ("how", how),
+                                    ("resolveType", resolve_type),
                                 ];
                                 tagged::record(&mut stream, &fields)?;
+                            } else {
+                                for took in credits {
+                                    let (before, last) = tagged::ends(&integrate::span(took.file_start, took.file_end));
+                                    let start = format!("#{before}");
+                                    let end = format!("#{last}");
+                                    let how = took.text();
+                                    let fields = [
+                                        ("path", rec.local.as_str()),
+                                        ("toFile", place.as_str()),
+                                        ("fromFile", took.file.as_str()),
+                                        ("startToRev", "#none"),
+                                        ("endToRev", "#none"),
+                                        ("startFromRev", start.as_str()),
+                                        ("endFromRev", end.as_str()),
+                                        ("how", how.as_str()),
+                                        ("resolveType", resolve_type),
+                                    ];
+                                    tagged::record(&mut stream, &fields)?;
+                                }
                             }
                             continue;
                         }
@@ -24225,8 +25539,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     st.files.remove(depot);
                                     st.attributes.remove(depot);
                                     let hk = have_key(&client, depot);
-                                    st.have.remove(&hk);
-                                    st.have_rev.remove(&hk);
+                                    forget_have(&mut st, &hk);
                                 }
                             }
                         }
@@ -24247,47 +25560,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-verify" => {
-                if !require_admin(&mut stream, state, &user)? {
+                if !require_verify_admin(&mut stream, state, &user)? {
                     continue;
                 }
-                let arg = first_arg(&msg);
-                let depot = depot_path(&arg);
-                let readable = {
-                    let st = state.write_ok();
-                    has_read_access(&st, &user, &depot)
-                };
-                if !readable {
-                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
-                let rec = { state.write_ok().files.get(&depot).cloned() };
-                if let Some(rec) = rec {
-                    let rev = format!("#{}", rec.head_rev);
-                    let change = format!("change {}", rec.head_change);
-                    let digest = stored_size_digest(
-                        &rec.content,
-                        rec.content_size,
-                        &rec.content_digest,
-                    )
-                    .1;
-                    send_message_line(
-                        &mut stream,
-                        "385882474",
-                        "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
-                        &[
-                            ("depotFile", &depot),
-                            ("depotRev", &rev),
-                            ("action", &rec.head_action),
-                            ("change", &change),
-                            ("type", &rec.head_type),
-                            ("digest", &digest),
-                            ("status", ""),
-                        ],
-                    )?;
-                } else {
-                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
-                }
+                let args: Vec<String> =
+                    msg.args().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                verify_command(&mut stream, state, root, (&client, &user, &cwd), &args)?;
                 send_release(&mut stream)?;
             }
 
@@ -24372,10 +25650,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             Some(v) => {
                                 let val = {
                                     let st = state.read_ok();
-                                    st.config.get(v).cloned()
+                                    configure_setting_value(&st, v)
                                 };
                                 if let Some(val) = val {
-                                    lines.push(format!("{}={}", v, val));
+                                    lines.push(configure_setting_line(v, &val, false));
                                 }
                             }
                             None => {
@@ -24402,6 +25680,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     .filter(|value| !value.is_empty())
                                     .unwrap_or_else(|| format!("{}/log", root));
                                 lines.push(format!("P4LOG={} (-L)", log));
+                                let st = state.read_ok();
+                                let security = configure_setting_value(&st, "security")
+                                    .unwrap_or_else(|| "0".to_string());
+                                lines.push(configure_setting_line("security", &security, true));
+                                lines.push(configure_setting_line(
+                                    "dataset.id",
+                                    &st.dataset_id,
+                                    true,
+                                ));
                                 if debug_value.trim().is_empty() {
                                     lines.push("server: 1 (P4DEBUG)".to_string());
                                 } else {
@@ -24411,11 +25698,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         }
                                     }
                                 }
-                                let cfg = { state.read_ok().config.clone() };
-                                let mut keys: Vec<_> = cfg.keys().cloned().collect();
-                                keys.sort();
+                                let mut keys: BTreeSet<String> = st.config.keys().cloned().collect();
+                                keys.remove("security");
+                                keys.remove("dataset.id");
+                                keys.insert("dm.user.noautocreate".to_string());
                                 for k in keys {
-                                    lines.push(format!("{}={} (configure)", k, cfg[&k]));
+                                    if let Some(value) = configure_setting_value(&st, &k) {
+                                        lines.push(configure_setting_line(&k, &value, true));
+                                    }
                                 }
                             }
                         }
@@ -25229,8 +26519,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     })
                                     .collect();
                                 for (key, depot, local) in &have_entries {
+                                    let new_key = have_key(new, depot);
                                     st.have.remove(key);
-                                    st.have.insert(have_key(new, depot), local.clone());
+                                    st.have.insert(new_key.clone(), local.clone());
+                                    if let Some(time) = st.have_time.get(key).copied() {
+                                        st.have_time.remove(key);
+                                        st.have_time.insert(new_key, time);
+                                    }
                                 }
                                 let have_rev_entries: Vec<(String, String, u32)> = st
                                     .have_rev
@@ -27102,47 +28397,204 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-streams" => {
-                let args = msg.args();
-                if wants_unloaded_list(&args) {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect();
+                let mut at = 0usize;
+                let mut with_meta = false;
+                let mut unloaded = false;
+                let mut most: Option<usize> = None;
+                let mut filter_text: Option<String> = None;
+                let mut fields_text: Option<String> = None;
+                let mut patterns: Vec<String> = Vec::new();
+                let mut bad_option = false;
+                while at < args.len() {
+                    let arg = args[at].as_str();
+                    match arg {
+                        "--meta" => with_meta = true,
+                        "-U" => unloaded = true,
+                        "-a" => {}
+                        "-u" => {
+                            streams_option_error(
+                                &mut stream,
+                                "822150148",
+                                "Invalid option: -%option%.",
+                                &[("option", "u".to_string())],
+                            )?;
+                            send_release(&mut stream)?;
+                            bad_option = true;
+                            break;
+                        }
+                        "-F" | "-T" | "-m" | "--viewmatch" => {
+                            let option = arg.strip_prefix('-').unwrap_or(arg);
+                            let Some(value) = args.get(at + 1).cloned() else {
+                                streams_option_error(
+                                    &mut stream,
+                                    "822150149",
+                                    "Option: -%option% needs argument.",
+                                    &[("option", option.to_string())],
+                                )?;
+                                send_release(&mut stream)?;
+                                bad_option = true;
+                                break;
+                            };
+                            match arg {
+                                "-F" => {
+                                    if filter_text.is_none() {
+                                        filter_text = Some(value);
+                                    }
+                                }
+                                "-T" => {
+                                    if fields_text.is_none() {
+                                        fields_text = Some(value);
+                                    }
+                                }
+                                "-m" => {
+                                    if most.is_none() {
+                                        match value.parse::<usize>() {
+                                            Ok(max) => most = Some(max),
+                                            Err(_) => {
+                                                streams_option_error(
+                                                    &mut stream,
+                                                    "822150177",
+                                                    "Option: -%option% needs a non-negative integer argument.",
+                                                    &[("option", "m".to_string())],
+                                                )?;
+                                                send_release(&mut stream)?;
+                                                bad_option = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            at += 1;
+                        }
+                        other if other.starts_with('-') => {
+                            streams_option_error(
+                                &mut stream,
+                                "822150148",
+                                "Invalid option: -%option%.",
+                                &[("option", other[1..].to_string())],
+                            )?;
+                            send_release(&mut stream)?;
+                            bad_option = true;
+                            break;
+                        }
+                        _ => patterns.push(args[at].clone()),
+                    }
+                    at += 1;
+                }
+                if bad_option {
+                    continue;
+                }
+                if unloaded {
                     let archived = state.read_ok().archived_streams.clone_inner();
-                    send_archived_streams(&mut stream, &archived)?;
+                    if archived.is_empty() {
+                        let last = patterns.last().map(String::as_str).unwrap_or("");
+                        send_message_line(
+                            &mut stream,
+                            "554768892",
+                            "[%argc% - no|No] such stream.",
+                            &[("argc", last)],
+                        )?;
+                    } else {
+                        send_archived_streams(&mut stream, &archived)?;
+                    }
                     send_release(&mut stream)?;
                     continue;
                 }
-                // ForceCraft-only `--meta` appends the stored owner, update
-                // date and options to each row for the desktop column set.
-                // Without the flag the row is byte-for-byte the standard
-                // stream list line, so ordinary clients see no change.
-                let with_meta = args.iter().any(|a| *a == b"--meta".as_slice());
-                let most = flag_value(&args, "-m").and_then(|most| most.parse().ok());
-                let numbered = args.iter().position(|arg| *arg == b"-m".as_slice());
-                let pattern = args
-                    .iter()
-                    .enumerate()
-                    .filter(|(ix, arg)| !arg.starts_with(b"-") && Some(*ix) != numbered.map(|at| at + 1))
-                    .map(|(_, arg)| String::from_utf8_lossy(arg).into_owned())
-                    .last();
-                let streams = { state.read_ok().streams.clone() };
-                let mut list: Vec<StreamRecord> = streams
-                    .into_values()
-                    .filter(|s| match &pattern {
-                        Some(p) => depot_matches(p, &s.name),
-                        None => true,
+                let filter = match filter_text.as_deref() {
+                    Some(text) => match (StreamFilterParser {
+                        text,
+                        at: 0,
+                        depth: 0,
+                        negated_group: false,
                     })
-                    .collect();
+                    .parse()
+                    {
+                        Ok(filter) => Some(filter),
+                        Err(line) => {
+                            let line = if line.len() > 200 {
+                                let mut end = 200;
+                                while !line.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                &line[..end]
+                            } else {
+                                line
+                            };
+                            send_message_line(
+                                &mut stream,
+                                "822153257",
+                                "Expression parse error at '%line%'.",
+                                &[("line", line)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let requested: Option<HashSet<&str>> = fields_text.as_deref().map(|text| {
+                    text.split(|ch: char| ch.is_whitespace() || ch == ',')
+                        .filter(|name| !name.is_empty())
+                        .collect()
+                });
+                let streams = { state.read_ok().streams.clone() };
+                let any_streams = !streams.is_empty();
+                let matches_pattern = |s: &StreamRecord| {
+                    patterns.is_empty() || patterns.iter().any(|pattern| depot_matches(pattern, &s.name))
+                };
+                let mut list: Vec<StreamRecord> = streams.into_values().collect();
+                let pattern_matched = list.iter().any(matches_pattern);
+                list.retain(matches_pattern);
+                if let Some(filter) = &filter {
+                    list.retain(|s| {
+                        let fields = stream_fields(s);
+                        stream_filter_matches(filter, &fields)
+                    });
+                }
                 list.sort_by(|a, b| a.name.cmp(&b.name));
                 list.truncate(most.filter(|most| *most > 0).unwrap_or(usize::MAX));
                 if list.is_empty() {
-                    send_message_line(
-                        &mut stream,
-                        "554768892",
-                        "[%argc% - no|No] such stream.",
-                        &[("argc", pattern.as_deref().unwrap_or(""))],
-                    )?;
+                    if !any_streams
+                        || filter.is_none()
+                        || (!patterns.is_empty() && !pattern_matched)
+                    {
+                        let last = patterns.last().map(String::as_str).unwrap_or("");
+                        send_message_line(
+                            &mut stream,
+                            "554768892",
+                            "[%argc% - no|No] such stream.",
+                            &[("argc", last)],
+                        )?;
+                    }
                     send_release(&mut stream)?;
                     continue;
                 }
                 for s in list {
+                    let fields_values = stream_fields(&s);
+                    if let Some(requested) = &requested {
+                        let fields: Vec<(&str, &str)> = fields_values
+                            .iter()
+                            .filter(|(name, _)| requested.contains(*name))
+                            .map(|(name, value)| (*name, value.as_str()))
+                            .collect();
+                        tagged::record(&mut stream, &fields)?;
+                        continue;
+                    }
+                    if tagged::on() {
+                        let fields: Vec<(&str, &str)> = fields_values
+                            .iter()
+                            .map(|(name, value)| (*name, value.as_str()))
+                            .collect();
+                        tagged::record(&mut stream, &fields)?;
+                        continue;
+                    }
                     let title = if s.name.contains('/') {
                         s.name.rsplit('/').next().unwrap_or("").to_string()
                     } else {
@@ -27155,23 +28607,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     // user, a date or a default option set.
                     let owner = s.owner.as_str();
                     let options = s.options.as_str();
-                    if tagged::on() {
-                        let time = s.time.to_string();
-                        let fields = [
-                            ("Stream", s.name.as_str()),
-                            ("Update", &time),
-                            ("Access", &time),
-                            ("Owner", owner),
-                            ("Name", &title),
-                            ("Parent", &parent),
-                            ("Type", if s.kind.is_empty() { "mainline" } else { &s.kind }),
-                            ("desc", &s.description),
-                            ("Options", options),
-                            ("baseParent", &parent),
-                        ];
-                        tagged::record(&mut stream, &fields)?;
-                        continue;
-                    }
                     let update = if s.time > 0 { fmt_date(s.time) } else { String::new() };
                     let fmt = if with_meta {
                         "Stream %stream% %type% %parent% '%title%'[ %status%] owner=%owner% date=%updateDate% options=%options%"
@@ -27332,7 +28767,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
                             s.name,
                             fmt_date_time(s.time),
-                            fmt_date_time(s.time),
+                            fmt_date_time(if s.access > 0 { s.access } else { s.time }),
                             s.owner,
                             s.name.rsplit('/').next().unwrap_or(""),
                             if s.parent.is_empty() { "none" } else { &s.parent },
@@ -27449,10 +28884,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 global: false,
                             },
                         );
+                        let access = st
+                            .streams
+                            .get(&name)
+                            .map(|old| if old.access > 0 { old.access } else { old.time })
+                            .unwrap_or(record.time);
                         st.streams.insert(
                             name.clone(),
                             StreamRecord {
                                 change: n,
+                                access,
                                 ..record
                             },
                         );
@@ -28118,6 +29559,34 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let reopen = args.iter().any(|a| *a == b"-r".as_slice());
                 let file_args = submit_file_args(&args);
+                if let Some(n) = requested_change {
+                    // A named changelist must exist and still be open before
+                    // there can be files to submit from it.
+                    let record = { state.read_ok().changes.get(&n).cloned() };
+                    match record {
+                        None => {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                        Some(rec) if matches!(rec.status.as_str(), "" | "submitted") => {
+                            send_message_line(
+                                &mut stream,
+                                "822286363",
+                                "%change% is already committed.",
+                                &[("change", &format!("Change {}", n))],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                        _ => {}
+                    }
+                }
                 let mut opened: Vec<OpenedFile> = {
                     let st = state.write_ok();
                     st.opened
@@ -28139,6 +29608,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
                 if opened.is_empty() {
+                    if let Some(n) = requested_change {
+                        let pending = {
+                            let st = state.read_ok();
+                            st.changes.get(&n).is_some_and(|record| {
+                                record.status == "pending" || record.status == "shelved"
+                            })
+                        };
+                        if pending {
+                            send_message_line(
+                                &mut stream,
+                                "285219968",
+                                "Submitting change %change%.",
+                                &[("change", &n.to_string())],
+                            )?;
+                        }
+                    }
                     let text = match requested_change {
                         Some(_) => "No files to submit.",
                         None => "No files to submit from the default changelist.",
@@ -28198,14 +29683,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let blocked = {
+                let (blocked, shelf_block) = {
                     let st = state.read_ok();
-                    let refused = requested_change.and_then(|n| {
-                        submitted_blocks_submit(&st, n).or_else(|| shelf_blocks_submit(&st, n))
-                    });
-                    refused.or_else(|| half_move(&st, &opened))
+                    let shelf = requested_change.and_then(|n| shelf_blocks_submit(&st, n));
+                    let refused = requested_change
+                        .and_then(|n| submitted_blocks_submit(&st, n))
+                        .or_else(|| shelf.clone());
+                    (refused.or_else(|| half_move(&st, &opened)), shelf)
                 };
                 if let Some(message) = blocked {
+                    if shelf_block.is_some() {
+                        if let Some(n) = requested_change {
+                            send_message_line(
+                                &mut stream,
+                                "285219968",
+                                "Submitting change %change%.",
+                                &[("change", &n.to_string())],
+                            )?;
+                        }
+                    }
                     send_message_line(
                         &mut stream,
                         "805379471",
@@ -28215,19 +29711,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let unresolved = {
-                    let mut st = state.write_ok();
-                    // As a sync would do: the newer revision must be resolved.
-                    for (file, head, had) in outdated_for_submit(&st, &client, &opened) {
-                        let (local, depot) = (&file.local_file, &file.depot_file);
-                        sync_keeps_opened_file(&mut st, &client, local, depot, head, had);
-                        let hk = have_key(&client, depot);
-                        st.have.insert(hk.clone(), local.clone());
-                        st.have_rev.insert(hk, head);
-                    }
-                    unresolved_for_submit(&st, &client, &opened)
+                let (mut outdated, existing_unresolved) = {
+                    let st = state.read_ok();
+                    (
+                        outdated_for_submit(&st, &client, &opened),
+                        unresolved_for_submit(&st, &client, &opened),
+                    )
                 };
-                if !unresolved.is_empty() {
+                // A pending resolve that already covers the current head is
+                // reported as a pending merge, not again as out of date.
+                outdated.retain(|(file, head, _)| {
+                    !existing_unresolved.iter().any(|rec| {
+                        rec.depot == file.depot_file
+                            && (rec.source_depot.is_empty() || rec.source_depot == file.depot_file)
+                            && rec.source_rev >= *head
+                    })
+                });
+                if !outdated.is_empty() {
+                    let mut st = state.write_ok();
+                    // The newer revision waits for resolve; the workspace is
+                    // still at the old revision until sync or resolve.
+                    for (file, head, had) in &outdated {
+                        let (local, depot) = (&file.local_file, &file.depot_file);
+                        sync_keeps_opened_file(&mut st, &client, local, depot, *head, *had);
+                    }
+                }
+                if !outdated.is_empty() || !existing_unresolved.is_empty() {
                     // The reference moves the opened files into a pending
                     // changelist before reporting the unresolved conflicts, so
                     // `p4 submit -c N` can retry after resolving.
@@ -28274,7 +29783,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "Submitting change %change%.",
                         &[("change", &change_hint.to_string())],
                     )?;
-                    for rec in unresolved {
+                    for rec in &existing_unresolved {
                         let source = if rec.source_depot.is_empty() {
                             rec.depot.clone()
                         } else {
@@ -28289,12 +29798,33 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         // the summaries below are errors.
                         send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
                     }
-                    send_message_line(
-                        &mut stream,
-                        "839061543",
-                        "Merges still pending -- use 'resolve' to merge files.",
-                        &[],
-                    )?;
+                    for (file, head, had) in &outdated {
+                        let range = if *had > 0 && *had + 1 < *head {
+                            format!("#{},#{}", had + 1, head)
+                        } else {
+                            format!("#{head}")
+                        };
+                        let line = format!("{} - must resolve before submitting", file.depot_file);
+                        send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                        let line = format!("{} - must resolve {range}", file.depot_file);
+                        send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                    }
+                    if !outdated.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "839061543",
+                            "Out of date files must be resolved or reverted.",
+                            &[],
+                        )?;
+                    }
+                    if !existing_unresolved.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "839061543",
+                            "Merges still pending -- use 'resolve' to merge files.",
+                            &[],
+                        )?;
+                    }
                     send_message_line(
                         &mut stream,
                         "839061543",
@@ -28325,6 +29855,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     "Locking %unlockedCount% files ...",
                     &[("unlockedCount", &opened.len().to_string()), ("+change", &change.to_string())],
                 )?;
+                // The reference locks every file it is about to submit and
+                // leaves it locked when the transfer aborts in the client.
+                {
+                    let mut st = state.write_ok();
+                    for of in &opened {
+                        if let Some(open) = st.opened.get_mut(&of.key()) {
+                            open.locked = true;
+                        }
+                    }
+                }
                 let submitted_files: Vec<String> = opened.iter().map(|o| o.depot_file.clone()).collect();
                 let trigger_result = run_triggers(state, change, &user, &client, &submitted_files, "change-submit")
                     .and_then(|_| run_triggers(state, change, &user, &client, &submitted_files, "change-content"));
@@ -29086,6 +30626,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         history_lazy: false,
                                     },
                                 );
+                                if depot.contains('%')
+                                    && !st.escaped_paths.contains(depot)
+                                    && VIEW_CTX.with(|view| {
+                                        view.borrow()
+                                            .depot_to_local_escaped(depot)
+                                            .is_some_and(|path| path == *local)
+                                    })
+                                {
+                                    st.escaped_paths.insert(depot.clone());
+                                }
                             }
                             let opened = st.opened.remove(&open_key(&client, local));
                             let moved_from = opened
@@ -29103,11 +30653,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             // A copy out of reach keeps its row; a sync there removes it.
                             let kept = deleted.get(local).and_then(|c| c.as_deref()) == Some("unreadable");
                             if !deletes {
-                                st.have.insert(hk.clone(), local.clone());
-                                st.have_rev.insert(hk, head_rev);
+                                remember_have(&mut st, hk, local.clone(), head_rev);
                             } else if !kept {
-                                st.have.remove(&hk);
-                                st.have_rev.remove(&hk);
+                                forget_have(&mut st, &hk);
                             }
                             if reopen && !deletes {
                                 let ftype = st
@@ -29305,7 +30853,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let user_filter = flag_value(&args, "-u");
                 let with_host = args.iter().any(|a| *a == b"-h".as_slice());
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-                let (_, date) = utc_now();
+                let (_, date) = local_now();
                 let show_all = {
                     let st = state.read_ok();
                     is_super_user(&st, &user)
@@ -29334,6 +30882,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     if tagged::on() {
                         let field = |name: &str| spec_field(spec, name).unwrap_or_default();
                         let time = |name: &str| spec_time(&field(name)).to_string();
+                        let kind = field("Type");
+                        let kind = if kind.is_empty() { "writeable".to_string() } else { kind };
+                        let backup = field("Backup");
+                        let backup = if backup.is_empty() { "enable".to_string() } else { backup };
                         let fields = [
                             ("client", name.clone()),
                             ("Update", time("Update")),
@@ -29344,11 +30896,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             ("LineEnd", field("LineEnd")),
                             ("Root", root),
                             ("Host", client_host),
-                            ("Type", field("Type")),
+                            ("Type", kind),
+                            ("Backup", backup),
                             ("Stream", field("Stream")),
                             ("Description", field("Description")),
                         ];
-                        let known = |(name, value): &&(&str, String)| !value.is_empty() || !matches!(*name, "Type" | "Stream");
+                        let known = |(name, value): &&(&str, String)| !value.is_empty() || !matches!(*name, "Stream");
                         let fields: Vec<_> =
                             fields.iter().filter(known).map(|(name, value)| (*name, value.as_str())).collect();
                         tagged::record(&mut stream, &fields)?;
@@ -29596,7 +31149,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let change_field = spec_field(&spec, "Change").unwrap_or_default();
-                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let desc = change_spec_description(&spec);
                     let listed = change_form_files(&spec);
                     let mut st = state.write_ok();
                     let new = change_field == "new" || change_field.is_empty();
@@ -29831,7 +31384,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "dm-TookFile" => true,
         "user-info" | "user-discover" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
         | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
-        | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes"
+        | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes" | "user-verify"
         | "user-changelists" | "user-describe" | "user-diff" | "user-diff2"
         | "user-clients" | "user-depots" | "user-labels" | "user-branches"
         | "user-streams" | "user-jobs" | "user-fixes" | "user-users" | "user-groups"
@@ -29969,16 +31522,156 @@ fn send_reconcile_batch(
 #[derive(Default)]
 struct Scan {
     preview: bool,
+    /// The request is `status` (local-path output style), not `reconcile`.
+    status: bool,
+    /// `status -s`: adds below a subdirectory are shown as one summary entry.
+    summary: bool,
+    /// A subset of operations was named; status then omits opened files.
+    restricted: bool,
     /// Show files from the current folder on.
     relative: bool,
+    /// `-f`: allow filenames that contain wildcard or revision characters.
+    force: bool,
     add: bool,
     edit: bool,
     delete: bool,
     change: u32,
     /// The operands as typed and as depot patterns; all files without any.
     names: Vec<(String, String)>,
+    /// Escaped add depot paths already reported with the wildcard warning.
+    warned: Vec<String>,
     /// Where the client looks for new files.
     dir: String,
+}
+
+const STATUS_USAGE: &str =
+    "Usage: status [ -c changelist# ] [ -A | [ -a -e -d -M ] | [ -s ] ] [ -f -m -I ] [--parallel=N] [files...]";
+
+/// One path action ready to be rendered, either as a status/reconcile record
+/// or as a summary entry for a directory of adds.
+#[derive(Clone)]
+struct ScanEntry {
+    depot: String,
+    local: String,
+    display: String,
+    rev: u32,
+    action: String,
+    kind: String,
+    summary: bool,
+}
+
+fn path_below(dir: &str, path: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    let (dir, path) = if case_insensitive() {
+        (fold_case_name(dir), fold_case_name(path))
+    } else {
+        (dir.to_string(), path.to_string())
+    };
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() {
+        return true;
+    }
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Emit one plan entry in the shape selected by the command.
+fn emit_scan_entry(
+    stream: &mut impl Write,
+    entry: &ScanEntry,
+    status: bool,
+    preview: bool,
+) -> std::io::Result<()> {
+    let work_rev = entry.rev.to_string();
+    if status {
+        if preview {
+            if tagged::on() {
+                let work_rev = if entry.summary { "none".to_string() } else { work_rev };
+                let kind = if entry.summary { "unset" } else { entry.kind.as_str() };
+                let fields = [
+                    ("depotFile", entry.depot.as_str()),
+                    ("clientFile", entry.local.as_str()),
+                    ("localFile", entry.display.as_str()),
+                    ("workRev", work_rev.as_str()),
+                    ("action", entry.action.as_str()),
+                    ("type", kind),
+                ];
+                tagged::record(stream, &fields)?;
+            } else if entry.summary {
+                send_message_line(
+                    stream,
+                    "335551148",
+                    "%localfile% - reconcile to %action% %depotFile%",
+                    &[
+                        ("localfile", &entry.display),
+                        ("action", &entry.action),
+                        ("depotFile", &entry.depot),
+                    ],
+                )?;
+            } else {
+                let work_rev = format!("#{}", entry.rev);
+                send_message_line(
+                    stream,
+                    "335551148",
+                    "%localfile% - reconcile to %action% %depotFile%%workRev%",
+                    &[
+                        ("localfile", &entry.display),
+                        ("action", &entry.action),
+                        ("depotFile", &entry.depot),
+                        ("workRev", &work_rev),
+                        ("+type", &entry.kind),
+                    ],
+                )?;
+            }
+        } else if tagged::on() {
+            let fields = [
+                ("depotFile", entry.depot.as_str()),
+                ("clientFile", entry.local.as_str()),
+                ("localFile", entry.display.as_str()),
+                ("workRev", work_rev.as_str()),
+                ("action", entry.action.as_str()),
+                ("type", entry.kind.as_str()),
+            ];
+            tagged::record(stream, &fields)?;
+        } else {
+            let rev = entry.rev.to_string();
+            send_message_line(
+                stream,
+                "335551148",
+                "%localfile%#%rev% - opened for %action%",
+                &[
+                    ("localfile", &entry.display),
+                    ("rev", &rev),
+                    ("action", &entry.action),
+                ],
+            )?;
+        }
+    } else if tagged::on() {
+        let fields = [
+            ("depotFile", entry.depot.as_str()),
+            ("clientFile", entry.local.as_str()),
+            ("workRev", work_rev.as_str()),
+            ("action", entry.action.as_str()),
+            ("type", entry.kind.as_str()),
+        ];
+        tagged::record(stream, &fields)?;
+    } else {
+        let work_rev = format!("#{}", entry.rev);
+        send_message_line(
+            stream,
+            "318773544",
+            "%depotFile%%workRev% - opened for %action%",
+            &[
+                ("depotFile", &entry.depot),
+                ("workRev", &work_rev),
+                ("action", &entry.action),
+                ("+type", &entry.kind),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 impl Scan {
@@ -30000,10 +31693,20 @@ impl Scan {
         if self.names.is_empty() && found.is_empty() {
             return send_message_line(stream, "554769067", NOTHING, &[("argc", "")]);
         }
-        for (typed, name) in &self.names {
-            if !found.iter().any(|depot| depot_matches_strict(name, depot)) {
-                send_message_line(stream, "554769067", NOTHING, &[("argc", typed)])?;
-            }
+        let unmatched: Vec<&str> = self
+            .names
+            .iter()
+            .filter(|(_, name)| {
+                !found.iter().any(|depot| depot_matches_strict(name, depot))
+                    && !self.warned.iter().any(|depot| depot == name)
+            })
+            .map(|(typed, _)| typed.as_str())
+            .collect();
+        if unmatched.is_empty() && found.is_empty() && !self.warned.is_empty() {
+            return send_message_line(stream, "554769067", NOTHING, &[("argc", "")]);
+        }
+        for typed in unmatched {
+            send_message_line(stream, "554769067", NOTHING, &[("argc", typed)])?;
         }
         Ok(())
     }
@@ -30020,13 +31723,16 @@ fn start_scan(
     cwd: &str,
 ) -> std::io::Result<Option<Scan>> {
     let clean = msg.func() == Some("user-clean");
+    let status = msg.func() == Some("user-status");
     let mut scan = Scan {
-        preview: msg.func() == Some("user-status"),
+        preview: status,
+        status,
         dir: cwd.to_string(),
         ..Scan::default()
     };
     let args = msg.args();
     let mut rest = args.iter().map(|arg| String::from_utf8_lossy(arg));
+    let (mut subset, mut all, mut summary) = (false, false, false);
     while let Some(arg) = rest.next() {
         let Some(flags) = arg.strip_prefix('-') else { continue };
         if flags.starts_with('c') && !clean {
@@ -30036,9 +31742,18 @@ fn start_scan(
             }
             continue;
         }
+        if status && flags.contains('n') {
+            send_message_line(stream, "805379416", STATUS_USAGE, &[])?;
+            send_message_line(stream, "805379416", "Invalid option: -n.", &[])?;
+            send_release(stream)?;
+            return Ok(None);
+        }
         // `m` only saves work and `l` only names files: neither changes which.
         let known = |flag| match flag {
-            'n' | 'a' | 'e' | 'd' | 'm' | 'l' => true,
+            'n' if !status => true,
+            'f' if !clean => true,
+            'a' | 'e' | 'd' | 'm' | 'l' => true,
+            's' | 'A' if status => true,
             _ => false,
         };
         if flags.is_empty() || !flags.chars().all(known) {
@@ -30047,11 +31762,28 @@ fn start_scan(
             send_release(stream)?;
             return Ok(None);
         }
+        subset |= flags.contains(['a', 'e', 'd']);
+        all |= flags.contains('A');
+        summary |= flags.contains('s');
         scan.preview |= flags.contains('n');
         scan.relative |= flags.contains('l');
-        scan.add |= flags.contains('a');
-        scan.edit |= flags.contains('e');
-        scan.delete |= flags.contains('d');
+        scan.force |= flags.contains('f');
+        scan.summary |= flags.contains('s');
+        scan.restricted |= flags.contains(['a', 'e', 'd', 'A']);
+        scan.add |= flags.contains('a') || flags.contains('A');
+        scan.edit |= flags.contains('e') || flags.contains('A');
+        scan.delete |= flags.contains('d') || flags.contains('A');
+    }
+    if status && ((all && (subset || summary)) || (summary && subset)) {
+        send_message_line(stream, "805379416", STATUS_USAGE, &[])?;
+        send_release(stream)?;
+        return Ok(None);
+    }
+    if status && all {
+        scan.preview = false;
+        scan.add = true;
+        scan.edit = true;
+        scan.delete = true;
     }
     if !(scan.add || scan.edit || scan.delete) {
         (scan.add, scan.edit, scan.delete) = (true, true, true);
@@ -30091,7 +31823,12 @@ fn start_scan(
             (view.allows_local(name, cwd), view.root.clone())
         });
         if inside {
-            scan.names.push((name.clone(), depot_for(cwd, name)));
+            let depot = if name.starts_with("//") || is_pattern(name) {
+                depot_for(cwd, name)
+            } else {
+                depot_for_add(cwd, name)
+            };
+            scan.names.push((name.clone(), depot));
         } else {
             send_message_line(stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", name), ("root", &root)])?;
         }
@@ -30139,9 +31876,12 @@ fn refuse_wildcards(stream: &mut impl Write, name: &str) -> std::io::Result<()> 
     let mut refusal = Message::new();
     refusal
         .put("code0", "805378130")
-        .put("fmt0", "File names with [@#%*] in them can't be added.")
+        .put(
+            "fmt0",
+            "Can't add filenames with wildcards [@#%*] in them.\nUse -f option to force add.",
+        )
         .put("code1", "822156185")
-        .put("fmt1", "The name '%filename%' has one of [@#%*] in it.")
+        .put("fmt1", "The file named '%filename%' contains wildcards [@#%*].")
         .put("filename", name)
         .put("func", "client-Message");
     send(stream, &refusal)
@@ -30615,7 +32355,7 @@ fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) ->
         .put("server2", "61")
         .put("serverID", "")
         .put("revver", "10")
-        .put("tzoffset", "0");
+        .put("tzoffset", tz_offset_now().to_string());
     if security > 0 {
         m.put("security", security.to_string());
     }
@@ -30644,6 +32384,7 @@ fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) ->
 #[allow(clippy::too_many_arguments)]
 fn send_info(
     stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
     root: &str,
     peer: &Option<std::net::SocketAddr>,
     local: &Option<std::net::SocketAddr>,
@@ -30655,6 +32396,7 @@ fn send_info(
     client_root: &str,
     client_known: bool,
     case_handling: &str,
+    short: bool,
 ) -> std::io::Result<()> {
     let peer_str = peer.map(|p| p.to_string()).unwrap_or_default();
     let client_ip = peer
@@ -30662,30 +32404,61 @@ fn send_info(
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let server_str = advertised_addr(local);
 
-    let (date, _) = utc_now();
+    let now_secs = unix_now();
+    let date = fmt_date_time(now_secs);
+    let time_zone = timezone_suffix(now_secs);
+    let offset = tz_offset_at(now_secs).to_string();
     let uptime = format_uptime(started.elapsed().as_secs());
 
     if tagged::on() {
-        let mut fields = vec![("userName", user), ("clientName", if client_known { client } else { "*unknown*" })];
-        if client_known {
-            fields.push(("clientRoot", client_root));
+        let dataset_id = { state.read_ok().dataset_id.clone() };
+        let depot_stats = (tagged::forms() && !short).then(|| {
+            let st = state.read_ok();
+            format!("{};", depot_stats_head(&st, root))
+        });
+        let mut fields: Vec<(&str, &str)> = vec![("userName", user)];
+        if !short {
+            fields.push(("password", "enabled"));
         }
-        let (now, version) = (format!("{date} +0000 GMT"), format!("{SERVER_VERSION} ({SERVER_VERSION_DATE})"));
+        fields.push(("clientName", if client_known { client } else { "*unknown*" }));
+        if client_known && !short {
+            fields.push(("clientRoot", client_root));
+            fields.push(("clientLock", "none"));
+        }
+        fields.push(("clientCwd", cwd));
+        fields.push(("clientHost", host));
+        fields.push(("clientCase", case_handling));
+        let now = format!("{date} {time_zone}");
+        let version = format!("{SERVER_VERSION} ({SERVER_VERSION_DATE})");
         fields.extend([
-            ("clientCwd", cwd),
-            ("clientHost", host),
-            ("peerAddress", &peer_str),
-            ("clientAddress", &client_ip),
-            ("serverAddress", &server_str),
+            ("peerAddress", peer_str.as_str()),
+            ("clientAddress", client_ip.as_str()),
+            ("monitor", "enabled"),
+            ("serverAddress", server_str.as_str()),
             ("serverRoot", root),
-            ("serverDate", &now),
-            ("tzoffset", "0"),
-            ("serverUptime", &uptime),
-            ("serverVersion", &version),
+            ("serverDate", now.as_str()),
+            ("tzoffset", offset.as_str()),
+            ("serverUptime", uptime.as_str()),
+            ("serverVersion", version.as_str()),
             ("serverServices", "standard"),
+            ("datasetID", dataset_id.as_str()),
             ("serverLicense", "none"),
             ("caseHandling", case_handling),
+            ("allowStreamSpecInteg", "1"),
+            ("parentViewDefault", "inheritAll"),
+            ("unloadSupport", "disabled"),
+            ("extensionsSupport", "enabled"),
         ]);
+        if !short {
+            fields.extend([
+                ("resourcePressureLastUpdate", "0"),
+                ("resourcePressureCPU", "0"),
+                ("resourcePressureMem", "0"),
+            ]);
+        }
+        if let Some(depot_stats) = depot_stats.as_deref() {
+            fields.push(("depotStats", depot_stats));
+        }
         tagged::record(stream, &fields)?;
         return send_release(stream);
     }
@@ -30706,7 +32479,7 @@ fn send_info(
         stream,
         "301997174",
         "Server date: %serverDate% %serverTimeZone%",
-        &[("serverDate", &date), ("serverTimeZone", "+0000 GMT")],
+        &[("serverDate", &date), ("serverTimeZone", &time_zone)],
     )?;
     send_message_line(stream, "285220207", "Server uptime: %uptime%", &[("uptime", &uptime)])?;
     send_message_line(
@@ -30808,6 +32581,20 @@ fn make_work_rec(client: &str, user: &str, local: &str, depot: &str) -> Vec<u8> 
 /// Key for the per-client have table.
 fn have_key(client: &str, depot: &str) -> String {
     format!("{}\u{1}{}", client, depot)
+}
+
+/// A have row carries its path, revision and the moment it was recorded.
+fn remember_have(st: &mut State, key: String, local: String, rev: u32) {
+    st.have_time.insert(key.clone(), unix_now());
+    st.have.insert(key.clone(), local);
+    st.have_rev.insert(key, rev);
+}
+
+/// Drop all three halves of a have row together.
+fn forget_have(st: &mut State, key: &str) {
+    st.have.remove(key);
+    st.have_rev.remove(key);
+    st.have_time.remove(key);
 }
 
 /// Key for an open file. Two workspaces may use the same folder path on
@@ -31283,7 +33070,10 @@ fn outdated_for_submit(
             let head = stored_get(&st.files, depot)?;
             let had = st.have_rev.get(&have_key(client, depot)).copied();
             let adds = matches!(file.action.as_str(), "add" | "branch" | "move/add");
-            let changes = matches!(file.action.as_str(), "edit" | "integrate" | "delete" | "move/delete");
+            // A deletion needs no merge with newer revisions: the workspace
+            // content is never read, and the reference submits it directly.
+            // A move/delete still checks its source against the newer head.
+            let changes = matches!(file.action.as_str(), "edit" | "integrate" | "move/delete");
             let old = match had {
                 Some(had) => (adds || changes) && had < head.head_rev,
                 None => adds,
@@ -31350,8 +33140,7 @@ fn move_partner<'a>(st: &'a State, file: &OpenedFile) -> Option<&'a OpenedFile> 
 fn open_unshelved(st: &mut State, file: OpenedFile, base: u32) {
     if base > 0 {
         let hk = have_key(&file.client, &file.depot_file);
-        st.have.insert(hk.clone(), file.local_file.clone());
-        st.have_rev.insert(hk, base);
+        remember_have(st, hk, file.local_file.clone(), base);
     }
     st.opened.insert(file.key(), file);
 }
@@ -31419,6 +33208,119 @@ fn add_move_halves(st: &State, files: &mut Vec<OpenedFile>) {
         .cloned()
         .collect();
     files.extend(others);
+}
+
+/// The revert result line; a locked open is reported as unlocked as well.
+fn revert_result_fmt(locked: bool, result: &str) -> String {
+    let unlocked = if locked { "unlocked and " } else { "" };
+    format!("%depotFile%%haveRev% - was %action%, {unlocked}{result}")
+}
+
+/// Chooses the open files a revert names. The returned targets put every move's
+/// `move/delete` half before its `move/add` half, exactly as the reference
+/// reports them. For another client, naming only the source half of a move is
+/// not a revert: it is returned separately as "has been moved, not reverted".
+/// Our own client still pulls the partner along when either half is named.
+fn revert_operand_targets(
+    st: &State,
+    client: &str,
+    cwd: &str,
+    operands: &[String],
+    change: Option<u32>,
+    foreign: bool,
+) -> (Vec<OpenedFile>, Vec<OpenedFile>, Vec<String>) {
+    let depots: Vec<String> = operands.iter().map(|p| depot_for(cwd, p)).collect();
+    let locals: Vec<Option<String>> = operands
+        .iter()
+        .map(|p| (!p.starts_with("//")).then(|| local_for(cwd, p)))
+        .collect();
+    let candidates: Vec<OpenedFile> = st
+        .opened
+        .values()
+        .filter(|o| o.client.is_empty() || o.client == client)
+        .filter(|o| change.is_none_or(|n| o.change == n))
+        .cloned()
+        .collect();
+    let mut groups: Vec<Vec<OpenedFile>> = Vec::new();
+    let mut missed = Vec::new();
+    if operands.is_empty() {
+        let mut all = candidates;
+        all.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+        groups.push(all);
+    } else {
+        for (i, operand) in operands.iter().enumerate() {
+            let mut group: Vec<OpenedFile> = candidates
+                .iter()
+                .filter(|o| {
+                    let named = |path: &String| depot_matches(path, &o.local_file);
+                    o.local_file == *operand
+                        || depot_matches(&depots[i], &o.depot_file)
+                        || locals[i].as_ref().is_some_and(named)
+                })
+                .cloned()
+                .collect();
+            if group.is_empty() {
+                missed.push(operand.clone());
+            }
+            group.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+            groups.push(group);
+        }
+    }
+    let mut specials = Vec::new();
+    if foreign {
+        let mut special_keys = HashSet::new();
+        for group in &groups {
+            let keys: HashSet<String> = group.iter().map(OpenedFile::key).collect();
+            for file in group.iter().filter(|file| file.action == "move/delete") {
+                let paired_within = move_partner(st, file).is_some_and(|partner| keys.contains(&partner.key()));
+                if !paired_within && special_keys.insert(file.key()) {
+                    specials.push(file.clone());
+                }
+            }
+        }
+    }
+    let mut targets = Vec::new();
+    let mut emitted = HashSet::new();
+    for group in groups {
+        let keys: HashSet<String> = group.iter().map(OpenedFile::key).collect();
+        for file in group {
+            if emitted.contains(&file.key()) {
+                continue;
+            }
+            match file.action.as_str() {
+                "move/add" => {
+                    if let Some(source) = move_partner(st, &file) {
+                        if source.client.is_empty() || source.client == client {
+                            if emitted.insert(source.key()) {
+                                targets.push(source.clone());
+                            }
+                        }
+                    }
+                    if emitted.insert(file.key()) {
+                        targets.push(file);
+                    }
+                }
+                "move/delete" => {
+                    let partner = move_partner(st, &file)
+                        .filter(|partner| !foreign || keys.contains(&partner.key()));
+                    if let Some(partner) = partner {
+                        if emitted.insert(file.key()) {
+                            targets.push(file);
+                        }
+                        if emitted.insert(partner.key()) {
+                            targets.push(partner.clone());
+                        }
+                    }
+                }
+                _ => {
+                    if emitted.insert(file.key()) {
+                        targets.push(file);
+                    }
+                }
+            }
+        }
+    }
+    (targets, specials, missed)
 }
 
 /// Why `opened` cannot be submitted: half of a move would leave the file under
@@ -31507,12 +33409,8 @@ fn refuse_change_file(stream: &mut impl Write, path: &str) -> std::io::Result<()
 /// A submitted changelist keeps no shelf, so its shelved files would be lost.
 fn shelf_blocks_submit(st: &State, change: u32) -> Option<String> {
     let record = st.changes.get(&change)?;
-    (!record.shelved.is_empty() || !record.shelf_specs.is_empty()).then(|| {
-        format!(
-            "Change {change} still has a shelf, which a submit would lose. \
-             Delete it with 'shelve -d -c {change}', then submit again."
-        )
-    })
+    (!record.shelved.is_empty() || !record.shelf_specs.is_empty())
+        .then(|| format!("Change {change} has shelved files --  cannot submit."))
 }
 
 /// Unresolved records that block submitting any of the selected open files.
@@ -31586,6 +33484,15 @@ fn purge_client_workspace_state(st: &mut State, client: &str) {
         .collect();
     for key in rev_keys {
         st.have_rev.remove(&key);
+    }
+    let time_keys: Vec<String> = st
+        .have_time
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for key in time_keys {
+        st.have_time.remove(&key);
     }
     remove_resolves_for_client(st, client);
 }
@@ -32659,6 +34566,16 @@ fn resolve_range(st: &State, rec: &ResolveRecord) -> String {
     }
 }
 
+/// How the structured resolve preview describes the work. `raw` selects the
+/// two-way comparison used for binary sides and direct `-at`/`-ay` picks.
+fn resolve_meta(content: bool, raw: bool) -> (&'static str, &'static str) {
+    if content {
+        ("c", if raw { "2wayraw" } else { "3waytext" })
+    } else {
+        ("c", "")
+    }
+}
+
 /// One of the texts a client shows when it asks its user itself.
 fn prompt_text(code: u32, text: &str) -> Vec<u8> {
     let mut out = Vec::new();
@@ -32865,12 +34782,22 @@ fn resolve_by_client(
             base_name,
         )
     };
-    let code = if taken || binary { ("318773573", "vs") } else { ("318773575", "merging") };
+    let raw = taken || binary;
+    let code = if raw { ("318773573", "vs") } else { ("318773575", "merging") };
+    let resolve_type = if rec.kind.is_empty() { "content" } else { rec.kind.as_str() };
+    let (resolve_flag, content_type) = resolve_meta(rec.kind.is_empty(), raw);
     send_message_line(
         stream,
         code.0,
         &format!("%localPath% - {} %fromFile%%fromRev%", code.1),
-        &[("localPath", &rec.local), ("fromFile", &rec.source_depot), ("fromRev", &range)],
+        &[
+            ("localPath", &rec.local),
+            ("fromFile", &rec.source_depot),
+            ("fromRev", &range),
+            ("+resolveType", resolve_type),
+            ("+resolveFlag", resolve_flag),
+            ("+contentResolveType", content_type),
+        ],
     )?;
     // Only a file opened for edit is the user's to change.
     let taken_over = state.read_ok().opened.get(&open_key(client, &rec.local)).is_some_and(|open| open.action == "integrate");
@@ -33111,7 +35038,7 @@ fn read_resolve_upload(
 
 /// Format a timestamp the way `p4 diff -du` headers do.
 fn fmt_diff_date(t: i64) -> String {
-    format!("{}.000000000 0000", fmt_date_time(t).replace('/', "-"))
+    datetime::fmt_diff_date(t)
 }
 
 /// Render a local path relative to the workspace root.
@@ -33133,11 +35060,16 @@ fn basename_eq(left: &str, right: &str) -> bool {
     names_equal(basename(left), basename(right))
 }
 
-/// Whether an unqualified name such as `file.txt` equals the last component of
-/// `depot`. An operand with a folder in it names one place and never matches a
-/// file of the same name elsewhere.
+/// Whether an unqualified name such as `file.txt` or `*.txt` matches the last
+/// component of `depot`. An operand with a folder in it names one place and
+/// never matches a file of the same name elsewhere.
 fn bare_name_eq(operand: &str, depot: &str) -> bool {
-    !operand.contains('/') && basename_eq(operand, depot)
+    !operand.contains('/')
+        && if operand.contains('*') {
+            depot_matches_strict(operand, basename(depot))
+        } else {
+            basename_eq(operand, depot)
+        }
 }
 
 /// Whether a filespec operand names `depot`, read as a path from `cwd` through
@@ -33253,7 +35185,6 @@ fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
         "user-files"
             | "user-print"
             | "user-filelog"
-            | "user-sizes"
             | "user-changes"
             | "user-changelists"
     ) {
@@ -33267,10 +35198,24 @@ fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
         }
         if let Ok(arg) = std::str::from_utf8(value) {
             if arg.contains('/') && !arg.starts_with(['-', '@']) {
-                *value = depot_for(cwd, arg).into_bytes();
+                let resolved = depot_for(cwd, arg);
+                TYPED_LISTING_OPERANDS
+                    .with(|operands| operands.borrow_mut().push((resolved.clone(), arg.to_string())));
+                *value = resolved.into_bytes();
             }
         }
     }
+}
+
+fn typed_listing_operand(resolved: &str) -> String {
+    TYPED_LISTING_OPERANDS.with(|operands| {
+        operands
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(path, _)| path == resolved)
+            .map_or_else(|| resolved.to_string(), |(_, typed)| typed.clone())
+    })
 }
 
 /// The value following a `-x` flag, as text.
@@ -33706,7 +35651,7 @@ fn send_depots(
     state: &Arc<RwLock<State>>,
     user: &str,
 ) -> std::io::Result<()> {
-    let (_, date) = utc_now();
+    let (_, date) = local_now();
     let stored: Vec<DepotRecord> = { state.read_ok().depots.values().cloned().collect() };
     let has_default = stored.iter().any(|d| d.name == "depot");
     let mut records = stored;
@@ -33756,6 +35701,1169 @@ fn send_depots(
         )?;
     }
     send_release(stream)
+}
+
+const VERIFY_USAGE: &str = "Usage: verify [ -m maxRevs ] [ -q -s --compressed 0|1 ] [ [ -q -Z ] | [ -t --only BAD|MISSING -r -z ] | [ -u | -v | -z | --only BAD|MISSING ] ] | [ -R ] [ -X ] [ -U | -S | -A ] [ -b batch ] files...";
+const VERIFY_R_USAGE: &str = "Usage: verify -R [ -m maxRevs ] [ -q -s ] [ -v | --only BAD|MISSING ] ] [ -X ] [ -b batch ] files...";
+const VERIFY_ROW_FMT: &str = "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]";
+const VERIFY_ERROR_FMT: &str = "%depotFile%%depotRev% - %action% %change% (%type%) %digest% %status%";
+const VERIFY_ERROR_CODE: &str = "922753754";
+
+#[derive(Default)]
+struct VerifyOptions {
+    /// `-m`: 0 means no limit, as with the reference.
+    max: usize,
+    quiet: bool,
+    size: bool,
+    compressed: u32,
+    storage: bool,
+    replica: bool,
+    replica_only: bool,
+    only: Option<String>,
+    repair: bool,
+    skip_exclusive: bool,
+    unload: bool,
+    shelf: bool,
+    archive: bool,
+    update_missing: bool,
+    update_all: bool,
+    avoid_duplicate: bool,
+    batch: usize,
+}
+
+enum VerifyArgError {
+    UsageOnly,
+    RepairUsageOnly,
+    UsageThenMissing,
+    InvalidOption(String),
+    OptionNeedsInteger(&'static str),
+    OptionNeedsArgument(&'static str),
+}
+
+fn verify_parse_integer(value: Option<&str>) -> Option<usize> {
+    let text = value?.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let text = text.strip_prefix('+').unwrap_or(text);
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), VerifyArgError> {
+    let mut options = VerifyOptions::default();
+    let mut operands = Vec::new();
+    let mut at = 0;
+    while at < args.len() {
+        let arg = &args[at];
+        at += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            let mut take_value = |inline: Option<String>| -> Result<String, VerifyArgError> {
+                if let Some(value) = inline {
+                    return Ok(value);
+                }
+                if at < args.len() {
+                    let value = args[at].clone();
+                    at += 1;
+                    Ok(value)
+                } else {
+                    Err(VerifyArgError::OptionNeedsArgument(if name == "compressed" {
+                        "--compressed"
+                    } else {
+                        "--only"
+                    }))
+                }
+            };
+            match name {
+                "compressed" => {
+                    let value = take_value(inline)?;
+                    let Some(number) = verify_parse_integer(Some(&value)) else {
+                        return Err(VerifyArgError::OptionNeedsInteger("--compressed"));
+                    };
+                    options.compressed = number as u32;
+                }
+                "only" => {
+                    let value = take_value(inline)?;
+                    match value.as_str() {
+                        "BAD" => options.only = Some("BAD!".to_string()),
+                        "MISSING" => options.only = Some("MISSING!".to_string()),
+                        _ => {
+                            return Err(if at >= args.len() {
+                                VerifyArgError::UsageThenMissing
+                            } else {
+                                VerifyArgError::UsageOnly
+                            });
+                        }
+                    }
+                }
+                _ => return Err(VerifyArgError::InvalidOption(format!("--{name}"))),
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                let start = index;
+                let flag = chars[index];
+                index += 1;
+                match flag {
+                    'm' | 'b' => {
+                        let attached: String = chars[index..].iter().collect();
+                        index = chars.len();
+                        let value = if !attached.is_empty() {
+                            Some(attached)
+                        } else if at < args.len() {
+                            let value = args[at].clone();
+                            at += 1;
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        let Some(value) = value else {
+                            return Err(VerifyArgError::OptionNeedsArgument(if flag == 'm' { "-m" } else { "-b" }));
+                        };
+                        let Some(number) = verify_parse_integer(Some(&value)) else {
+                            return Err(VerifyArgError::OptionNeedsInteger(if flag == 'm' { "-m" } else { "-b" }));
+                        };
+                        if flag == 'm' {
+                            options.max = number;
+                        } else {
+                            options.batch = number;
+                        }
+                    }
+                    'q' => options.quiet = true,
+                    's' => options.size = true,
+                    'z' => options.avoid_duplicate = true,
+                    'r' => options.replica_only = true,
+                    'u' => options.update_missing = true,
+                    'v' => options.update_all = true,
+                    't' => options.replica = true,
+                    'R' => options.repair = true,
+                    'X' => options.skip_exclusive = true,
+                    'U' => options.unload = true,
+                    'S' => options.shelf = true,
+                    'A' => options.archive = true,
+                    'Z' => options.storage = true,
+                    _ => {
+                        let rest: String = chars[start..].iter().collect();
+                        return Err(VerifyArgError::InvalidOption(format!("-{rest}")));
+                    }
+                }
+            }
+            continue;
+        }
+        operands.push(arg.clone());
+        operands.extend(args[at..].iter().cloned());
+        break;
+    }
+    let modes = usize::from(options.unload)
+        + usize::from(options.shelf)
+        + usize::from(options.archive);
+    let generic_conflict = (options.update_missing && options.update_all)
+        || (options.avoid_duplicate && (options.update_missing || options.update_all))
+        || (options.only.is_some() && (options.update_missing || options.update_all || options.storage))
+        || modes > 1
+        || (options.shelf && (options.update_missing || options.avoid_duplicate || options.storage))
+        || (options.storage
+            && (options.update_missing
+                || options.update_all
+                || options.avoid_duplicate
+                || options.size
+                || options.skip_exclusive
+                || options.shelf
+                || options.archive
+                || options.only.is_some()))
+        || (options.replica && (options.update_missing || options.update_all))
+        || (options.replica_only && !options.replica);
+    if generic_conflict {
+        return Err(VerifyArgError::UsageOnly);
+    }
+    let repair_conflict = options.repair
+        && (options.unload
+            || options.shelf
+            || options.archive
+            || options.storage
+            || options.replica
+            || options.update_missing
+            || options.avoid_duplicate);
+    if repair_conflict {
+        return Err(VerifyArgError::RepairUsageOnly);
+    }
+    Ok((options, operands))
+}
+
+fn verify_send_error(stream: &mut impl Write, error: VerifyArgError) -> std::io::Result<()> {
+    match error {
+        VerifyArgError::UsageOnly => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])
+        }
+        VerifyArgError::RepairUsageOnly => {
+            send_message_line(stream, "805379416", VERIFY_R_USAGE, &[])
+        }
+        VerifyArgError::UsageThenMissing => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(stream, "805372935", "Missing/wrong number of arguments.", &[])
+        }
+        VerifyArgError::InvalidOption(option) => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(
+                stream,
+                "822150148",
+                "Invalid option: %option%.",
+                &[("option", &option)],
+            )
+        }
+        VerifyArgError::OptionNeedsInteger(option) => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(
+                stream,
+                "822150149",
+                "Option: %option% needs a non-negative integer argument.",
+                &[("option", option)],
+            )
+        }
+        VerifyArgError::OptionNeedsArgument(option) => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(
+                stream,
+                "822150149",
+                "Option: %option% needs argument.",
+                &[("option", option)],
+            )
+        }
+    }
+}
+
+/// Whether `user` may run verify: an administrator somewhere or a super user.
+/// The per-file checks then decide which requested paths may be verified.
+fn verify_has_admin_anywhere(st: &State, user: &str) -> bool {
+    if is_admin_user(st, user) {
+        return true;
+    }
+    protects::rules(&st.protects).any(|(_, rule)| {
+        !rule.exclude
+            && matches!(rule.mode, "admin" | "super")
+            && protects::applies(st, &rule, user)
+    })
+}
+
+fn require_verify_admin(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    user: &str,
+) -> std::io::Result<bool> {
+    let ok = {
+        let st = state.read_ok();
+        verify_has_admin_anywhere(&st, user)
+    };
+    if !ok {
+        deny_permission(stream)?;
+        send_release(stream)?;
+    }
+    Ok(ok)
+}
+
+enum VerifyAccess {
+    Allowed,
+    ListDenied,
+    PermissionDenied,
+}
+
+/// The reference verify permission gate for one depot path: list access is
+/// required first, then read access and administrator rights on the path.
+/// A denied right or lower level is refused rather than leaking a digest.
+fn verify_access(st: &State, user: &str, depot: &str) -> VerifyAccess {
+    if is_super_user(st, user) {
+        return VerifyAccess::Allowed;
+    }
+    if !has_list_access(st, user, depot) {
+        return VerifyAccess::ListDenied;
+    }
+    let can_read = has_read_access(st, user, depot);
+    let can_verify = matches!(protection_for(st, user, depot), Some("admin") | Some("super"));
+    if !can_read || !can_verify {
+        return VerifyAccess::PermissionDenied;
+    }
+    VerifyAccess::Allowed
+}
+
+fn verify_selector_split(typed: &str) -> (&str, Option<&str>) {
+    match typed.find(['#', '@']) {
+        Some(at) => (&typed[..at], Some(&typed[at..])),
+        None => (typed, None),
+    }
+}
+
+fn verify_operand_specific(typed: &str) -> bool {
+    let (path, _) = verify_selector_split(typed);
+    !path.is_empty() && !typed.starts_with(['#', '@']) && !is_pattern(path)
+}
+
+fn verify_pending_change(state: &Arc<RwLock<State>>, typed: &str) -> Option<u32> {
+    let (_, selector) = verify_selector_split(typed);
+    let selector = selector?.strip_prefix('@')?;
+    let st = state.read_ok();
+    for part in selector.split(',') {
+        let part = part.strip_prefix('@').unwrap_or(part);
+        let Some(token) = part.strip_prefix('=') else {
+            continue;
+        };
+        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(number) = token.parse::<u32>() else {
+            continue;
+        };
+        if st
+            .changes
+            .get(&number)
+            .is_some_and(|change| matches!(change.status.as_str(), "pending" | "shelved"))
+        {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn verify_range_error(stream: &mut impl Write) -> std::io::Result<()> {
+    send_message_line(stream, "805378146", "A revision range cannot be used here.", &[])
+}
+
+fn verify_list_denied(stream: &mut impl Write, typed: &str, specific: bool) -> std::io::Result<()> {
+    if specific {
+        send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - protected namespace - access denied.",
+            &[("pattern", typed)],
+        )
+    } else {
+        send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no such file(s).",
+            &[("pattern", typed)],
+        )
+    }
+}
+
+fn verify_permission_denied(stream: &mut impl Write, typed: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "554768753",
+        "[%argc% - no|No] permission for operation on file(s).",
+        &[("argc", typed)],
+    )
+}
+
+struct VerifyContent {
+    digest: String,
+    file_size: u64,
+    expected_digest: String,
+    expected_size: u64,
+    status: &'static str,
+}
+
+/// Digest, size and status for one revision or shelf body. Unreadable or
+/// absent bodies are MISSING!; a readable body that disagrees with the saved
+/// digest is BAD! and shows the computed digest plus the expected fields.
+fn verify_content(
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    stored_size: u64,
+    stored_digest: &str,
+) -> VerifyContent {
+    let (computed_digest, file_size) = if !content.is_empty() {
+        (md5_hex(content), content.len() as u64)
+    } else if !content_id.is_empty() {
+        match read_blob(root, content_id) {
+            Ok(data) => (md5_hex(&data), data.len() as u64),
+            Err(_) => {
+                return VerifyContent {
+                    digest: stored_digest.to_string(),
+                    file_size: stored_size,
+                    expected_digest: stored_digest.to_string(),
+                    expected_size: stored_size,
+                    status: "MISSING!",
+                };
+            }
+        }
+    } else if stored_size == 0 {
+        (md5_hex(b""), 0)
+    } else {
+        return VerifyContent {
+            digest: stored_digest.to_string(),
+            file_size: stored_size,
+            expected_digest: stored_digest.to_string(),
+            expected_size: stored_size,
+            status: "MISSING!",
+        };
+    };
+    let expected_digest = if stored_digest.is_empty() {
+        computed_digest.clone()
+    } else {
+        stored_digest.to_string()
+    };
+    let expected_size = if stored_size == 0 && file_size > 0 { file_size } else { stored_size };
+    let bad = !expected_digest.eq_ignore_ascii_case(&computed_digest);
+    VerifyContent {
+        digest: if bad { computed_digest } else { expected_digest.clone() },
+        file_size,
+        expected_digest,
+        expected_size,
+        status: if bad { "BAD!" } else { "" },
+    }
+}
+
+fn verify_revision_content(root: &str, file: &FileRecord, rev: u32) -> VerifyContent {
+    let expected = content_digest_at_revision(file, rev).unwrap_or_default().to_string();
+    let Some(body) = content_ref_at_revision(file, rev) else {
+        return VerifyContent {
+            digest: expected.clone(),
+            file_size: 0,
+            expected_digest: expected,
+            expected_size: 0,
+            status: "MISSING!",
+        };
+    };
+    verify_content(root, &body.content, &body.content_id, body.content_size, &expected)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_send_row(
+    stream: &mut impl Write,
+    depot: &str,
+    rev: &str,
+    action: &str,
+    change: &str,
+    kind: &str,
+    check: &VerifyContent,
+) -> std::io::Result<()> {
+    let file_size = check.file_size.to_string();
+    let expected_size = check.expected_size.to_string();
+    if check.status.is_empty() {
+        return send_message_line(
+            stream,
+            "385882474",
+            VERIFY_ROW_FMT,
+            &[
+                ("depotFile", depot),
+                ("depotRev", rev),
+                ("action", action),
+                ("change", change),
+                ("type", kind),
+                ("digest", &check.digest),
+                ("fileSize", &file_size),
+                ("expectedDigest", &check.expected_digest),
+                ("expectedFileSize", &expected_size),
+                ("status", ""),
+            ],
+        );
+    }
+    if tagged::on() && !tagged::forms() {
+        let tagged_rev = rev.strip_prefix('#').unwrap_or(rev);
+        let tagged_change = change.strip_prefix("change ").unwrap_or(change);
+        return tagged::record(
+            stream,
+            &[
+                ("depotFile", depot),
+                ("rev", tagged_rev),
+                ("action", action),
+                ("change", tagged_change),
+                ("type", kind),
+                ("digest", &check.digest),
+                ("fileSize", &file_size),
+                ("status", check.status),
+                ("expectedDigest", &check.expected_digest),
+                ("expectedFileSize", &expected_size),
+            ],
+        );
+    }
+    send_message_line(
+        stream,
+        VERIFY_ERROR_CODE,
+        VERIFY_ERROR_FMT,
+        &[
+            ("depotFile", depot),
+            ("depotRev", rev),
+            ("action", action),
+            ("change", change),
+            ("type", kind),
+            ("digest", &check.digest),
+            ("fileSize", &file_size),
+            ("expectedDigest", &check.expected_digest),
+            ("expectedFileSize", &expected_size),
+            ("status", check.status),
+        ],
+    )
+}
+
+struct VerifyRow {
+    depot: String,
+    rev: u32,
+    action: String,
+    change: u32,
+    kind: String,
+    check: VerifyContent,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    options: &VerifyOptions,
+    typed: &str,
+) -> std::io::Result<()> {
+    if typed.is_empty() {
+        return send_message_line(
+            stream,
+            "805378144",
+            "An empty string is not allowed as a file name.",
+            &[],
+        );
+    }
+    if options.shelf {
+        return verify_shelf_operand(stream, state, root, (client, user, cwd), options, typed);
+    }
+    if verify_pending_change(state, typed).is_some() {
+        return send_message_line(
+            stream,
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+            &[],
+        );
+    }
+    let pick = match pick::Pick::parse(&state.read_ok(), client, cwd, typed) {
+        Ok(pick) => pick,
+        Err(refusal) => return pick::refuse(stream, &refusal),
+    };
+    if options.unload && !options.storage {
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, false)
+        };
+        if refusal.0 == "838998116" {
+            return pick::refuse(stream, &refusal);
+        }
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no such unloaded client(s), label(s), or task stream(s).",
+            &[("pattern", typed)],
+        );
+    }
+    if options.archive {
+        return verify_archive_operand(stream, state, client, user, typed, &pick);
+    }
+    pick.load(state, root, true);
+    let specific = verify_operand_specific(typed);
+    let (rows, allowed_files, had_revisions, live_revisions, list_denied, permission_denied) = {
+        let st = state.read_ok();
+        let files = pick.files(&st);
+        let mut allowed_files = false;
+        let mut had_revisions = false;
+        let mut live_revisions = false;
+        let mut list_denied = 0usize;
+        let mut permission_denied = 0usize;
+        let mut rows = Vec::new();
+        let mut left = if options.max == 0 { usize::MAX } else { options.max };
+        for (depot, file) in files {
+            match verify_access(&st, user, depot) {
+                VerifyAccess::Allowed => {}
+                VerifyAccess::ListDenied => {
+                    list_denied += 1;
+                    continue;
+                }
+                VerifyAccess::PermissionDenied => {
+                    permission_denied += 1;
+                    continue;
+                }
+            }
+            allowed_files = true;
+            let revisions = pick.revisions(&st, depot, file, true);
+            if !revisions.is_empty() {
+                had_revisions = true;
+            }
+            let kind = if file.head_type.is_empty() { "text".to_string() } else { file.head_type.clone() };
+            for (rev, action, change) in revisions {
+                if deletes_file(action) {
+                    continue;
+                }
+                live_revisions = true;
+                if options.skip_exclusive && kind.contains("+X") {
+                    continue;
+                }
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                let check = verify_revision_content(root, file, rev);
+                let keep = match &options.only {
+                    Some(only) => check.status == only,
+                    None => !options.quiet || !check.status.is_empty(),
+                };
+                if keep {
+                    rows.push(VerifyRow {
+                        depot: depot.clone(),
+                        rev,
+                        action: action.to_string(),
+                        change,
+                        kind: kind.clone(),
+                        check,
+                    });
+                }
+            }
+        }
+        (
+            rows,
+            allowed_files,
+            had_revisions,
+            live_revisions,
+            list_denied,
+            permission_denied,
+        )
+    };
+    if !allowed_files {
+        if permission_denied > 0 {
+            return verify_permission_denied(stream, typed);
+        }
+        if list_denied > 0 {
+            return verify_list_denied(stream, typed, specific);
+        }
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, false)
+        };
+        return pick::refuse(stream, &refusal);
+    }
+    if !had_revisions {
+        if pick.none() {
+            return send_message_line(
+                stream,
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+                &[("argc", typed)],
+            );
+        }
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, true)
+        };
+        return pick::refuse(stream, &refusal);
+    }
+    if !live_revisions {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
+    }
+    if options.update_missing {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
+    }
+    for row in rows {
+        let rev = format!("#{}", row.rev);
+        let change = format!("change {}", row.change);
+        verify_send_row(stream, &row.depot, &rev, &row.action, &change, &row.kind, &row.check)?;
+    }
+    Ok(())
+}
+
+fn verify_warning(
+    stream: &mut impl Write,
+    code: &str,
+    fmt: &str,
+    typed: &str,
+) -> std::io::Result<()> {
+    send_message_line(stream, code, fmt, &[("argc", typed)])
+}
+
+fn verify_archive_selector_warning(
+    stream: &mut impl Write,
+    typed: &str,
+    selector: &str,
+) -> std::io::Result<()> {
+    use revision::{Compare, SelectorKind};
+    if let Some(body) = selector.strip_prefix('#') {
+        let parts: Vec<&str> = body
+            .split(',')
+            .map(|part| part.strip_prefix('#').unwrap_or(part))
+            .collect();
+        let is_head = |part: &str| part.strip_prefix('=').unwrap_or(part) == "head";
+        let is_have = |part: &str| part.strip_prefix('=').unwrap_or(part) == "have";
+        if parts.iter().all(|part| is_head(part)) {
+            return send_message_line(
+                stream,
+                "554768758",
+                "[%argc% - file(s)|File(s)] already have digests.",
+                &[("argc", typed)],
+            );
+        }
+        if parts.iter().any(|part| is_have(part)) {
+            if parts.len() > 1 && parts.iter().all(|part| is_have(part)) {
+                return send_message_line(
+                    stream,
+                    "554768758",
+                    "[%argc% - file(s)|File(s)] already have digests.",
+                    &[("argc", typed)],
+                );
+            }
+            return send_message_line(
+                stream,
+                "554768760",
+                "[%argc% - file(s)|File(s)] not on client.",
+                &[("argc", typed)],
+            );
+        }
+        let first = parts[0];
+        let first_value = first.strip_prefix('=').unwrap_or(first);
+        if first_value == "head" {
+            if parts[1..].iter().any(|part| part.starts_with('=')) {
+                return verify_warning(
+                    stream,
+                    "554768782",
+                    "[%argc% - no|No] file(s) at that revision.",
+                    typed,
+                );
+            }
+            return verify_warning(
+                stream,
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+                typed,
+            );
+        }
+        if first.starts_with('=') {
+            return verify_warning(
+                stream,
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+                typed,
+            );
+        }
+        if let (Some(op), _) = revision::split_compare(first) {
+            return match op {
+                Compare::Lt | Compare::Le => verify_warning(
+                    stream,
+                    "554768788",
+                    "[%argc% - no|No] revision(s) below that revision.",
+                    typed,
+                ),
+                Compare::Gt | Compare::Ge => verify_warning(
+                    stream,
+                    "554768777",
+                    "[%argc% - no|No] revision(s) above that revision.",
+                    typed,
+                ),
+                Compare::Eq => verify_warning(
+                    stream,
+                    "554768782",
+                    "[%argc% - no|No] file(s) at that revision.",
+                    typed,
+                ),
+            };
+        }
+        let (code, text) = if parts.len() > 1 {
+            (
+                "554768777",
+                "[%argc% - no|No] revision(s) above that revision.",
+            )
+        } else {
+            (
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+            )
+        };
+        return verify_warning(stream, code, text, typed);
+    }
+    let Some(shape) = revision::selector_shape(selector) else {
+        return verify_warning(stream, "554768759", "[%argc% - no|No] such file(s).", typed);
+    };
+    let date_warning = |op: Option<Compare>| match op {
+        Some(Compare::Lt) => (
+            "554768785",
+            "[%argc% - no|No] revision(s) before that date.",
+        ),
+        Some(Compare::Gt | Compare::Ge) => (
+            "554768774",
+            "[%argc% - no|No] revision(s) after that date.",
+        ),
+        _ => ("554768779", "[%argc% - no|No] file(s) as of that date."),
+    };
+    let warning = match shape.kind {
+        SelectorKind::Rev => (
+            "554768788",
+            "[%argc% - no|No] revision(s) below that revision.",
+        ),
+        SelectorKind::Time if shape.op.is_none() && shape.range => (
+            "554768774",
+            "[%argc% - no|No] revision(s) after that date.",
+        ),
+        SelectorKind::Time => date_warning(shape.op),
+        SelectorKind::Change => match shape.op {
+            Some(Compare::Lt) => (
+                "554768784",
+                "[%argc% - no|No] revision(s) below those at that changelist number.",
+            ),
+            Some(Compare::Gt | Compare::Ge) => (
+                "554768773",
+                "[%argc% - no|No] revision(s) above those at that changelist number.",
+            ),
+            Some(Compare::Eq | Compare::Le) => (
+                "554768778",
+                "[%argc% - no|No] file(s) at that changelist number.",
+            ),
+            None if shape.range && !shape.equal_range => (
+                "554768773",
+                "[%argc% - no|No] revision(s) above those at that changelist number.",
+            ),
+            None => (
+                "554768778",
+                "[%argc% - no|No] file(s) at that changelist number.",
+            ),
+        },
+    };
+    verify_warning(stream, warning.0, warning.1, typed)
+}
+
+fn verify_archive_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    client: &str,
+    user: &str,
+    typed: &str,
+    pick: &pick::Pick,
+) -> std::io::Result<()> {
+    let (_, selector) = verify_selector_split(typed);
+    let specific = verify_operand_specific(typed);
+    let (files_empty, allowed, list_denied, permission_denied) = {
+        let st = state.read_ok();
+        let files = pick.files(&st);
+        let mut allowed = false;
+        let mut list_denied = 0usize;
+        let mut permission_denied = 0usize;
+        for (depot, _) in &files {
+            match verify_access(&st, user, depot) {
+                VerifyAccess::Allowed => allowed = true,
+                VerifyAccess::ListDenied => list_denied += 1,
+                VerifyAccess::PermissionDenied => permission_denied += 1,
+            }
+        }
+        (files.is_empty(), allowed, list_denied, permission_denied)
+    };
+    if files_empty {
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, false)
+        };
+        if refusal.0 == "838998116" {
+            return pick::refuse(stream, &refusal);
+        }
+        if let Some(selector) = selector {
+            return verify_archive_selector_warning(stream, typed, selector);
+        }
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
+    }
+    if specific && permission_denied > 0 {
+        return verify_permission_denied(stream, typed);
+    }
+    if specific && list_denied > 0 {
+        return verify_list_denied(stream, typed, true);
+    }
+    if !specific && !allowed && permission_denied > 0 && list_denied == 0 {
+        return verify_permission_denied(stream, typed);
+    }
+    if let Some(selector) = selector {
+        return verify_archive_selector_warning(stream, typed, selector);
+    }
+    send_message_line(
+        stream,
+        "554768759",
+        "%pattern% - file(s) already have digests.",
+        &[("pattern", typed)],
+    )
+}
+
+fn verify_shelf_miss(
+    stream: &mut impl Write,
+    typed: &str,
+    selection: ShelfSelection,
+) -> std::io::Result<()> {
+    match selection {
+        ShelfSelection::InvalidReference { path, client } => send_message_line(
+            stream,
+            "838998116",
+            "%path% - must refer to client '%client%' or a depot.",
+            &[("path", &path), ("client", &client)],
+        ),
+        ShelfSelection::NotInView => send_message_line(
+            stream,
+            "554768759",
+            "%path% - file(s) not in client view.",
+            &[("path", typed)],
+        ),
+        ShelfSelection::EmptyShelf => send_message_line(
+            stream,
+            "554768759",
+            "%path% - no file(s) at that changelist number.",
+            &[("path", typed)],
+        ),
+        _ => send_message_line(
+            stream,
+            "554768759",
+            "%path% - no such file(s).",
+            &[("path", typed)],
+        ),
+    }
+}
+
+fn resolve_verify_shelf_path(
+    state: &Arc<RwLock<State>>,
+    cwd: &str,
+    path: &str,
+) -> Result<(String, bool), ShelfSelection> {
+    if path.is_empty() {
+        return Ok(("//...".to_string(), false));
+    }
+    if path.starts_with("//") {
+        let first = path.trim_start_matches("//").split('/').next().unwrap_or_default();
+        let client = VIEW_CTX.with(|view| view.borrow().client.clone());
+        if !client.is_empty() && first == client {
+            return match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+                Some(depot) => Ok((depot, true)),
+                None => Err(ShelfSelection::NotInView),
+            };
+        }
+        let known_depot = first == "depot" || first == "..." || {
+            let st = state.read_ok();
+            stored_get(&st.depots, first).is_some()
+        };
+        if known_depot {
+            return Ok((path.to_string(), false));
+        }
+        return Err(ShelfSelection::InvalidReference {
+            path: path.to_string(),
+            client,
+        });
+    }
+    match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+        Some(depot) => Ok((depot, true)),
+        None => Err(ShelfSelection::NotInView),
+    }
+}
+
+/// Verify shelved revisions named by `@=change` selectors or by path.
+fn verify_shelf_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    options: &VerifyOptions,
+    typed: &str,
+) -> std::io::Result<()> {
+    let (path_part, selector) = verify_selector_split(typed);
+    let selector = selector.unwrap_or("");
+    let mut exact_change = None;
+    let mut unmatched_selector = false;
+    if !selector.is_empty() {
+        if selector.contains(',') {
+            return verify_range_error(stream);
+        }
+        if let Err(refusal) = pick::Pick::parse(&state.read_ok(), client, cwd, typed) {
+            return pick::refuse(stream, &refusal);
+        }
+        if let Some(token) = selector.strip_prefix("@=") {
+            let Ok(number) = token.parse::<u32>() else {
+                return verify_range_error(stream);
+            };
+            let pending = {
+                let st = state.read_ok();
+                number > 0
+                    && st
+                        .changes
+                        .get(&number)
+                        .is_some_and(|change| matches!(change.status.as_str(), "pending" | "shelved"))
+            };
+            if !pending {
+                return verify_range_error(stream);
+            }
+            exact_change = Some(number);
+        } else {
+            unmatched_selector = true;
+        }
+    }
+    let (depot_pattern, local_operand) = match resolve_verify_shelf_path(state, cwd, path_part) {
+        Ok(value) => value,
+        Err(selection) => return verify_shelf_miss(stream, typed, selection),
+    };
+    if unmatched_selector {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%path% - no such file(s).",
+            &[("path", typed)],
+        );
+    }
+    let specific = !path_part.is_empty() && !is_pattern(path_part);
+    let entries: Vec<(u32, ShelvedFile)> = {
+        let st = state.read_ok();
+        let mut entries = Vec::new();
+        if let Some(number) = exact_change {
+            let Some(record) = st.changes.get(&number) else {
+                return verify_shelf_miss(stream, typed, ShelfSelection::MissingChange);
+            };
+            if !shelf_visible_to(&st, user, record) {
+                return verify_shelf_miss(stream, typed, ShelfSelection::MissingChange);
+            }
+            if record.shelved.is_empty() {
+                return verify_shelf_miss(stream, typed, ShelfSelection::EmptyShelf);
+            }
+            for file in &record.shelved {
+                if deletes_file(&file.action) {
+                    continue;
+                }
+                if !depot_matches_strict(&depot_pattern, &file.depot_file) {
+                    continue;
+                }
+                if local_operand
+                    && !VIEW_CTX.with(|view| view.borrow().in_view(&file.depot_file))
+                {
+                    continue;
+                }
+                entries.push((number, file.clone()));
+            }
+        } else {
+            for (number, record) in st.changes.iter() {
+                if !matches!(record.status.as_str(), "pending" | "shelved")
+                    || record.shelved.is_empty()
+                {
+                    continue;
+                }
+                if !shelf_visible_to(&st, user, record) {
+                    continue;
+                }
+                for file in &record.shelved {
+                    if deletes_file(&file.action) {
+                        continue;
+                    }
+                    if !depot_matches_strict(&depot_pattern, &file.depot_file) {
+                        continue;
+                    }
+                    if local_operand
+                        && !VIEW_CTX.with(|view| view.borrow().in_view(&file.depot_file))
+                    {
+                        continue;
+                    }
+                    entries.push((*number, file.clone()));
+                }
+            }
+        }
+        entries
+    };
+    if entries.is_empty() {
+        return verify_shelf_miss(stream, typed, ShelfSelection::NoMatch);
+    }
+    let mut entries = entries;
+    entries.sort_by(|a, b| {
+        a.1.depot_file
+            .cmp(&b.1.depot_file)
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    let mut left = if options.max == 0 { usize::MAX } else { options.max };
+    let mut allowed_files = 0usize;
+    let mut list_denied = 0usize;
+    let mut permission_denied = 0usize;
+    for (change, file) in entries {
+        match {
+            let st = state.read_ok();
+            verify_access(&st, user, &file.depot_file)
+        } {
+            VerifyAccess::Allowed => {}
+            VerifyAccess::ListDenied => {
+                list_denied += 1;
+                continue;
+            }
+            VerifyAccess::PermissionDenied => {
+                permission_denied += 1;
+                continue;
+            }
+        }
+        allowed_files += 1;
+        let record = {
+            let st = state.read_ok();
+            st.files.get(&file.depot_file).cloned()
+        };
+        let kind = shelved_kind(&file, record.as_ref());
+        if options.skip_exclusive && kind.contains("+X") {
+            continue;
+        }
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        let rev = shelved_rev_text(&file, record.as_ref());
+        let check = verify_content(root, &file.content, &file.content_id, file.content_size, &file.content_digest);
+        if let Some(only) = &options.only {
+            if check.status != only {
+                continue;
+            }
+        } else if options.quiet && check.status.is_empty() {
+            continue;
+        }
+        let change_text = format!("change {}", change);
+        verify_send_row(stream, &file.depot_file, &rev, &file.action, &change_text, &kind, &check)?;
+    }
+    if allowed_files == 0 {
+        if permission_denied > 0 {
+            return verify_permission_denied(stream, typed);
+        }
+        if list_denied > 0 {
+            return verify_list_denied(stream, typed, specific);
+        }
+    }
+    Ok(())
+}
+
+fn verify_command(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    args: &[String],
+) -> std::io::Result<()> {
+    let (options, operands) = match verify_options(args) {
+        Ok(value) => value,
+        Err(error) => return verify_send_error(stream, error),
+    };
+    if operands.is_empty() {
+        return verify_send_error(stream, VerifyArgError::UsageThenMissing);
+    }
+    if options.replica {
+        return send_message_line(stream, "805379477", "Verify -t only allowed on replica servers.", &[]);
+    }
+    ensure_snapshot_files(state, root);
+    for typed in operands {
+        verify_operand(stream, state, root, (client, user, cwd), &options, &typed)?;
+    }
+    Ok(())
 }
 
 /// The first positional argument of a command, as text.
@@ -34122,6 +37230,7 @@ fn for_each_store_listing_row(
     user: &str,
     patterns: &[String],
     max: usize,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> Option<std::io::Result<ListingStats>> {
     if !metadata::exists(root) {
@@ -34229,7 +37338,10 @@ fn for_each_store_listing_row(
             let st = state.read_ok();
             has_list_access(&st, user, &depot)
         };
-        if !visible || !VIEW_CTX.with(|view| view.borrow().in_view(&depot)) {
+        if !visible
+            || excluded(&head.head_action)
+            || !VIEW_CTX.with(|view| view.borrow().in_view(&depot))
+        {
             continue;
         }
         stats.matched = true;
@@ -34435,6 +37547,7 @@ fn for_each_snapshot_listing_row(
     user: &str,
     patterns: &[String],
     max: usize,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     let st = state.read_ok();
@@ -34443,9 +37556,12 @@ fn for_each_snapshot_listing_row(
     };
     let mut stats = ListingStats::default();
     if max == 0 {
-        for depot in st.files.keys() {
+        for (depot, record) in st.files.iter() {
             stats.scanned += 1;
-            if matches(depot) && has_list_access(&st, user, depot) {
+            if matches(depot)
+                && has_list_access(&st, user, depot)
+                && !excluded(&record.head_action)
+            {
                 stats.matched = true;
                 break;
             }
@@ -34455,8 +37571,13 @@ fn for_each_snapshot_listing_row(
     if max == usize::MAX {
         let mut depots: Vec<&String> = st
             .files
-            .keys()
-            .filter(|depot| matches(depot) && has_list_access(&st, user, depot))
+            .iter()
+            .filter(|(depot, record)| {
+                matches(depot)
+                    && has_list_access(&st, user, depot)
+                    && !excluded(&record.head_action)
+            })
+            .map(|(depot, _)| depot)
             .collect();
         depots.sort();
         stats.matched = !depots.is_empty();
@@ -34471,7 +37592,10 @@ fn for_each_snapshot_listing_row(
     let mut heap: BinaryHeap<DepotOrdered> = BinaryHeap::new();
     for (depot, record) in st.files.iter() {
         stats.scanned += 1;
-        if !matches(depot) || !has_list_access(&st, user, depot) {
+        if !matches(depot)
+            || !has_list_access(&st, user, depot)
+            || excluded(&record.head_action)
+        {
             continue;
         }
         stats.matched = true;
@@ -34494,24 +37618,663 @@ fn for_each_snapshot_listing_row(
 /// Select and stream `files` rows in depot order. The store answers exact
 /// paths and `...` prefixes; everything else keeps the snapshot matcher. `-m`
 /// is applied while rows are produced, before anything is buffered.
-fn for_each_listing_row(
+fn for_each_listing_row_filtered(
     state: &Arc<RwLock<State>>,
     root: &str,
     user: &str,
     patterns: &[String],
     max: usize,
     use_store: bool,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     if use_store {
         if let Some(result) =
-            for_each_store_listing_row(state, root, user, patterns, max, &mut visit)
+            for_each_store_listing_row(state, root, user, patterns, max, excluded, &mut visit)
         {
             return result;
         }
     }
     ensure_snapshot_files(state, root);
-    for_each_snapshot_listing_row(state, user, patterns, max, visit)
+    for_each_snapshot_listing_row(state, user, patterns, max, excluded, visit)
+}
+
+/// Split a filespec that names a shelved change (`path@=N` or `@=N`).
+fn split_shelf_spec(pattern: &str) -> Option<(&str, u32)> {
+    let (path, number) = pattern.rsplit_once("@=")?;
+    let change = number.parse::<u32>().ok()?;
+    Some((path, change))
+}
+
+fn shelved_rev_number(file: &ShelvedFile, record: Option<&FileRecord>) -> u32 {
+    if matches!(file.action.as_str(), "add" | "branch" | "move/add") {
+        return 0;
+    }
+    if file.base_rev > 0 {
+        return file.base_rev;
+    }
+    record.map_or(0, |record| record.head_rev)
+}
+
+fn shelved_rev_text(file: &ShelvedFile, record: Option<&FileRecord>) -> String {
+    let number = shelved_rev_number(file, record);
+    if number == 0 {
+        "#none".to_string()
+    } else {
+        format!("#{number}")
+    }
+}
+
+fn shelved_describe_rev(file: &ShelvedFile, record: Option<&FileRecord>) -> String {
+    let number = shelved_rev_number(file, record);
+    if number == 0 {
+        "#1".to_string()
+    } else {
+        format!("#{number}")
+    }
+}
+
+fn shelved_kind(file: &ShelvedFile, record: Option<&FileRecord>) -> String {
+    if !file.file_type.is_empty() {
+        return file.file_type.clone();
+    }
+    record
+        .map(|record| record.head_type.clone())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "text".to_string())
+}
+
+/// Whether this operand selects a shelf rather than a submitted change.
+fn operand_is_shelf(state: &Arc<RwLock<State>>, operand: &str) -> bool {
+    match split_shelf_spec(operand) {
+        Some((_, 0)) => false,
+        Some((_, change)) => {
+            let st = state.read_ok();
+            st.changes.get(&change).map_or(true, |record| {
+                record.status == "pending" || record.status == "shelved"
+            })
+        }
+        None => false,
+    }
+}
+
+enum ShelfSelection {
+    Matched(u32, Vec<ShelvedFile>),
+    MissingChange,
+    EmptyShelf,
+    NoMatch,
+    NotInView,
+    InvalidReference { path: String, client: String },
+}
+
+fn resolve_shelf_pattern(
+    state: &Arc<RwLock<State>>,
+    cwd: &str,
+    pattern: &str,
+) -> Result<(String, u32, bool), ShelfSelection> {
+    let Some((path, change)) = split_shelf_spec(pattern) else {
+        return Err(ShelfSelection::NoMatch);
+    };
+    if path.is_empty() {
+        return Ok(("//...".to_string(), change, false));
+    }
+    if path.starts_with("//") {
+        let first = path
+            .trim_start_matches("//")
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let client = VIEW_CTX.with(|view| view.borrow().client.clone());
+        if !client.is_empty() && first == client {
+            return match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+                Some(depot) => Ok((depot, change, true)),
+                None => Err(ShelfSelection::NotInView),
+            };
+        }
+        let known_depot = first == "depot" || first == "..." || {
+            let st = state.read_ok();
+            stored_get(&st.depots, first).is_some()
+        };
+        if known_depot {
+            return Ok((path.to_string(), change, false));
+        }
+        return Err(ShelfSelection::InvalidReference {
+            path: path.to_string(),
+            client,
+        });
+    }
+    // Local operands resolve through the view and reject a path outside it.
+    match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+        Some(depot) => Ok((depot, change, true)),
+        None => Err(ShelfSelection::NotInView),
+    }
+}
+
+fn select_shelf(
+    state: &Arc<RwLock<State>>,
+    user: &str,
+    cwd: &str,
+    pattern: &str,
+) -> ShelfSelection {
+    let (depot_pattern, change, local_operand) =
+        match resolve_shelf_pattern(state, cwd, pattern) {
+            Ok(value) => value,
+            Err(selection) => return selection,
+        };
+    let (record, visible) = {
+        let st = state.read_ok();
+        match st.changes.get(&change) {
+            Some(record) => (
+                Some(record.clone()),
+                shelf_visible_to(&st, user, record),
+            ),
+            None => (None, false),
+        }
+    };
+    let Some(record) = record else {
+        return ShelfSelection::MissingChange;
+    };
+    if !visible {
+        return ShelfSelection::MissingChange;
+    }
+    if record.shelved.is_empty() {
+        return ShelfSelection::EmptyShelf;
+    }
+    let mut files: Vec<ShelvedFile> = record
+        .shelved
+        .into_iter()
+        .filter(|file| {
+            depot_matches_strict(&depot_pattern, &file.depot_file)
+                && (!local_operand
+                    || VIEW_CTX.with(|view| view.borrow().in_view(&file.depot_file)))
+        })
+        .collect();
+    files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+    if files.is_empty() {
+        ShelfSelection::NoMatch
+    } else {
+        ShelfSelection::Matched(change, files)
+    }
+}
+
+fn report_shelf_miss(
+    stream: &mut impl Write,
+    pattern: &str,
+    selection: ShelfSelection,
+) -> std::io::Result<()> {
+    match selection {
+        ShelfSelection::NotInView => send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) not in client view.",
+            &[("pattern", pattern)],
+        ),
+        ShelfSelection::EmptyShelf => send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no file(s) at that changelist number.",
+            &[("pattern", pattern)],
+        ),
+        ShelfSelection::InvalidReference { path, client } => send_message_line(
+            stream,
+            "838998116",
+            "%path% - must refer to client '%client%' or a depot.",
+            &[("path", &path), ("client", &client)],
+        ),
+        _ => send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no such file(s).",
+            &[("pattern", pattern)],
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_shelf_files(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    cwd: &str,
+    operand: &str,
+    max: usize,
+    exclude_deleted: bool,
+) -> std::io::Result<()> {
+    match select_shelf(state, user, cwd, operand) {
+        ShelfSelection::Matched(change, files) => {
+            let specific = split_shelf_spec(operand).map_or(false, |(path, _)| {
+                !path.is_empty() && !is_pattern(path)
+            });
+            let mut shown = 0usize;
+            let mut list_denied = 0usize;
+            for file in files {
+                if exclude_deleted && deletes_file(&file.action) {
+                    continue;
+                }
+                let allowed = {
+                    let st = state.read_ok();
+                    has_list_access(&st, user, &file.depot_file)
+                };
+                if !allowed {
+                    list_denied += 1;
+                    continue;
+                }
+                if shown >= max {
+                    break;
+                }
+                let record =
+                    record_for_path(state, root, &file.depot_file, metadata_store_reads());
+                let rev = shelved_rev_text(&file, record.as_ref());
+                let kind = shelved_kind(&file, record.as_ref());
+                let change_text = format!("change {change}");
+                send_message_line(
+                    stream,
+                    "352327915",
+                    "%depotFile%%depotRev% - %action% %change% (%type%)",
+                    &[
+                        ("depotFile", file.depot_file.as_str()),
+                        ("depotRev", rev.as_str()),
+                        ("action", file.action.as_str()),
+                        ("change", change_text.as_str()),
+                        ("type", kind.as_str()),
+                    ],
+                )?;
+                shown += 1;
+            }
+            if specific && shown == 0 && list_denied > 0 {
+                send_message_line(
+                    stream,
+                    "554768759",
+                    "%pattern% - protected namespace - access denied.",
+                    &[("pattern", operand)],
+                )?;
+            }
+            Ok(())
+        }
+        other => report_shelf_miss(stream, operand, other),
+    }
+}
+
+enum ShelfPrintOutcome {
+    Continue,
+    Stop,
+    Released,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_shelf_print(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    cwd: &str,
+    operand: &str,
+    quiet: bool,
+    max: usize,
+    trait_name: &str,
+    print_target: Option<&str>,
+    resume_target: Option<&str>,
+    charset: Charset,
+) -> std::io::Result<ShelfPrintOutcome> {
+    match select_shelf(state, user, cwd, operand) {
+        ShelfSelection::Matched(change, files) => {
+            let specific = split_shelf_spec(operand).map_or(false, |(path, _)| {
+                !path.is_empty() && !is_pattern(path)
+            });
+            let mut chosen = Vec::new();
+            let mut list_denied = 0usize;
+            let mut read_denied = 0usize;
+            for file in files {
+                let (can_list, can_read) = {
+                    let st = state.read_ok();
+                    (
+                        has_list_access(&st, user, &file.depot_file),
+                        has_read_access(&st, user, &file.depot_file),
+                    )
+                };
+                if !can_list {
+                    list_denied += 1;
+                    continue;
+                }
+                if !can_read {
+                    read_denied += 1;
+                    continue;
+                }
+                if chosen.len() >= max {
+                    break;
+                }
+                chosen.push(file);
+            }
+            if specific {
+                for _ in 0..list_denied {
+                    send_message_line(
+                        stream,
+                        "554768759",
+                        "%pattern% - protected namespace - access denied.",
+                        &[("pattern", operand)],
+                    )?;
+                }
+                for _ in 0..read_denied {
+                    send_message_line(
+                        stream,
+                        "554768753",
+                        "[%argc% - no|No] permission for operation on file(s).",
+                        &[("argc", operand)],
+                    )?;
+                }
+            }
+            let target = if print_target.is_some() {
+                chosen.truncate(1);
+                print_target.map(str::to_string)
+            } else if chosen.len() == 1 {
+                resume_target.map(str::to_string)
+            } else {
+                None
+            };
+            let (archives, attributes) = {
+                let st = state.read_ok();
+                (st.archives.clone(), st.attributes.clone())
+            };
+            for file in chosen {
+                let record =
+                    record_for_path(state, root, &file.depot_file, metadata_store_reads());
+                let kind = shelved_kind(&file, record.as_ref());
+                let rev = shelved_rev_number(&file, record.as_ref());
+                if !trait_name.is_empty()
+                    && attributes
+                        .get(&file.depot_file)
+                        .and_then(|values| values.get(trait_name))
+                        .is_none()
+                {
+                    let rev_text = shelved_rev_text(&file, record.as_ref());
+                    send_message_line(
+                        stream,
+                        "822220069",
+                        "%depotFile%%depotRev% - no such attribute '%trait%' found.",
+                        &[
+                            ("depotFile", file.depot_file.as_str()),
+                            ("depotRev", rev_text.as_str()),
+                            ("trait", trait_name),
+                        ],
+                    )?;
+                    return Ok(ShelfPrintOutcome::Stop);
+                }
+                let synthetic = FileRecord {
+                    head_rev: rev,
+                    head_action: file.action.clone(),
+                    head_type: kind,
+                    head_time: 0,
+                    head_change: change,
+                    head_mod_time: 0,
+                    ..FileRecord::default()
+                };
+                let revision = Revision {
+                    rev,
+                    action: file.action.clone(),
+                    change,
+                    time: 0,
+                    content: file.content.clone(),
+                    content_id: file.content_id.clone(),
+                    content_size: file.content_size,
+                    content_digest: file.content_digest.clone(),
+                };
+                if !send_print_revision(
+                    stream,
+                    deferred,
+                    &file.depot_file,
+                    &synthetic,
+                    &revision,
+                    quiet,
+                    trait_name,
+                    &attributes,
+                    &archives,
+                    target.as_deref(),
+                    true,
+                    root,
+                    charset,
+                )? {
+                    return Ok(ShelfPrintOutcome::Released);
+                }
+            }
+            Ok(ShelfPrintOutcome::Continue)
+        }
+        other => {
+            report_shelf_miss(stream, operand, other)?;
+            Ok(ShelfPrintOutcome::Continue)
+        }
+    }
+}
+
+fn shelf_max(args: &[&[u8]]) -> usize {
+    flag_value(args, "-m")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|max| *max > 0)
+        .unwrap_or(usize::MAX)
+}
+
+fn message_with_operand(msg: &Message, value_flags: &[&str], target: usize) -> Message {
+    let mut filtered = Vec::with_capacity(msg.fields.len());
+    let mut positional = 0usize;
+    let mut index = 0usize;
+    while index < msg.fields.len() {
+        let (key, value) = &msg.fields[index];
+        if !key.is_empty() {
+            filtered.push((key.clone(), value.clone()));
+            index += 1;
+            continue;
+        }
+        let text = String::from_utf8_lossy(value);
+        if text.starts_with('-') {
+            filtered.push((key.clone(), value.clone()));
+            if value_flags.contains(&text.as_ref()) {
+                if let Some((next_key, next_value)) = msg.fields.get(index + 1) {
+                    if next_key.is_empty() {
+                        filtered.push((next_key.clone(), next_value.clone()));
+                        index += 1;
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if positional == target {
+            filtered.push((key.clone(), value.clone()));
+        }
+        positional += 1;
+        index += 1;
+    }
+    let mut out = msg.clone();
+    out.fields = filtered;
+    out
+}
+
+fn forward_captured_frames(stream: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    let mut reader = std::io::Cursor::new(bytes);
+    while let Some(frame) = decode(&mut reader)? {
+        if frame.func() == Some("release") {
+            continue;
+        }
+        send(stream, &frame)?;
+    }
+    Ok(())
+}
+
+struct ShelfCaptureStream {
+    bytes: Vec<u8>,
+}
+
+impl Read for ShelfCaptureStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl Write for ShelfCaptureStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_files_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    msg: &Message,
+    operand_index: usize,
+) -> std::io::Result<()> {
+    let single = message_with_operand(msg, &["-m"], operand_index);
+    let args = single.args();
+    let mut captured = Vec::new();
+    pick::files(&mut captured, state, root, (client, user, cwd), &args)?;
+    forward_captured_frames(stream, &captured)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_print_operand(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    msg: &Message,
+    operand_index: usize,
+    download_resume: bool,
+    charset: Charset,
+) -> std::io::Result<()> {
+    let single = message_with_operand(msg, &["-m", "-T", "-o"], operand_index);
+    let mut captured = ShelfCaptureStream { bytes: Vec::new() };
+    pick::print(
+        &mut captured,
+        deferred,
+        state,
+        root,
+        (client, user, cwd),
+        &single,
+        download_resume,
+        charset,
+    )?;
+    forward_captured_frames(stream, &captured.bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer_shelf_files(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    msg: &Message,
+    args: &[&[u8]],
+    operands: &[String],
+) -> std::io::Result<()> {
+    let max = shelf_max(args);
+    let exclude_deleted = args
+        .iter()
+        .any(|arg| *arg == b"-e".as_slice());
+    for (index, operand) in operands.iter().enumerate() {
+        if operand_is_shelf(state, operand) {
+            send_shelf_files(
+                stream,
+                state,
+                root,
+                user,
+                cwd,
+                operand,
+                max,
+                exclude_deleted,
+            )?;
+        } else {
+            pick_files_operand(
+                stream,
+                state,
+                root,
+                (client, user, cwd),
+                msg,
+                index,
+            )?;
+        }
+    }
+    send_release(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer_shelf_print(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    msg: &Message,
+    args: &[&[u8]],
+    operands: &[String],
+    download_resume: bool,
+    charset: Charset,
+) -> std::io::Result<()> {
+    let quiet = args
+        .iter()
+        .any(|arg| *arg == b"-q".as_slice());
+    let max = shelf_max(args);
+    let trait_name = flag_value(args, "-T").unwrap_or_default();
+    let output = flag_value(args, "-o");
+    let resume_target = if download_resume && msg.get_str("printResume") == Some("1") {
+        msg.get_str("printPath").filter(|path| !path.is_empty())
+    } else {
+        None
+    };
+    let mut released = false;
+    for (index, operand) in operands.iter().enumerate() {
+        let outcome = if operand_is_shelf(state, operand) {
+            send_shelf_print(
+                stream,
+                deferred,
+                state,
+                root,
+                user,
+                cwd,
+                operand,
+                quiet,
+                max,
+                &trait_name,
+                output.as_deref(),
+                resume_target,
+                charset,
+            )?
+        } else {
+            pick_print_operand(
+                stream,
+                deferred,
+                state,
+                root,
+                (client, user, cwd),
+                msg,
+                index,
+                download_resume,
+                charset,
+            )?;
+            ShelfPrintOutcome::Continue
+        };
+        match outcome {
+            ShelfPrintOutcome::Continue => {}
+            ShelfPrintOutcome::Stop => break,
+            ShelfPrintOutcome::Released => {
+                released = true;
+                break;
+            }
+        }
+    }
+    if released {
+        Ok(())
+    } else {
+        send_release(stream)
+    }
 }
 
 fn send_files(
@@ -34537,7 +38300,7 @@ fn send_files(
             "-m" => {
                 if let Some(value) = args.get(index + 1) {
                     if let Ok(parsed) = String::from_utf8_lossy(value).parse::<usize>() {
-                        max = parsed;
+                        max = if parsed == 0 { usize::MAX } else { parsed };
                     }
                 }
                 index += 2;
@@ -34567,51 +38330,90 @@ fn send_files(
             }
         }
     }
-    // Stream compact rows in depot order. `-m` is applied by the selector, so
-    // an unconstrained listing never builds a full result vector and never
-    // clones a body or revision history.
+    // Stream compact rows in depot order. `-m` is applied after `-e`
+    // exclusion, so deleted rows do not consume the limit; each operand is
+    // reported independently like the reference command.
     let listing_started = std::time::Instant::now();
-    let stats = for_each_listing_row(
-        state,
-        root,
-        user,
-        &patterns,
-        max,
-        metadata_store_reads(),
-        |rec| {
-            if exclude_deleted && rec.head_action == "delete" {
-                return Ok(());
-            }
-            let rev = format!("#{}", rec.head_rev);
-            let change = format!("change {}", rec.head_change);
-            send_message_line(
-                stream,
-                "352327915",
-                "%depotFile%%depotRev% - %action% %change% (%type%)",
-                &[
-                    ("depotFile", rec.depot.as_str()),
-                    ("depotRev", rev.as_str()),
-                    ("action", rec.head_action.as_str()),
-                    ("change", change.as_str()),
-                    ("type", rec.head_type.as_str()),
-                ],
-            )
-        },
-    )?;
-    metadata::metrics().record_listing(stats.selected, listing_started.elapsed());
-    if stats.selected == 0 {
-        if stats.matched {
-            return send_release(stream);
+    let excluded = |action: &str| exclude_deleted && deletes_file(action);
+    let operands: Vec<String> = if patterns.is_empty() {
+        vec![String::new()]
+    } else {
+        patterns
+    };
+    let mut left = max;
+    let mut selected = 0usize;
+    for operand in operands {
+        if let Some(refusal) = pick::wildcard_juxtaposition(&operand) {
+            pick::refuse(stream, &refusal)?;
+            continue;
         }
-        if !patterns.is_empty() {
+        let warning = {
+            let st = state.read_ok();
+            if operand.is_empty() || is_super_user(&st, user) {
+                None
+            } else {
+                let (mut hidden, mut visible) = (false, false);
+                for depot in st.files.keys() {
+                    if !(depot_matches(&operand, depot) || bare_name_eq(&operand, depot)) {
+                        continue;
+                    }
+                    if has_list_access(&st, user, depot) {
+                        visible = true;
+                    } else {
+                        hidden = true;
+                    }
+                }
+                (hidden && !visible).then(|| (FileWarning::Hidden, typed_listing_operand(&operand)))
+            }
+        };
+        let warned = if let Some((kind, path)) = warning {
+            send_file_warning(stream, kind, &path)?;
+            true
+        } else {
+            false
+        };
+        let pats: Vec<String> = if operand.is_empty() {
+            Vec::new()
+        } else {
+            vec![operand.clone()]
+        };
+        let stats = for_each_listing_row_filtered(
+            state,
+            root,
+            user,
+            &pats,
+            left,
+            metadata_store_reads(),
+            &excluded,
+            |rec| {
+                let rev = format!("#{}", rec.head_rev);
+                let change = format!("change {}", rec.head_change);
+                send_message_line(
+                    stream,
+                    "352327915",
+                    "%depotFile%%depotRev% - %action% %change% (%type%)",
+                    &[
+                        ("depotFile", rec.depot.as_str()),
+                        ("depotRev", rev.as_str()),
+                        ("action", rec.head_action.as_str()),
+                        ("change", change.as_str()),
+                        ("type", rec.head_type.as_str()),
+                    ],
+                )
+            },
+        )?;
+        selected += stats.selected;
+        left = left.saturating_sub(stats.selected);
+        if !stats.matched && !operand.is_empty() && !warned {
             let refusal = {
                 let st = state.read_ok();
-                pick::Pick::parse(&st, client, "", &patterns[0]).map(|pick| pick.nothing(&st, client, false))
+                pick::Pick::parse(&st, client, "", &operand)
+                    .map(|pick| pick.nothing(&st, client, false))
             };
             pick::refuse(stream, &refusal.unwrap_or_else(|refusal| refusal))?;
         }
-        return send_release(stream);
     }
+    metadata::metrics().record_listing(selected, listing_started.elapsed());
     send_release(stream)
 }
 
@@ -34797,8 +38599,9 @@ fn fstat_emit_record(
     have: &DirtyMap<String, String>,
     have_rev: &DirtyMap<String, u32>,
     clients: &HashMap<String, String>,
+    moved_revs: &HashMap<String, u32>,
 ) -> std::io::Result<()> {
-    let rel = depot_path.trim_start_matches("//depot/");
+    let rel = decoded_rel(depot_path, depot_path.trim_start_matches("//depot/"));
     let local = VIEW_CTX
         .with(|v| v.borrow().depot_to_local(depot_path))
         .unwrap_or_else(|| format!("{}/{}", cwd, rel));
@@ -34808,9 +38611,30 @@ fn fstat_emit_record(
     let client_file = opened_entry
         .map(|o| o.local_file.clone())
         .unwrap_or_else(|| local.clone());
+    let move_add = opened_entry.is_some_and(|o| o.action == "move/add" && !o.moved.is_empty());
+    let moved_source = opened_entry
+        .filter(|o| !o.moved.is_empty())
+        .map(|o| o.moved.as_str());
+    let moved_rev = moved_source.and_then(|source| moved_revs.get(source).copied());
+    let normal_have = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev);
+    let reported_have = if move_add {
+        let source = moved_source.unwrap_or_default();
+        fstat_have_rev(
+            have,
+            have_rev,
+            client,
+            source,
+            moved_rev.unwrap_or(rec.head_rev),
+        )
+    } else {
+        normal_have
+    };
     let wanted = |name: &str| fstat_wanted(filter, name);
-    let mut fields: Vec<(String, String)> = vec![
-        ("depotFile".to_string(), depot_path.to_string()),
+    let mut fields: Vec<(String, String)> = vec![("depotFile".to_string(), depot_path.to_string())];
+    if let Some(source) = moved_source {
+        fields.push(("movedFile".to_string(), source.to_string()));
+    }
+    fields.extend([
         ("clientFile".to_string(), client_file),
         ("isMapped".to_string(), String::new()),
         ("headAction".to_string(), rec.head_action.clone()),
@@ -34819,8 +38643,11 @@ fn fstat_emit_record(
         ("headRev".to_string(), rec.head_rev.to_string()),
         ("headChange".to_string(), rec.head_change.to_string()),
         ("headModTime".to_string(), rec.head_mod_time.to_string()),
-    ];
-    if let Some(have_rev) = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev) {
+    ]);
+    if let Some(moved_rev) = moved_rev.filter(|_| move_add) {
+        fields.push(("movedRev".to_string(), moved_rev.to_string()));
+    }
+    if let Some(have_rev) = reported_have {
         fields.push(("haveRev".to_string(), have_rev.to_string()));
     }
     // `fileSize`/`digest` are ForceCraft extensions in this server version;
@@ -34859,8 +38686,15 @@ fn fstat_emit_record(
             },
         ));
         fields.push(("actionOwner".to_string(), user.to_string()));
-        let held = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev);
-        fields.push(("workRev".to_string(), held.unwrap_or(rec.head_rev).to_string()));
+        let work_rev = if move_add {
+            rec.head_rev
+        } else {
+            normal_have.unwrap_or(rec.head_rev)
+        };
+        fields.push(("workRev".to_string(), work_rev.to_string()));
+        if move_add {
+            fields.push(("resolved".to_string(), String::new()));
+        }
     }
     if open.our_lock {
         fields.push(("ourLock".to_string(), "1".to_string()));
@@ -34919,6 +38753,36 @@ fn send_fstat(
     msg: &Message,
     allow_local_io: bool,
 ) -> std::io::Result<()> {
+    if let Some(refusal) = pick::wildcard_juxtaposition(pattern) {
+        return pick::refuse(stream, &refusal);
+    }
+    let parsed_pattern;
+    let pattern = if revision::find_mark(pattern).is_some() {
+        match pick::Pick::parse(&state.read_ok(), client, cwd, pattern) {
+            Err(refusal) => {
+                pick::refuse(stream, &refusal)?;
+                return Ok(());
+            }
+            Ok(pick) if pick.marked => {
+                return send_fstat_marked(
+                    stream,
+                    state,
+                    root,
+                    client,
+                    cwd,
+                    user,
+                    &pick,
+                    msg,
+                );
+            }
+            Ok(pick) => {
+                parsed_pattern = pick.pattern;
+                parsed_pattern.as_str()
+            }
+        }
+    } else {
+        pattern
+    };
     let pattern = if valid_depot_pattern(pattern) {
         pattern.to_string()
     } else {
@@ -34963,6 +38827,47 @@ fn send_fstat(
             st.clients.clone_inner(),
         )
     };
+    let mut moved_revs: HashMap<String, u32> = HashMap::new();
+    let mut unresolved_sources: Vec<String> = Vec::new();
+    {
+        let st = state.read_ok();
+        for entry in opened
+            .values()
+            .filter(|entry| entry.action == "move/add" && !entry.moved.is_empty())
+        {
+            if moved_revs.contains_key(&entry.moved) || unresolved_sources.contains(&entry.moved) {
+                continue;
+            }
+            match stored_get(&st.files, &entry.moved) {
+                Some(record) => {
+                    moved_revs.insert(entry.moved.clone(), record.head_rev);
+                }
+                None => unresolved_sources.push(entry.moved.clone()),
+            }
+        }
+    }
+    if !unresolved_sources.is_empty() {
+        unresolved_sources.sort();
+        unresolved_sources.dedup();
+        let use_store = metadata_store_reads();
+        let exact = if use_store {
+            store_exact_files(root, &unresolved_sources)
+        } else {
+            None
+        };
+        for source in unresolved_sources {
+            let head_rev = exact
+                .as_ref()
+                .and_then(|records| records.get(&source))
+                .map(|record| record.head_rev)
+                .or_else(|| {
+                    record_for_path(state, root, &source, use_store).map(|record| record.head_rev)
+                });
+            if let Some(rev) = head_rev {
+                moved_revs.insert(source, rev);
+            }
+        }
+    }
     // Pending adds are the only rows without a store record. Tracking their
     // depot paths keeps the duplicate check bounded by the opened working set,
     // not by the number of files the wildcard matches.
@@ -34992,7 +38897,7 @@ fn send_fstat(
                 }
                 fstat_emit_record(
                     stream, &depot, &rec, cwd, client, user, &filter, show_attrs, &opened,
-                    &attributes, &have, &have_rev, &clients,
+                    &attributes, &have, &have_rev, &clients, &moved_revs,
                 )
             },
         );
@@ -35034,6 +38939,7 @@ fn send_fstat(
                 &have,
                 &have_rev,
                 &clients,
+                &moved_revs,
             )?;
         }
     }
@@ -35068,10 +38974,32 @@ fn send_fstat(
             None
         };
         let report = opened_report(&opened, &clients, client, user, depot_path);
-        let mut fields: Vec<(String, String)> = vec![
-            ("depotFile".to_string(), depot_path.clone()),
+        let move_add = entry.action == "move/add" && !entry.moved.is_empty();
+        let moved_rev = move_add.then(|| moved_revs.get(&entry.moved).copied()).flatten();
+        let mut fields: Vec<(String, String)> = vec![("depotFile".to_string(), depot_path.clone())];
+        if !entry.moved.is_empty() {
+            fields.push(("movedFile".to_string(), entry.moved.clone()));
+        }
+        fields.extend([
             ("clientFile".to_string(), local.clone()),
             ("isMapped".to_string(), String::new()),
+        ]);
+        if let Some(rev) = moved_rev {
+            fields.push(("movedRev".to_string(), rev.to_string()));
+        }
+        if move_add {
+            let source_have = fstat_have_rev(
+                &have,
+                &have_rev,
+                client,
+                &entry.moved,
+                moved_rev.unwrap_or(1),
+            );
+            if let Some(rev) = source_have {
+                fields.push(("haveRev".to_string(), rev.to_string()));
+            }
+        }
+        fields.extend([
             ("action".to_string(), entry.action.clone()),
             (
                 "change".to_string(),
@@ -35090,7 +39018,7 @@ fn send_fstat(
                 },
             ),
             ("actionOwner".to_string(), user.to_string()),
-        ];
+        ]);
         if let Some((size, digest)) = local_meta {
             if want_size {
                 fields.push(("fileSize".to_string(), size.to_string()));
@@ -35108,6 +39036,10 @@ fn send_fstat(
         if report.our_lock {
             fields.push(("ourLock".to_string(), "1".to_string()));
         }
+        fields.push(("workRev".to_string(), "1".to_string()));
+        if move_add {
+            fields.push(("resolved".to_string(), String::new()));
+        }
         let mut m = Message::new();
         for (key, value) in fields {
             if extra_wanted(&key) {
@@ -35116,6 +39048,108 @@ fn send_fstat(
         }
         m.put("func", "client-FstatInfo");
         send(stream, &m)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_fstat_marked(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    client: &str,
+    cwd: &str,
+    user: &str,
+    pick: &pick::Pick,
+    msg: &Message,
+) -> std::io::Result<()> {
+    ensure_snapshot_files(state, root);
+    pick.load(state, root, false);
+    let show_attrs = msg
+        .args()
+        .iter()
+        .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
+    let filter = fstat_field_filter(msg);
+    let (opened, attributes, have, have_rev, clients) = {
+        let st = state.read_ok();
+        (
+            st.opened.clone(),
+            st.attributes.clone(),
+            st.have.clone(),
+            st.have_rev.clone(),
+            st.clients.clone_inner(),
+        )
+    };
+    let mut selected: Vec<(String, FileRecord)> = Vec::new();
+    let (known, hidden_matched, visible_matched, refusal) = {
+        let st = state.read_ok();
+        let files = pick.files(&st);
+        let known = !files.is_empty();
+        let (mut hidden, mut visible) = (false, false);
+        for (depot, rec) in &files {
+            if !has_list_access(&st, user, depot) {
+                hidden = true;
+                continue;
+            }
+            visible = true;
+            let Some((rev, action, change)) = pick.revisions(&st, depot, rec, false).into_iter().next() else {
+                continue;
+            };
+            let stored = rec.revisions.iter().find(|known| known.rev == rev);
+            let time = stored.map_or_else(
+                || st.changes.get(&change).map_or(rec.head_time, |change| change.time),
+                |known| known.time,
+            );
+            let mut view = (*rec).clone();
+            view.head_rev = rev;
+            view.head_action = action.to_string();
+            view.head_change = change;
+            view.head_time = time;
+            if let Some(stored) = stored {
+                view.content = stored.content.clone();
+                view.content_id = stored.content_id.clone();
+                view.content_size = stored.content_size;
+                view.content_digest = stored.content_digest.clone();
+                view.head_mod_time = if rev == rec.head_rev { rec.head_mod_time } else { stored.time };
+            } else if rev != rec.head_rev {
+                view.head_mod_time = time;
+            }
+            selected.push(((*depot).clone(), view));
+        }
+        let refusal = if selected.is_empty() {
+            if hidden && !visible {
+                Some(hidden_refusal(&pick.typed))
+            } else {
+                Some(pick.nothing(&st, client, known))
+            }
+        } else {
+            None
+        };
+        (known, hidden, visible, refusal)
+    };
+    let _ = (known, hidden_matched, visible_matched);
+    if let Some(refusal) = refusal {
+        pick::refuse(stream, &refusal)?;
+        return Ok(());
+    }
+    let moved_revs: HashMap<String, u32> = HashMap::new();
+    for (depot, record) in selected {
+        fstat_emit_record(
+            stream,
+            &depot,
+            &record,
+            cwd,
+            client,
+            user,
+            &filter,
+            show_attrs,
+            &opened,
+            &attributes,
+            &have,
+            &have_rev,
+            &clients,
+            &moved_revs,
+        )?;
     }
     Ok(())
 }
@@ -35360,6 +39394,8 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
                     }
                 } else if text && next.starts_with('\t') {
                     parts.push(next[1..].to_string());
+                } else if key == "Protections" && (next.starts_with('\t') || next.starts_with("    ")) {
+                    parts.push(next.trim_start_matches(['\t', ' ']).to_string());
                 } else if next.starts_with('\t') || next.starts_with("    ") {
                     parts.push(next.trim().to_string());
                 } else {
@@ -35373,6 +39409,17 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The Description field of a change form keeps the end of its last line.
+/// Short listings turn that newline into the same trailing space the
+/// reference prints for a form-entered description.
+fn change_spec_description(data: &str) -> String {
+    let mut text = spec_field(data, "Description").unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
 }
 
 /// Binary storage bases are never converted; every other base follows the
@@ -35899,22 +39946,39 @@ fn send_describe(
             return Ok(false);
         }
     }
-    let most = flag_value(&msg.args(), "-m").and_then(|most| most.parse().ok());
-    if let Some(most) = most.filter(|most| *most > 0) {
-        rec.files.sort();
-        rec.files.truncate(most);
-    }
+    let most = flag_value(&msg.args(), "-m")
+        .and_then(|most| most.parse().ok())
+        .filter(|most| *most > 0);
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let shelf_requested = args.iter().any(|arg| {
+        arg == "-S"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..].contains('S'))
+    });
+    let show_shelf =
+        shelf_requested && matches!(rec.status.as_str(), "pending" | "shelved");
     if tagged::on() {
-        let shelf = msg.args().iter().any(|arg| *arg == b"-S");
-        tagged::describe(stream, state, root, user, &rec, shelf, use_store)?;
+        if let Some(most) = most {
+            rec.files.sort();
+            rec.files.truncate(most);
+        }
+        tagged::describe(stream, state, root, user, &rec, show_shelf, use_store)?;
         return Ok(true);
     }
+    let submitted = matches!(rec.status.as_str(), "" | "submitted");
+    let pending_mark = if submitted { "" } else { " *pending*" };
     let header = format!(
-        "Change {} by {}@{} on {}\n\n\t{}\n\n",
+        "Change {} by {}@{} on {}{}\n\n\t{}\n\n",
         rec.number,
         rec.user,
         rec.client,
         fmt_date_time(rec.time),
+        pending_mark,
         text_block(&rec.description)
     );
     send_output_text(stream, &header)?;
@@ -35949,9 +40013,168 @@ fn send_describe(
             }
         }
     }
+    let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
+    let short = args.iter().any(|a| a == "-s");
+    let show_summary = args.iter().any(|a| a == "-ds");
+    if show_shelf {
+        send_output_text(stream, "Shelved files ...\n\n")?;
+        let mut shelf_files = rec.shelved.clone();
+        shelf_files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+        let shelf_paths: Vec<String> = shelf_files
+            .iter()
+            .map(|file| file.depot_file.clone())
+            .collect();
+        let shelf_records = records_for_paths(state, root, &shelf_paths, use_store);
+        for file in &shelf_files {
+            let listed = {
+                let st = state.read_ok();
+                has_list_access(&st, &user, &file.depot_file)
+            };
+            if !listed {
+                continue;
+            }
+            let record = shelf_records.get(&file.depot_file);
+            let rev = shelved_describe_rev(file, record);
+            send_message_line(
+                stream,
+                "318839001",
+                "%depotFile%%depotRev% %action%",
+                &[
+                    ("depotFile", &file.depot_file),
+                    ("depotRev", &rev),
+                    ("action", &file.action),
+                ],
+            )?;
+        }
+        if !short {
+            send_output_text(stream, "\nDifferences ...\n")?;
+            for file in &shelf_files {
+                if matches!(
+                    file.action.as_str(),
+                    "add" | "branch" | "move/add"
+                ) || deletes_file(&file.action)
+                {
+                    continue;
+                }
+                let readable = {
+                    let st = state.read_ok();
+                    has_read_access(&st, &user, &file.depot_file)
+                };
+                if !readable {
+                    continue;
+                }
+                let record = shelf_records.get(&file.depot_file);
+                let kind = shelved_kind(file, record);
+                let binary = kind.starts_with("binary");
+                let rev = shelved_describe_rev(file, record);
+                send_output_text(
+                    stream,
+                    &format!("\n==== {}{} ({}) ====\n\n", file.depot_file, rev, kind),
+                )?;
+                if binary {
+                    continue;
+                }
+                let old = record.map(|rec| {
+                    let base = if file.base_rev > 0 {
+                        file.base_rev
+                    } else {
+                        rec.head_rev
+                    };
+                    if let Some(revision) =
+                        rec.revisions.iter().find(|revision| revision.rev == base)
+                    {
+                        load_text_content(
+                            root,
+                            &revision.content,
+                            revision.content_size,
+                            &revision.content_id,
+                            binary,
+                        )
+                    } else if base == rec.head_rev {
+                        load_text_content(
+                            root,
+                            &rec.content,
+                            rec.content_size,
+                            &rec.content_id,
+                            binary,
+                        )
+                    } else {
+                        Some(String::new())
+                    }
+                }).unwrap_or_else(|| Some(String::new()));
+                let new = load_text_content(
+                    root,
+                    &file.content,
+                    file.content_size,
+                    &file.content_id,
+                    binary,
+                );
+                let (Some(old), Some(new)) = (old, new) else {
+                    send_output_text(stream, "Binary file - no diff.\n")?;
+                    continue;
+                };
+                if show_summary {
+                    let (add_chunks, add_lines, del_chunks, del_lines, chg_chunks, chg_old, chg_new) =
+                        diff_summary_counts(&old, &new);
+                    send_output_text(
+                        stream,
+                        &format!(
+                            "add {add_chunks} chunks {add_lines} lines\ndeleted {del_chunks} chunks {del_lines} lines\nchanged {chg_chunks} chunks {chg_old} / {chg_new} lines\n"
+                        ),
+                    )?;
+                } else {
+                    let diff = linediff::diff_text(&old, &new, show_diff);
+                    if charset.is_utf8() {
+                        send_output_text(stream, &diff)?;
+                    } else {
+                        match charset.encode_utf8(diff.as_bytes()) {
+                            Ok(encoded) => send_output_text_bytes(stream, &encoded)?,
+                            Err(error) => {
+                                let error = error.to_string();
+                                send_message_line(
+                                    stream,
+                                    "822220069",
+                                    "%message%",
+                                    &[("message", &error)],
+                                )?;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if short {
+            send_output_text(stream, "\n")?;
+        }
+        send_output_text(stream, "")?;
+        return Ok(true);
+    }
     send_output_text(stream, "Affected files ...\n\n")?;
+    // A pending change lists the files currently open in it; a submitted one
+    // lists the files recorded with the change.
+    let pending_opens: Vec<OpenedFile> = if submitted {
+        Vec::new()
+    } else {
+        let mut open: Vec<OpenedFile> = state
+            .read_ok()
+            .opened
+            .values()
+            .filter(|open| open.change == num)
+            .cloned()
+            .collect();
+        open.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+        open
+    };
     let mut affected = rec.files.clone();
+    for open in &pending_opens {
+        affected.push(open.depot_file.clone());
+    }
     affected.sort();
+    affected.dedup();
+    if let Some(most) = most {
+        affected.truncate(most);
+    }
     let files = records_for_paths(state, root, &affected, use_store);
     for depot in &affected {
         let listed = {
@@ -35961,7 +40184,24 @@ fn send_describe(
         if !listed {
             continue;
         }
-        if let Some(f) = files.get(depot) {
+        if let Some(open) = pending_opens.iter().find(|open| open.depot_file == *depot) {
+            let held = state
+                .read_ok()
+                .have_rev
+                .get(&have_key(&open.client, depot))
+                .copied();
+            let rev = format!("#{}", held.filter(|rev| *rev > 0).unwrap_or(1));
+            send_message_line(
+                stream,
+                "318839001",
+                "%depotFile%%depotRev% %action%",
+                &[
+                    ("depotFile", depot),
+                    ("depotRev", &rev),
+                    ("action", open.action.as_str()),
+                ],
+            )?;
+        } else if let Some(f) = files.get(depot) {
             let (rev_number, action) = f
                 .revisions
                 .iter()
@@ -35977,14 +40217,6 @@ fn send_describe(
             )?;
         }
     }
-    let args: Vec<String> = msg
-        .args()
-        .iter()
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
-    let short = args.iter().any(|a| a == "-s");
-    let show_summary = args.iter().any(|a| a == "-ds");
     if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
@@ -36071,36 +40303,6 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
     (p, None)
 }
 
-/// Which revision a sync operand asks for. A bare path and `#head` both select
-/// the head; `#have` reuses the revision already recorded for this client; a
-/// decimal suffix selects that exact historical revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SyncRev {
-    Head,
-    Have,
-    Number(u32),
-}
-
-/// Split a sync operand into its depot/workspace path and revision selector.
-///
-/// Only the three supported selectors are recognized. Anything else stays part
-/// of the path, so an unknown suffix falls through to the normal "no such
-/// file(s)" reply instead of silently selecting the head.
-fn split_sync_rev(p: &str) -> (&str, SyncRev) {
-    if let Some((path, selector)) = p.rsplit_once('#') {
-        if selector.eq_ignore_ascii_case("head") {
-            return (path, SyncRev::Head);
-        }
-        if selector.eq_ignore_ascii_case("have") {
-            return (path, SyncRev::Have);
-        }
-        if let Ok(rev) = selector.parse::<u32>() {
-            return (path, SyncRev::Number(rev));
-        }
-    }
-    (p, SyncRev::Head)
-}
-
 /// One side of a `diff2`.
 struct DiffSide {
     path: String,
@@ -36110,10 +40312,12 @@ struct DiffSide {
     digest: String,
     /// `None` if it is binary or too large to compare.
     text: Option<String>,
+    none: bool,
+    missing_file: bool,
+    spec: String,
 }
 
-/// Finds the revision that `spec` names. The error is a message code, its text
-/// and the operand.
+/// Finds the revision that `spec` names.
 fn diff_side(
     state: &Arc<RwLock<State>>,
     root: &str,
@@ -36121,17 +40325,24 @@ fn diff_side(
     client: &str,
     cwd: &str,
     spec: &str,
-) -> Result<DiffSide, (&'static str, &'static str, String)> {
-    let no_file = || ("822220069", "%path% - no such file(s).", spec.to_string());
-    let no_rev = || ("822220069", "%path% - no file(s) at that revision.", spec.to_string());
-    let (typed, want) = split_sync_rev(spec);
-    if typed.is_empty() {
-        return Err(no_file());
+) -> Result<DiffSide, pick::Refusal> {
+    let path_part = revision::split_mark(spec).map_or(spec, |(path, _, _)| path);
+    if path_part.is_empty() {
+        return Err((
+            "805378144",
+            "An empty string is not allowed as a file name.",
+            Vec::new(),
+        ));
     }
-    let path = depot_for(cwd, typed);
-    let path = stored_key(&state.read_ok().files, &path).unwrap_or(path);
+    if let Some((_, _, selector)) = revision::split_mark(spec) {
+        if revision::selector_is_range(selector) {
+            return Err((revision::REVISION_RANGE_CODE, revision::REVISION_RANGE_TEXT, Vec::new()));
+        }
+    }
+    let pick = pick::Pick::parse(&state.read_ok(), client, cwd, spec)?;
+    let path = stored_key(&state.read_ok().files, &pick.pattern).unwrap_or_else(|| pick.pattern.clone());
     if !has_read_access(&state.read_ok(), user, &path) {
-        return Err(no_file());
+        return Err(("822220069", "%path% - no such file(s).", vec![("path", spec.to_string())]));
     }
     let stored = if metadata_store_reads() {
         store_exact_file(root, &path)
@@ -36146,15 +40357,38 @@ fn diff_side(
             state.read_ok().files.get(&path).cloned()
         }
     };
-    let record = record.ok_or_else(no_file)?;
-    let number = match want {
-        SyncRev::Head => record.head_rev,
-        SyncRev::Number(number) => number,
-        SyncRev::Have => {
-            let key = have_key(client, &path);
-            let have = state.read_ok().have_rev.get(&key).copied();
-            have.ok_or_else(no_rev)?
+    let record = match record {
+        Some(record) => record,
+        None => {
+            return Ok(DiffSide {
+                path,
+                rev: String::new(),
+                kind: String::new(),
+                digest: String::new(),
+                text: None,
+                none: true,
+                missing_file: true,
+                spec: spec.to_string(),
+            })
         }
+    };
+    let number = if pick.marked {
+        let st = state.read_ok();
+        pick.revisions(&st, &path, &record, false).into_iter().next().map(|(rev, ..)| rev)
+    } else {
+        Some(record.head_rev)
+    };
+    let Some(number) = number else {
+        return Ok(DiffSide {
+            path,
+            rev: String::new(),
+            kind: String::new(),
+            digest: String::new(),
+            text: None,
+            none: true,
+            missing_file: false,
+            spec: spec.to_string(),
+        });
     };
     let past = record.revisions.iter().find(|revision| revision.rev == number);
     let (content, size, id, digest) = match past {
@@ -36162,7 +40396,18 @@ fn diff_side(
         None if number == record.head_rev => {
             (&record.content, record.content_size, &record.content_id, &record.content_digest)
         }
-        None => return Err(no_rev()),
+        None => {
+            return Ok(DiffSide {
+                path,
+                rev: String::new(),
+                kind: String::new(),
+                digest: String::new(),
+                text: None,
+                none: true,
+                missing_file: false,
+                spec: spec.to_string(),
+            })
+        }
     };
     let binary = record.head_type.starts_with("binary");
     let action = past.map_or(&record.head_action, |past| &past.action);
@@ -36180,6 +40425,9 @@ fn diff_side(
         digest,
         text,
         path,
+        none: false,
+        missing_file: false,
+        spec: spec.to_string(),
     })
 }
 
@@ -36656,7 +40904,11 @@ fn send_print_revision(
     root: &str,
     charset: Charset,
 ) -> std::io::Result<bool> {
-    let rev = format!("#{}", revision.rev);
+    let rev = if revision.rev == 0 {
+        "#none".to_string()
+    } else {
+        format!("#{}", revision.rev)
+    };
     let is_head = revision.rev == rec.head_rev;
     let action = if is_head {
         rec.head_action.clone()
@@ -36688,6 +40940,24 @@ fn send_print_revision(
         }
     }
     if !trait_name.is_empty() {
+        let Some(value) = attributes
+            .get(depot)
+            .and_then(|m| m.get(trait_name))
+            .cloned()
+        else {
+            send_message_line(
+                stream,
+                "822220069",
+                "%depotFile%%depotRev% - no such attribute '%trait%' found.",
+                &[
+                    ("depotFile", depot),
+                    ("depotRev", &rev),
+                    ("trait", trait_name),
+                ],
+            )?;
+            send_release(stream)?;
+            return Ok(false);
+        };
         send_message_line(
             stream,
             "369118356",
@@ -36701,11 +40971,6 @@ fn send_print_revision(
                 ("trait", trait_name),
             ],
         )?;
-        let value = attributes
-            .get(depot)
-            .and_then(|m| m.get(trait_name))
-            .cloned()
-            .unwrap_or_default();
         if charset.is_utf8() {
             send_output_text(stream, &value)?;
         } else {
@@ -36900,16 +41165,36 @@ fn send_print_store(
     };
     let matcher = |depot: &str| !revs_for(depot).is_empty();
 
+    let path_matches = |pattern: &str, depot: &str| {
+        let (path, _) = split_rev(pattern);
+        depot_matches(path, depot) || bare_name_eq(path, depot) || path == depot
+    };
     let mut total = 0usize;
-    let mut denied: Vec<String> = Vec::new();
+    let mut hidden_flags = vec![false; patterns.len()];
+    let mut denied_flags = vec![false; patterns.len()];
+    let mut readable_flags = vec![false; patterns.len()];
     let first = for_each_store_record(root, &lookup_patterns, false, &matcher, |depot, _| {
         let revs = revs_for(&depot);
         if revs.is_empty() {
             return Ok(());
         }
-        total += revs.len();
-        if !has_read_access(&state.read_ok(), user, &depot) {
-            denied.push(depot);
+        let st = state.read_ok();
+        let listed = has_list_access(&st, user, &depot);
+        let can_read = has_read_access(&st, user, &depot);
+        for (index, pattern) in patterns.iter().enumerate() {
+            if !path_matches(pattern, &depot) {
+                continue;
+            }
+            if !listed {
+                hidden_flags[index] = true;
+            } else if !can_read {
+                denied_flags[index] = true;
+            } else {
+                readable_flags[index] = true;
+            }
+        }
+        if listed && can_read {
+            total += revs.len();
         }
         Ok(())
     });
@@ -36918,8 +41203,23 @@ fn send_print_store(
         Some(Err(error)) => return Some(Err(error)),
         None => return None,
     }
+    let warnings: Vec<(FileWarning, String)> = patterns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pattern)| {
+            if readable_flags[index] {
+                None
+            } else if denied_flags[index] {
+                Some((FileWarning::Denied, typed_listing_operand(pattern)))
+            } else if hidden_flags[index] {
+                Some((FileWarning::Hidden, typed_listing_operand(pattern)))
+            } else {
+                None
+            }
+        })
+        .collect();
 
-    if total == 0 {
+    if total == 0 && warnings.is_empty() {
         let path = patterns.first().cloned().unwrap_or_default();
         let sent = send_message_line(
             stream,
@@ -36929,13 +41229,8 @@ fn send_print_store(
         );
         return Some(sent.and_then(|_| send_release(stream)));
     }
-    for depot in &denied {
-        if let Err(error) = send_message_line(
-            stream,
-            "554768753",
-            "[%argc% - no|No] permission for operation on file(s).",
-            &[("argc", depot)],
-        ) {
+    for (warning, path) in &warnings {
+        if let Err(error) = send_file_warning(stream, *warning, path) {
             return Some(Err(error));
         }
     }
@@ -36952,14 +41247,20 @@ fn send_print_store(
     } else {
         None
     };
-    if total == denied.len() {
+    if total == 0 {
         return Some(send_release(stream));
     }
 
     let mut stopped = false;
     let second = for_each_store_record(root, &lookup_patterns, needs_history, &matcher, |depot, rec| {
-        if stopped || !has_read_access(&state.read_ok(), user, &depot) {
+        if stopped {
             return Ok(());
+        }
+        {
+            let st = state.read_ok();
+            if !has_list_access(&st, user, &depot) || !has_read_access(&st, user, &depot) {
+                return Ok(());
+            }
         }
         for want_rev in revs_for(&depot) {
             let mut revisions: Vec<Revision> = if all_revs {
@@ -37052,6 +41353,12 @@ fn send_print(
     let quiet = args.iter().any(|a| a == "-q");
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    for pattern in &patterns {
+        if let Some(refusal) = pick::wildcard_juxtaposition(pattern) {
+            pick::refuse(stream, &refusal)?;
+            return send_release(stream);
+        }
+    }
     // All revisions, an explicit `#rev` or a label need the history rows. A
     // bare head print reconstructs the head from the record fields instead.
     let needs_history = all_revs
@@ -37134,6 +41441,10 @@ fn send_print(
         };
         (files, st.archives.clone(), st.attributes.clone())
     };
+    let warnings = {
+        let st = state.read_ok();
+        print_operand_warnings(&st, user, &patterns, &files)
+    };
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
     if patterns.is_empty() {
         selected = files.into_iter().map(|(d, r)| (d, r, None)).collect();
@@ -37150,23 +41461,12 @@ fn send_print(
     selected.sort_by(|a, b| (a.0.as_str(), a.2).cmp(&(b.0.as_str(), b.2)));
     selected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
     let had_match = !selected.is_empty();
-    let mut denied: Vec<String> = Vec::new();
     selected.retain(|(depot, _, _)| {
         let st = state.read_ok();
-        if has_read_access(&st, user, depot) {
-            true
-        } else {
-            denied.push(depot.clone());
-            false
-        }
+        has_list_access(&st, user, depot) && has_read_access(&st, user, depot)
     });
-    for depot in &denied {
-        send_message_line(
-            stream,
-            "554768753",
-            "[%argc% - no|No] permission for operation on file(s).",
-            &[("argc", depot)],
-        )?;
+    for (warning, path) in &warnings {
+        send_file_warning(stream, *warning, path)?;
     }
     // A file-backed print may reuse the download-resume extension. It is only
     // safe for one selected revision because the open carries one exact
@@ -37182,7 +41482,7 @@ fn send_print(
         None
     };
     if selected.is_empty() {
-        if had_match {
+        if !warnings.is_empty() || (had_match && patterns.is_empty()) {
             return send_release(stream);
         }
         let path = patterns.first().cloned().unwrap_or_default();
@@ -37244,6 +41544,127 @@ fn send_print(
     send_release(stream)
 }
 
+struct FilelogSection {
+    depot: String,
+    head_type: String,
+    revisions: Vec<Revision>,
+    credits: Vec<Vec<integrate::Credit>>,
+}
+
+/// The history sections of one filelog answer: the asked name first, then the
+/// older names it was moved from. Old states that kept only revision actions
+/// are followed through the inferred move links just the same, including when
+/// the file records come from the metadata store.
+fn filelog_sections(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    depot: &str,
+    rec: &FileRecord,
+    limit: usize,
+    history: &mut integrate::MoveHistory,
+    pick: Option<&pick::Pick>,
+) -> Vec<FilelogSection> {
+    let mut sections = Vec::new();
+    let mut current_depot = depot.to_string();
+    let mut current = rec.clone();
+    let (mut low, mut high, mut before): (Option<u32>, Option<u32>, Option<u32>) = (None, None, None);
+    let mut seen: HashSet<(String, u32, u32, u32)> = HashSet::new();
+    let store = metadata_store_reads();
+    for _ in 0..64 {
+        let allowed: Option<HashSet<u32>> = pick.map(|pick| {
+            let st = state.read_ok();
+            pick.revisions(&st, &current_depot, &current, true)
+                .into_iter()
+                .map(|(rev, ..)| rev)
+                .collect()
+        });
+        let selected: Vec<Revision> = current
+            .revisions
+            .iter()
+            .filter(|rev| {
+                low.is_none_or(|low| rev.rev >= low)
+                    && high.is_none_or(|high| rev.rev <= high)
+                    && before.is_none_or(|before| rev.change < before)
+                    && allowed.as_ref().is_none_or(|allowed| allowed.contains(&rev.rev))
+            })
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            break;
+        }
+        let first = sections.is_empty();
+        let shown = selected.len();
+        let (credits, origin) = {
+            let st = state.read_ok();
+            let credits = history.history_credits_for(
+                &st,
+                root,
+                user,
+                &current_depot,
+                &current,
+                &selected,
+            );
+            let origin = if limit > 0 && shown < limit {
+                selected.iter().find_map(|rev| {
+                    if rev.action != "move/add" {
+                        return None;
+                    }
+                    let credit = history.move_from_record(
+                        &st,
+                        root,
+                        &current_depot,
+                        &current,
+                        rev.rev,
+                        rev.change,
+                    )?;
+                    (!credit.into && credit.how == "moved").then(|| {
+                        (
+                            rev.change,
+                            credit.file.clone(),
+                            credit.file_start,
+                            credit.file_end,
+                        )
+                    })
+                })
+            } else {
+                None
+            };
+            (credits, origin)
+        };
+        sections.push(FilelogSection {
+            depot: current_depot.clone(),
+            head_type: current.head_type.clone(),
+            revisions: selected,
+            credits,
+        });
+        if first && origin.is_none() {
+            break;
+        }
+        let Some((change, old_depot, old_start, old_end)) = origin else { break };
+        let allowed = {
+            let st = state.read_ok();
+            has_list_access(&st, user, &old_depot)
+        };
+        if !allowed {
+            break;
+        }
+        let key = (old_depot.clone(), change, old_start, old_end);
+        if !seen.insert(key) {
+            break;
+        }
+        let Some(old_record) = record_for_path(state, root, &old_depot, store) else { break };
+        current_depot = old_depot;
+        current = old_record;
+        low = Some(old_start);
+        high = Some(old_end);
+        before = Some(change);
+    }
+    sections
+}
+
 fn send_filelog(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -37251,93 +41672,161 @@ fn send_filelog(
     pattern: &str,
     msg: &Message,
     user: &str,
+    client: &str,
+    cwd: &str,
 ) -> std::io::Result<()> {
+    if let Some(refusal) = pick::wildcard_juxtaposition(pattern) {
+        return pick::refuse(stream, &refusal);
+    }
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
-    let selected = if metadata_store_reads() {
-        store_access_filtered(state, root, user, std::slice::from_ref(&pattern.to_string()), false)
+    let parsed = if revision::find_mark(pattern).is_some() {
+        match pick::Pick::parse(&state.read_ok(), client, cwd, pattern) {
+            Ok(parsed) => Some(parsed),
+            Err(refusal) => {
+                pick::refuse(stream, &refusal)?;
+                return Ok(());
+            }
+        }
     } else {
         None
     };
-    let (mut selected, changes) = match selected {
-        Some(records) => (records, state.read_ok().changes.clone()),
-        None => {
-            ensure_snapshot_files(state, root);
-            let depots: Vec<String> = {
+    let active_pick = parsed.as_ref().filter(|pick| pick.marked);
+    let pattern = parsed
+        .as_ref()
+        .map_or_else(|| depot_for(cwd, pattern), |pick| pick.pattern.clone());
+    let (mut selected, changes, known) = if let Some(pick) = active_pick {
+        ensure_snapshot_files(state, root);
+        pick.load(state, root, true);
+        let st = state.read_ok();
+        let files = pick.files(&st);
+        let known = !files.is_empty();
+        let rows: Vec<(String, FileRecord)> = files
+            .into_iter()
+            .filter(|(depot, _)| has_list_access(&st, user, depot))
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect();
+        (rows, st.changes.clone(), known)
+    } else {
+        let selected = if metadata_store_reads() {
+            store_access_filtered(state, root, user, std::slice::from_ref(&pattern), false)
+        } else {
+            None
+        };
+        match selected {
+            Some(records) => (records, state.read_ok().changes.clone(), true),
+            None => {
+                ensure_snapshot_files(state, root);
+                let depots: Vec<String> = {
+                    let st = state.read_ok();
+                    st.files
+                        .keys()
+                        .filter(|depot| {
+                            depot_matches(&pattern, depot) || bare_name_eq(&pattern, depot)
+                        })
+                        .filter(|depot| has_list_access(&st, user, depot))
+                        .cloned()
+                        .collect()
+                };
+                hydrate_histories(state, root, &depots);
                 let st = state.read_ok();
-                st.files
-                    .keys()
-                    .filter(|depot| {
-                        depot_matches(pattern, depot) || bare_name_eq(pattern, depot)
+                let selected: Vec<(String, FileRecord)> = st
+                    .files
+                    .iter()
+                    .filter(|(depot, _)| {
+                        depot_matches(&pattern, depot) || bare_name_eq(&pattern, depot)
                     })
-                    .filter(|depot| has_list_access(&st, user, depot))
-                    .cloned()
-                    .collect()
-            };
-            hydrate_histories(state, root, &depots);
-            let st = state.read_ok();
-            let selected: Vec<(String, FileRecord)> = st
-                .files
-                .iter()
-                .filter(|(depot, _)| {
-                    depot_matches(pattern, depot) || bare_name_eq(pattern, depot)
-                })
-                .filter(|(depot, _)| has_list_access(&st, user, depot))
-                .map(|(depot, record)| (depot.clone(), record.without_content()))
-                .collect();
-            (selected, st.changes.clone())
+                    .filter(|(depot, _)| has_list_access(&st, user, depot))
+                    .map(|(depot, record)| (depot.clone(), record.without_content()))
+                    .collect();
+                (selected, st.changes.clone(), true)
+            }
         }
     };
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     if selected.is_empty() {
-        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+        if let Some(pick) = active_pick {
+            let refusal = {
+                let st = state.read_ok();
+                pick.nothing_every(&st, client, known, true)
+            };
+            pick::refuse(stream, &refusal)?;
+        } else {
+            send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &pattern)])?;
+        }
         return Ok(());
     }
     let whole = msg.args().iter().any(|arg| matches!(*arg, b"-l" | b"-L"));
+    let mut history = integrate::MoveHistory::default();
+    let mut emitted = false;
     for (depot, rec) in selected {
-        if tagged::on() {
-            let text = |text: &str| if whole { text.to_string() } else { one_line(changes::short(text)) };
-            tagged::history(stream, state, user, &depot, &rec, limit, text)?;
+        let sections = filelog_sections(state, root, user, &depot, &rec, limit, &mut history, active_pick);
+        if sections.iter().all(|section| section.revisions.is_empty()) {
             continue;
         }
-        send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &depot)])?;
-        for rev in rec.revisions.iter().rev().take(limit) {
-            let depot_rev = format!("#{}", rev.rev);
-            let change = format!("change {}", rev.change);
-            let date = fmt_date(rev.time);
-            let (cu, cc, cdesc) = match changes.get(&rev.change) {
-                Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", one_line(&c.description))),
-                None => (String::new(), String::new(), String::new()),
-            };
-            send_message_line(
-                stream,
-                "402725097",
-                "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
-                &[
-                    ("depotRev", &depot_rev),
-                    ("change", &change),
-                    ("action", &rev.action),
-                    ("date", &date),
-                    ("user", &cu),
-                    ("client", &cc),
-                    ("type", rec.head_type.as_str()),
-                    ("description", &cdesc),
-                ],
-            )?;
-            let mut credits: Vec<integrate::Credit> = {
-                let st = state.read_ok();
-                let all = st.credits.get(&depot).into_iter().flatten();
-                let shown = all.filter(|credit| credit.end == rev.rev && has_list_access(&st, user, &credit.file));
-                shown.cloned().collect()
-            };
-            credits.sort_by(|a, b| (&a.file, a.file_end).cmp(&(&b.file, b.file_end)));
-            for credit in credits {
-                let range = integrate::span(credit.file_start, credit.file_end);
-                let args = [("how", credit.text()), ("fromFile", credit.file), ("fromRev", range)];
-                let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
-                send_message_line(stream, "318904554", "%how% %fromFile%%fromRev%", &args)?;
+        emitted = true;
+        if tagged::on() {
+            for section in &sections {
+                let text = |text: &str| if whole { text.to_string() } else { one_line(changes::short(text)) };
+                tagged::history(
+                    stream,
+                    state,
+                    &section.depot,
+                    &section.head_type,
+                    &section.revisions,
+                    &section.credits,
+                    text,
+                )?;
             }
+            continue;
+        }
+        for section in sections {
+            send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &section.depot)])?;
+            for (at, rev) in section.revisions.iter().enumerate() {
+                let depot_rev = format!("#{}", rev.rev);
+                let change = format!("change {}", rev.change);
+                let date = fmt_date(rev.time);
+                let (cu, cc, cdesc) = match changes.get(&rev.change) {
+                    Some(c) => (
+                        c.user.clone(),
+                        c.client.clone(),
+                        format!(" '{}'", one_line(changes::short(&c.description))),
+                    ),
+                    None => (String::new(), String::new(), String::new()),
+                };
+                send_message_line(
+                    stream,
+                    "402725097",
+                    "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
+                    &[
+                        ("depotRev", &depot_rev),
+                        ("change", &change),
+                        ("action", &rev.action),
+                        ("date", &date),
+                        ("user", &cu),
+                        ("client", &cc),
+                        ("type", section.head_type.as_str()),
+                        ("description", &cdesc),
+                    ],
+                )?;
+                let credits = section.credits.get(at).into_iter().flatten();
+                for credit in credits {
+                    let range = integrate::span(credit.file_start, credit.file_end);
+                    let args = [("how", credit.text()), ("fromFile", credit.file.clone()), ("fromRev", range)];
+                    let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
+                    send_message_line(stream, "318904554", "%how% %fromFile%%fromRev%", &args)?;
+                }
+            }
+        }
+    }
+    if !emitted {
+        if let Some(pick) = active_pick {
+            let refusal = {
+                let st = state.read_ok();
+                pick.nothing_every(&st, client, known, true)
+            };
+            pick::refuse(stream, &refusal)?;
         }
     }
     Ok(())
@@ -37544,6 +42033,55 @@ fn merge_partial_filetype(current: &str, requested: &str) -> Result<String, Stri
     }
 }
 
+/// The display type stored by `reopen -t`, for both full and partial requests.
+/// This is deliberately separate from the typemap applied-type helper. Text
+/// storage carries the reference compatibility `+C` marker unless `F` selects
+/// full storage, and modifiers follow the reference order: storage, k/ko, l,
+/// S<n>, m, w, x.
+fn reopen_effective_type(kind: &str) -> String {
+    const TEXT_STORAGE: &[&str] = &[
+        "text", "unicode", "utf8", "utf16", "utf16be", "utf16le", "utf32",
+        "utf32be", "utf32le", "symlink",
+    ];
+    let (base, modifiers) = filetype_parts(kind);
+    let mut tokens = parse_filetype_modifiers(&modifiers).unwrap_or_default();
+    let text_storage = TEXT_STORAGE
+        .iter()
+        .any(|known| base.eq_ignore_ascii_case(known));
+    let has_full_storage = tokens.iter().any(|token| token == "F");
+    if has_full_storage {
+        tokens.retain(|token| token != "C");
+    }
+    if text_storage {
+        if !has_full_storage
+            && !tokens
+                .iter()
+                .any(|token| matches!(token.as_str(), "C" | "D" | "X"))
+        {
+            tokens.push("C".to_string());
+        }
+        tokens.retain(|token| token != "D");
+    } else {
+        tokens.retain(|token| token != "C");
+    }
+    tokens.sort_by_key(|token| match token.as_str() {
+        "C" | "F" | "D" | "X" => 0,
+        "k" | "ko" => 1,
+        "l" => 2,
+        _ if token.starts_with('S') => 3,
+        "m" => 4,
+        "w" => 5,
+        "x" => 6,
+        _ => 7,
+    });
+    let mut out = base;
+    if !tokens.is_empty() {
+        out.push('+');
+        out.push_str(&tokens.join(""));
+    }
+    out
+}
+
 /// Keyword mode for a type: `Some(false)` is the limited `+ko` subset,
 /// `Some(true)` is full expansion and `None` means no keyword handling.
 fn filetype_keyword_mode(kind: &str) -> Option<bool> {
@@ -37659,8 +42197,8 @@ fn filetype_preserves_modtime(kind: &str) -> bool {
     filetype_parts(kind).1.contains('m')
 }
 
-/// Keyword value for one expansion. Times are server-side wall-clock values;
-/// this server reports UTC and labels the TZ form with `+0000`.
+/// Keyword value for one expansion. Plain date forms use the server
+/// timezone, the UTC forms stay in UTC, and the TZ form adds offset and zone.
 fn keyword_value(
     name: &str,
     depot: &str,
@@ -37675,9 +42213,11 @@ fn keyword_value(
         "Revision" => format!("#{rev}"),
         "Change" => change.to_string(),
         "Author" => user.to_string(),
-        "Date" | "DateUTC" => fmt_date(time),
-        "DateTime" | "DateTimeUTC" => fmt_date_time(time),
-        "DateTimeTZ" => format!("{} +0000", fmt_date_time(time)),
+        "Date" => fmt_date(time),
+        "DateUTC" => fmt_date_utc(time),
+        "DateTime" => fmt_date_time(time),
+        "DateTimeUTC" => fmt_date_time_utc(time),
+        "DateTimeTZ" => format!("{} {}", fmt_date_time(time), timezone_suffix(time)),
         _ => String::new(),
     }
 }
@@ -37989,6 +42529,13 @@ fn send_opened(
         return send_release(stream);
     }
     let owner_filter = flag_value(&args, "-u");
+    // Opening with a client, changelist or user selection identifies the
+    // owner and workspace in the reference output; the default view of the
+    // current client does not. The default changelist is implicit.
+    let show_attribution = args.iter().any(|arg| *arg == b"-a".as_slice())
+        || owner_filter.is_some()
+        || flag_value(&args, "-C").is_some()
+        || change_number.is_some_and(|change| change != 0);
     let operands: Vec<String> = file_operands(&args, &["-c", "-C", "-m", "-u"])
         .iter()
         .map(|operand| depot_for(cwd, operand))
@@ -38029,14 +42576,57 @@ fn send_opened(
         let st = state.read_ok();
         let known = |of: &OpenedFile| {
             let resolve = st.resolves.get(&resolve_key(&of.client, &of.depot_file));
-            (
-                st.have_rev.get(&have_key(&of.client, &of.depot_file)).copied(),
-                resolve.is_some_and(|record| !record.resolved),
-            )
+            let unresolved = resolve.is_some_and(|record| !record.resolved);
+            let held = st.have_rev.get(&have_key(&of.client, &of.depot_file)).copied();
+            // A submit refused as out of date leaves the workspace at the old
+            // revision but shows the newer one it must resolve.
+            let held = if unresolved {
+                resolve
+                    .filter(|record| record.action == "sync")
+                    .map(|record| record.source_rev)
+                    .filter(|source| *source > held.unwrap_or(0))
+                    .or(held)
+            } else {
+                held
+            };
+            (held, unresolved)
         };
         opened.iter().map(known).collect()
     };
+    let short = msg.args().iter().any(|arg| *arg == b"-s".as_slice());
     for (of, (had, unresolved)) in opened.into_iter().zip(known) {
+        if short {
+            let owner = if of.client.is_empty() { client } else { &of.client };
+            let holder = opened_user(&state.read_ok(), owner, user);
+            let change = if of.change == 0 {
+                "default".to_string()
+            } else {
+                of.change.to_string()
+            };
+            if tagged::on() {
+                let fields = [
+                    ("depotFile", of.depot_file.as_str()),
+                    ("action", of.action.as_str()),
+                    ("change", change.as_str()),
+                    ("user", holder.as_str()),
+                    ("client", owner),
+                ];
+                tagged::record(stream, &fields)?;
+            } else {
+                let change = if of.change == 0 { "default change".to_string() } else { format!("change {}", of.change) };
+                send_message_line(
+                    stream,
+                    "352327982",
+                    "%depotFile% - %action% %change%",
+                    &[
+                        ("depotFile", &of.depot_file),
+                        ("action", &of.action),
+                        ("change", &change),
+                    ],
+                )?;
+            }
+            continue;
+        }
         let rev = had
             .filter(|rev| *rev > 0)
             .or_else(|| files.get(&of.depot_file).map(|r| r.head_rev))
@@ -38052,13 +42642,22 @@ fn send_opened(
         } else {
             files.get(&of.depot_file).map(|r| r.head_type.clone()).unwrap_or_else(|| "text".to_string())
         };
-        let (code, fmt) = if of.locked && filetype_is_exclusive(&ftype) {
-            ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *exclusive*")
+        let lock_marker = if of.locked && filetype_is_exclusive(&ftype) {
+            Some("*exclusive*")
         } else if of.locked {
-            ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *locked*")
+            Some("*locked*")
         } else {
-            ("352327982", "%depotFile%%workRev% - %action% %change% (%type%)")
+            None
         };
+        let code = if of.locked { "352327984" } else { "352327982" };
+        let mut fmt = "%depotFile%%workRev% - %action% %change% (%type%)".to_string();
+        if show_attribution {
+            fmt.push_str(" by %user%@%client%");
+        }
+        if let Some(marker) = lock_marker {
+            fmt.push(' ');
+            fmt.push_str(marker);
+        }
         let mut fields = vec![
             ("depotFile", &*of.depot_file),
             ("workRev", &*rev),
@@ -38074,7 +42673,11 @@ fn send_opened(
         let place = VIEW_CTX.with(|view| view.borrow().depot_to_client(&of.depot_file));
         let place = place.filter(|_| owner == client).unwrap_or_default();
         let held = had.filter(|rev| *rev > 0).map_or("none".to_string(), |rev| rev.to_string());
-        let holder = if tagged::on() { opened_user(&state.read_ok(), owner, user) } else { String::new() };
+        let holder = if tagged::on() || show_attribution {
+            opened_user(&state.read_ok(), owner, user)
+        } else {
+            String::new()
+        };
         fields.extend([
             ("+clientFile", place.as_str()),
             ("+movedFile", &of.moved),
@@ -38083,7 +42686,11 @@ fn send_opened(
             ("+client", owner),
             ("+ourLock", if of.locked && owner == client { "1" } else { "" }),
         ]);
-        send_message_line(stream, code, fmt, &fields)?;
+        if show_attribution {
+            fields.push(("user", holder.as_str()));
+            fields.push(("client", owner));
+        }
+        send_message_line(stream, code, &fmt, &fields)?;
     }
     if empty && !tagged::on() {
         let message = if all {
@@ -38120,7 +42727,7 @@ fn send_have(
     operands: &[String],
 ) -> std::io::Result<()> {
     let prefix = format!("{}\u{1}", client);
-    let mut have: Vec<(String, String, u32)> = {
+    let mut have: Vec<(String, String, u32, i64)> = {
         let st = state.read_ok();
         st.have
             .iter()
@@ -38128,7 +42735,8 @@ fn send_have(
             .map(|(k, l)| {
                 let depot = k[prefix.len()..].to_string();
                 let rev = st.have_rev.get(k).copied().unwrap_or(1);
-                (depot, l.clone(), rev)
+                let time = st.have_time.get(k).copied().unwrap_or(0);
+                (depot, l.clone(), rev, time)
             })
             .collect()
     };
@@ -38137,7 +42745,7 @@ fn send_have(
         send_message_line(stream, "554768760", "[%argc% - file(s)|File(s)] not on client.", &[("argc", "")])?;
     }
     for operand in operands {
-        if !have.iter().any(|(depot, _, _)| operand_names(cwd, operand, depot)) {
+        if !have.iter().any(|(depot, ..)| operand_names(cwd, operand, depot)) {
             send_message_line(
                 stream,
                 "805379470",
@@ -38147,15 +42755,21 @@ fn send_have(
         }
     }
     let named = |depot: &str| operands.iter().any(|operand| operand_names(cwd, operand, depot));
-    for (depot, local, rev) in have {
+    for (depot, local, rev, sync_time) in have {
         if !operands.is_empty() && !named(&depot) {
             continue;
         }
+        let sync_time = sync_time.to_string();
         send_message_line(
             stream,
             "318773495",
             "%depotFile%%haveRev% - %lp%",
-            &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("lp", &local)],
+            &[
+                ("depotFile", &depot),
+                ("haveRev", &format!("#{}", rev)),
+                ("lp", &local),
+                ("+syncTime", &sync_time),
+            ],
         )?;
     }
     send_release(stream)
@@ -38212,7 +42826,7 @@ fn send_where(
             .unwrap_or_else(|| format!("//{}/{}", client, rel));
         let local = VIEW_CTX
             .with(|v| v.borrow().depot_to_local(&depot))
-            .unwrap_or_else(|| format!("{}/{}", cwd, rel));
+            .unwrap_or_else(|| format!("{}/{}", cwd, decoded_rel(&depot, rel)));
         send_message_line(
             stream,
             "335550828",
@@ -38386,6 +43000,22 @@ fn depot_for(cwd: &str, arg: &str) -> String {
     format!("//depot/{}", rel.trim_start_matches('/'))
 }
 
+/// A local file name being added: its depot path escapes revision and wildcard
+/// characters before it is mapped through the workspace view.
+fn depot_for_add(cwd: &str, arg: &str) -> String {
+    if arg.starts_with("//") {
+        return depot_for(cwd, arg);
+    }
+    let raw = depot_for(cwd, arg);
+    let Some(rest) = raw.strip_prefix("//") else {
+        return depot_names::encode(&raw);
+    };
+    match rest.split_once('/') {
+        Some((depot, rel)) => format!("//{depot}/{}", depot_names::encode(rel)),
+        None => raw,
+    }
+}
+
 /// Convert a command file argument (client or depot path) to a local path.
 fn local_for(cwd: &str, arg: &str) -> String {
     if arg.starts_with("//") {
@@ -38395,9 +43025,9 @@ fn local_for(cwd: &str, arg: &str) -> String {
             return mapped;
         }
         if let Some(rest) = arg.strip_prefix("//depot/") {
-            return format!("{}/{}", cwd, rest);
+            return format!("{}/{}", cwd, decoded_rel(&depot, rest));
         }
-        return format!("{}/{}", cwd, basename(arg));
+        return format!("{}/{}", cwd, decoded_rel(&depot, basename(arg)));
     }
     let path = if arg.starts_with('/') {
         arg.to_string()
@@ -38408,15 +43038,6 @@ fn local_for(cwd: &str, arg: &str) -> String {
     // A Windows path has no leading slash and stays as it is.
     let plain = if path.starts_with('/') { lexical_absolute(&path) } else { None };
     plain.unwrap_or(path)
-}
-
-/// Normalize a file argument to a depot path.
-fn depot_path(file: &str) -> String {
-    if file.starts_with("//") {
-        file.to_string()
-    } else {
-        format!("//depot/{}", basename(file))
-    }
 }
 
 /// Apply the group attribute returned by a successful directory bind.
@@ -38487,13 +43108,31 @@ fn permission_rank(mode: &str) -> Option<u8> {
     }
 }
 
-/// Resolve `user`'s permission for `path`.
+/// Walk the protections table for `user` on `path` in order.
+fn access_for(st: &State, user: &str, path: &str) -> protects::Access {
+    let mut access = protects::Access::default();
+    if st.protects.trim().is_empty() {
+        if configured_security(st) == 0 {
+            access.grant("write");
+        }
+        return access;
+    }
+    for (_, rule) in protects::rules(&st.protects) {
+        if protects::applies(st, &rule, user) {
+            access.apply(&rule, path);
+        }
+    }
+    access
+}
+
+/// Resolve `user`'s permission level for `path`.
 ///
 /// The reference implementation walks the table in order: a matching grant
 /// raises the user's level to the highest matching grant, while an
 /// exclusionary mapping (`-//path`) lowers it for the lines above it. A later
-/// grant below the exclusion can restore access. `=read`/`=open`/`=write`
-/// exclusions lower only the named right and leave lesser levels intact.
+/// grant below the exclusion can restore access. Right exclusions
+/// (`=read`/`=open`/`=write`/`=branch`) remove only that right from the grants
+/// above them; a later grant restores the right.
 fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> {
     if st.protects.trim().is_empty() {
         // Match the reference: at security 0 an empty table allows ordinary
@@ -38505,42 +43144,7 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
             "none"
         });
     }
-    let mut level: u8 = 0;
-    for (_, rule) in protects::rules(&st.protects) {
-        // An older table can hold the dash before the mode.
-        let bare = rule.mode.strip_prefix('-');
-        let mode = bare.unwrap_or(rule.mode);
-        // `none` gives nothing and takes nothing away.
-        if mode == "none" || !protects::applies(st, &rule, user) || !depot_matches_strict(rule.path, path) {
-            continue;
-        }
-        if rule.exclude || bare.is_some() {
-            if mode.starts_with('=') {
-                // A denied right keeps the levels below it.
-                let cap = match mode {
-                    "=read" => 1,         // list remains
-                    "=open" => 2,         // read/list remain
-                    "=write" => 3,        // open/read/list remain
-                    _ => level,           // =branch and others do not gate levels
-                };
-                level = level.min(cap);
-            } else {
-                // Excluding a level excludes every lesser level too.
-                level = 0;
-            }
-        } else if let Some(rank) = permission_rank(mode) {
-            level = level.max(rank);
-        }
-    }
-    Some(match level {
-        1 => "list",
-        2 => "read",
-        3 => "open",
-        4 => "write",
-        5 => "admin",
-        6 => "super",
-        _ => "none",
-    })
+    Some(access_for(st, user, path).level())
 }
 
 /// Whether `user` may open a file for add/edit/delete/integrate.
@@ -38548,10 +43152,7 @@ fn has_open_access(st: &State, user: &str, path: &str) -> bool {
     if is_super_user(st, user) {
         return true;
     }
-    matches!(
-        protection_for(st, user, path),
-        Some("open") | Some("write") | Some("admin") | Some("super")
-    )
+    access_for(st, user, path).open
 }
 
 /// Whether `user` may modify `path` (submit revisions).
@@ -38559,10 +43160,7 @@ fn has_write_access(st: &State, user: &str, path: &str) -> bool {
     if is_super_user(st, user) {
         return true;
     }
-    matches!(
-        protection_for(st, user, path),
-        Some("write") | Some("admin") | Some("super")
-    )
+    access_for(st, user, path).write
 }
 
 /// Whether `user` has server-administrator (super) access.
@@ -38625,70 +43223,232 @@ fn require_super(
     Ok(ok)
 }
 
-/// Match a protections `Host` field: exact address, `*`, a comma-separated
-/// list, or CIDR notation (IPv4 and IPv6). A `proxy-` prefix is accepted for
-/// deployments behind an intermediary.
+/// Match a protections `Host` field against the connection address.
+///
+/// Exact addresses, wildcard globs, CIDR prefixes, comma-separated address
+/// lists and an optional `proxy-` prefix are accepted. A `proxy-` row only
+/// matches a client address the server has marked as coming through an
+/// intermediary; direct connections do not match it.
 fn host_matches(rule: &str, client: &str) -> bool {
     if rule.is_empty() || rule == "*" {
         return true;
     }
-    let client_ip = client.parse::<std::net::IpAddr>().ok();
-    for entry in rule.split(',') {
-        let entry = entry.trim();
-        let entry = entry.strip_prefix("proxy-").unwrap_or(entry);
-        if depot_matches_strict_exact(entry, client) {
-            return true;
-        }
-        if let Some((addr, bits)) = entry.split_once('/') {
-            // Only the leading number counts, and more bits than there are
-            // mean the whole address, as on the reference server.
-            let digits = bits.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
-            let (Ok(network), Ok(prefix), Some(client_ip)) = (
-                addr.parse::<std::net::IpAddr>(),
-                digits.parse::<u8>(),
-                client_ip,
-            ) else {
-                continue;
-            };
-            let most = if network.is_ipv4() { 32 } else { 128 };
-            if ip_in_network(client_ip, network, prefix.min(most)) {
-                return true;
-            }
-        } else if let Ok(addr) = entry.parse::<std::net::IpAddr>() {
-            if Some(addr) == client_ip {
-                return true;
-            }
-        }
+    let (rule, client) = match rule.strip_prefix("proxy-") {
+        Some(rest) => match client.strip_prefix("proxy-") {
+            Some(client) => (rest, client),
+            None => return false,
+        },
+        None => (rule, client),
+    };
+    if rule == "*" {
+        return true;
+    }
+    if rule.contains(',') {
+        return rule.split(',').any(|entry| host_entry_matches(entry.trim(), client));
+    }
+    if host_entry_matches(rule, client) {
+        return true;
+    }
+    if rule.contains('*') || rule.contains("...") {
+        let rule = rule
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .filter(|inner| inner.contains('*'))
+            .unwrap_or(rule);
+        let pattern = rule.replace("...", "*");
+        return host_wildcard(&pattern, client);
     }
     false
 }
 
-fn ip_in_network(
-    client: std::net::IpAddr,
-    network: std::net::IpAddr,
-    prefix: u8,
-) -> bool {
-    match (client, network) {
-        (std::net::IpAddr::V4(c), std::net::IpAddr::V4(n)) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix as u32)
-            };
-            (u32::from(c) & mask) == (u32::from(n) & mask)
+fn host_wildcard(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let text: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            mark = t;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
         }
-        (std::net::IpAddr::V6(c), std::net::IpAddr::V6(n)) if prefix <= 128 => {
-            let c = u128::from(c);
-            let n = u128::from(n);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix as u32)
-            };
-            (c & mask) == (n & mask)
-        }
-        _ => false,
     }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn host_entry_matches(entry: &str, client: &str) -> bool {
+    if entry.is_empty() {
+        return false;
+    }
+    let (address, suffix) = split_host_entry(entry);
+    let Some(client) = parse_host_ip(client) else {
+        return false;
+    };
+    match parse_host_ip(address) {
+        Some(std::net::IpAddr::V4(net)) => match client {
+            std::net::IpAddr::V4(cli) => {
+                let Some(mask) = host_ipv4_mask(suffix) else { return false; };
+                (u32::from(cli) & mask) == (u32::from(net) & mask)
+            }
+            std::net::IpAddr::V6(_) => false,
+        },
+        Some(std::net::IpAddr::V6(net)) => {
+            let Some(bits) = host_ipv6_prefix(suffix) else { return false; };
+            let client = match client {
+                std::net::IpAddr::V6(v6) => v6,
+                std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            };
+            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            (u128::from(client) & mask) == (u128::from(net) & mask)
+        }
+        None => false,
+    }
+}
+
+fn split_host_entry(entry: &str) -> (&str, Option<&str>) {
+    if let Some(inner) = entry.strip_prefix('[') {
+        if let Some((address, rest)) = inner.split_once(']') {
+            if rest.is_empty() {
+                return (address, None);
+            }
+            if let Some(bits) = rest.strip_prefix('/') {
+                return (address, Some(bits));
+            }
+            return ("", None);
+        }
+        return ("", None);
+    }
+    match entry.split_once('/') {
+        Some((address, bits)) => (address, Some(bits)),
+        None => (entry, None),
+    }
+}
+
+fn parse_host_ip(text: &str) -> Option<std::net::IpAddr> {
+    let text = text
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(text);
+    if let Ok(ip) = text.parse::<std::net::Ipv6Addr>() {
+        return Some(std::net::IpAddr::V6(ip));
+    }
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value: u16 = part.parse().ok()?;
+        if value > 255 {
+            return None;
+        }
+        octets[index] = value as u8;
+    }
+    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)))
+}
+
+fn leading_host_prefix(suffix: Option<&str>) -> Option<u32> {
+    let suffix = suffix?;
+    let digits: String = suffix.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn host_ipv4_mask(suffix: Option<&str>) -> Option<u32> {
+    let Some(raw) = leading_host_prefix(suffix) else {
+        return if suffix.is_none() { Some(u32::MAX) } else { None };
+    };
+    if raw == 0 {
+        return Some(0);
+    }
+    let clamped = raw.min(128) as i32;
+    let shift = ((32 - clamped) & 31) as u32;
+    Some(u32::MAX << shift)
+}
+
+fn host_ipv6_prefix(suffix: Option<&str>) -> Option<u32> {
+    let Some(raw) = leading_host_prefix(suffix) else {
+        return if suffix.is_none() { Some(128) } else { None };
+    };
+    Some(raw.min(128))
+}
+
+/// Whether `user` can read at least one path (right denials included).
+fn read_access_somewhere(st: &State, user: &str) -> bool {
+    if is_super_user(st, user) {
+        return true;
+    }
+    if st.protects.trim().is_empty() {
+        return configured_security(st) == 0;
+    }
+    if ["//...", "//"].iter().any(|root| access_for(st, user, root).read) {
+        return true;
+    }
+    if st
+        .depots
+        .keys()
+        .any(|depot| access_for(st, user, &format!("//{depot}/...")).read)
+    {
+        return true;
+    }
+    if st.files.keys().any(|path| access_for(st, user, path).read) {
+        return true;
+    }
+    protects::rules(&st.protects).any(|(_, rule)| {
+        let (mode, legacy) = match rule.mode.strip_prefix('-') {
+            Some(mode) => (mode, true),
+            None => (rule.mode, false),
+        };
+        !rule.exclude
+            && !legacy
+            && !mode.starts_with('=')
+            && permission_rank(mode).is_some_and(|rank| rank >= 2)
+            && protects::applies(st, &rule, user)
+            && {
+                let sample = rule.path.replace("...", "\u{1}/\u{1}").replace('*', "\u{1}");
+                access_for(st, user, &sample).read
+            }
+    })
+}
+
+/// Whether some non-exclusionary grant gives `user` at least `needed` level.
+fn raw_level_somewhere(st: &State, user: &str, needed: u8) -> bool {
+    if is_super_user(st, user) {
+        return true;
+    }
+    if st.protects.trim().is_empty() {
+        return (if configured_security(st) == 0 { 4 } else { 0 }) >= needed;
+    }
+    protects::rules(&st.protects).any(|(_, rule)| {
+        let (mode, legacy) = match rule.mode.strip_prefix('-') {
+            Some(mode) => (mode, true),
+            None => (rule.mode, false),
+        };
+        !rule.exclude
+            && !legacy
+            && mode != "none"
+            && !mode.starts_with('=')
+            && permission_rank(mode).is_some_and(|rank| rank >= needed)
+            && protects::applies(st, &rule, user)
+    })
 }
 
 /// Whether `user` holds at least `needed` access anywhere in the server.
@@ -38738,20 +43498,21 @@ fn deny_permission(stream: &mut impl Write) -> std::io::Result<()> {
 }
 
 /// Whether a protection right (`=read`, `=open`, `=write`, `=branch`) is
-/// explicitly denied for `path`. Rights only take effect through an
-/// exclusionary mapping.
+/// denied for `path` after walking the table in order.
 fn right_denied(st: &State, user: &str, path: &str, right: &str) -> bool {
-    protects::rules(&st.protects).any(|(_, rule)| {
-        rule.exclude
-            && rule.mode.strip_prefix('=') == Some(right)
-            && protects::applies(st, &rule, user)
-            && depot_matches_strict(rule.path, path)
-    })
+    let access = access_for(st, user, path);
+    match right {
+        "read" => !access.read,
+        "open" => !access.open,
+        "write" => !access.write,
+        "branch" => !access.branch,
+        _ => false,
+    }
 }
 
 /// Whether `user` may see `path` in listings (any permission level).
 fn has_list_access(st: &State, user: &str, path: &str) -> bool {
-    is_super_user(st, user) || !matches!(protection_for(st, user, path), Some("none"))
+    is_super_user(st, user) || access_for(st, user, path).list
 }
 
 /// Whether `user` may read file contents.
@@ -38759,15 +43520,112 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
     if is_super_user(st, user) {
         return true;
     }
-    matches!(
-        protection_for(st, user, path),
-        Some("read")
-            | Some("review")
-            | Some("open")
-            | Some("write")
-            | Some("admin")
-            | Some("super")
+    access_for(st, user, path).read
+}
+
+/// Whether a depot file exists for `path` but `user` may not list it.
+fn hidden_path(st: &State, user: &str, path: &str) -> bool {
+    if is_super_user(st, user) || is_pattern(path) {
+        return false;
+    }
+    stored_key(&st.files, path).is_some() && !has_list_access(st, user, path)
+}
+
+/// The stored depot path named by an exact (non-pattern) filespec when it is
+/// hidden from `user`.
+#[cfg(test)]
+fn hidden_exact_key(st: &State, user: &str, pattern: &str) -> Option<String> {
+    if is_pattern(pattern) || is_super_user(st, user) {
+        return None;
+    }
+    let key = stored_key(&st.files, pattern).or_else(|| {
+        let mut matches = st.files.keys().filter(|depot| bare_name_eq(pattern, depot));
+        let first = matches.next()?.clone();
+        matches.next().is_none().then_some(first)
+    })?;
+    (!has_list_access(st, user, &key)).then_some(key)
+}
+
+/// The warning record for a hidden but existing depot path.
+fn hidden_refusal(path: &str) -> pick::Refusal {
+    (
+        "554768754",
+        "%argc% - protected namespace - access denied.",
+        vec![("argc", path.to_string())],
     )
+}
+
+fn send_hidden_path(stream: &mut impl Write, path: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "554768754",
+        "%argc% - protected namespace - access denied.",
+        &[("argc", path)],
+    )
+}
+
+fn send_file_permission_denied(stream: &mut impl Write, path: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "554768753",
+        "[%argc% - no|No] permission for operation on file(s).",
+        &[("argc", path)],
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileWarning {
+    Hidden,
+    Denied,
+}
+
+fn send_file_warning(stream: &mut impl Write, warning: FileWarning, path: &str) -> std::io::Result<()> {
+    match warning {
+        FileWarning::Hidden => send_hidden_path(stream, path),
+        FileWarning::Denied => send_file_permission_denied(stream, path),
+    }
+}
+
+/// Operand-level hidden/permission warnings for `print`: a pattern whose
+/// matches are only hidden or read-denied gets one warning carrying the
+/// operand as typed, while a pattern with a readable match omits the others.
+fn print_operand_warnings(
+    st: &State,
+    user: &str,
+    patterns: &[String],
+    files: &HashMap<String, FileRecord>,
+) -> Vec<(FileWarning, String)> {
+    if is_super_user(st, user) {
+        return Vec::new();
+    }
+    patterns
+        .iter()
+        .filter_map(|pattern| {
+            let (path, _) = split_rev(pattern);
+            let (mut hidden, mut denied, mut readable) = (false, false, false);
+            for depot in files.keys() {
+                if !(depot_matches(path, depot) || bare_name_eq(path, depot) || path == depot) {
+                    continue;
+                }
+                if !has_list_access(st, user, depot) {
+                    hidden = true;
+                } else if !has_read_access(st, user, depot) {
+                    denied = true;
+                } else {
+                    readable = true;
+                }
+            }
+            if readable {
+                None
+            } else if denied {
+                Some((FileWarning::Denied, typed_listing_operand(pattern)))
+            } else if hidden {
+                Some((FileWarning::Hidden, typed_listing_operand(pattern)))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Whether `user` may see and unshelve a shelf.
@@ -38862,29 +43720,22 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
 /// Effective file type for a path matched by the server TypeMap.
 ///
 /// The reference server stores the table text verbatim, so `typemap -o` echoes
-/// a bare `text` unchanged. The applied type is canonicalised for display: a
-/// text-storage base gains the historical `+C` marker unless the row selects
-/// another storage form, and `+C` on a binary-storage base is dropped. The
-/// marker is a compatibility token only; every body is still a full CAS blob.
-/// `+D` is dropped by the same display rule and is refused when requested
-/// directly. An explicit `add -t` bypasses this helper. Observed against the
-/// reference server in EV-010 869-878; storage decision in EV-010 1277-1286.
+/// a bare `text` unchanged. The applied type expands historical aliases and
+/// reports the requested storage modifiers as written: text-storage bases keep
+/// `+C` and `+F` but drop the legacy `+D` display token, while binary-storage
+/// bases drop compression because it does not apply to them. A bare row does
+/// not gain a compression marker. An explicit `add -t` bypasses this helper.
+/// Observed against the 2026.2 reference server in EV-010 1852/1854.
 fn typemap_effective_type(kind: &str) -> String {
     const TEXT_STORAGE: &[&str] = &["text", "unicode", "utf8", "utf16", "symlink"];
     let (base, modifiers) = filetype_parts(kind);
     let text_storage = TEXT_STORAGE
         .iter()
         .any(|known| base.eq_ignore_ascii_case(known));
-    let storage = |wanted: &[char]| modifiers.chars().any(|ch| wanted.contains(&ch));
     let mut canonical = String::new();
     if text_storage {
         // +D is a display-only legacy token here; it is never stored on a
-        // file and never selects delta encoding. +F is the exact full-blob
-        // form. Each suppresses the inherited +C display marker.
-        let has_delta = storage(&['D']);
-        if !has_delta && !storage(&['C', 'F', 'X']) {
-            canonical.push('C');
-        }
+        // file and never selects delta encoding.
         canonical.extend(modifiers.chars().filter(|ch| *ch != 'D'));
     } else {
         // Compression is meaningless for the binary-storage bases; the
@@ -38896,6 +43747,26 @@ fn typemap_effective_type(kind: &str) -> String {
     } else {
         format!("{base}+{canonical}")
     }
+}
+
+/// The type a reconcile add reports for a client-detected filetype.
+///
+/// The client can name storage choices there (`ctext`, `text+Cx`); the
+/// reference reports the expanded base and modifiers without those storage
+/// markers because reconcile does not commit a storage decision.
+fn reconcile_effective_type(kind: &str) -> String {
+    let canonical = match validate_type(kind, true) {
+        Ok(canonical) => canonical,
+        Err(_) => return "text".to_string(),
+    };
+    let (base, modifiers) = filetype_parts(&canonical);
+    let mut out = base;
+    let modifiers: String = modifiers.chars().filter(|ch| !matches!(ch, 'C' | 'D')).collect();
+    if !modifiers.is_empty() {
+        out.push('+');
+        out.push_str(&modifiers);
+    }
+    out
 }
 
 /// Resolve a file type from a typemap table for a depot path.
@@ -39015,23 +43886,7 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn depot_matches_exact(pattern: &str, path: &str) -> bool {
-    let end = wildcard_scan_prefix(pattern).len();
-    if end == pattern.len() {
-        return pattern == path;
-    }
-    if !path.starts_with(&pattern[..end]) {
-        return false;
-    }
-    // `*` runs on into deeper folders here, so it means the same as `...`.
-    let wild = pattern[end..].replace("...", "*");
-    let mut parts: Vec<&str> = wild.split('*').collect();
-    let last = parts.pop().unwrap_or_default();
-    let mut rest = &path[end..];
-    for part in parts {
-        let Some(at) = rest.find(part) else { return false };
-        rest = &rest[at + part.len()..];
-    }
-    rest.ends_with(last)
+    depot_matches_strict_exact(pattern, path)
 }
 
 fn send_users(
@@ -39069,7 +43924,7 @@ fn send_users(
     }
     names.truncate(max);
     names.sort();
-    let (_, today) = utc_now();
+    let (_, today) = local_now();
     for name in names {
         let (email, full_name, access) = match specs.get(&name) {
             Some(u) => (
@@ -39130,7 +43985,7 @@ fn send_user_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &st
         return send_spec(stream, &data);
     }
     let email = email.unwrap_or_else(|| format!("{}@unknown", name));
-    let (full, _) = utc_now();
+    let (full, _) = local_now();
     let data = format!(
         "# A ForceCraft User Specification.\n\
          #\n\
@@ -39196,6 +44051,12 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &s
          \n\
          MaxMemory:\tunset\n\
          \n\
+         MaxCost:\tunset\n\
+         \n\
+         CostThreshold:\tunset\n\
+         \n\
+         MaxCommands:\tunset\n\
+         \n\
          Timeout:\t43200\n\
          \n\
          IdleTimeout:\tunset\n\
@@ -39215,18 +44076,228 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &s
     send_spec(stream, &data)
 }
 
-fn send_counters(stream: &mut impl Write, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
-    let mut counters: Vec<(String, String)> = {
-        state
-            .read()
-            .unwrap()
+/// Format one configured value the way `configure show` renders it. Dynamic
+/// server settings use colon syntax in the full listing; ordinary configured
+/// variables use `name=value`.
+fn configure_setting_line(key: &str, value: &str, full_listing: bool) -> String {
+    if key.starts_with("dm.") {
+        if full_listing {
+            format!("{}: {} (configure)", key, value)
+        } else {
+            format!("{}:{} (configure)", key, value)
+        }
+    } else {
+        format!("{}={} (configure)", key, value)
+    }
+}
+
+/// Value shown for one configured setting, including the built-in defaults
+/// the current server exposes.
+fn configure_setting_value(st: &State, key: &str) -> Option<String> {
+    match key {
+        "security" => Some(
+            st.config
+                .get("security")
+                .cloned()
+                .unwrap_or_else(|| "0".to_string()),
+        ),
+        "dataset.id" => Some(st.dataset_id.clone()),
+        "dm.user.noautocreate" => Some(
+            st.config
+                .get("dm.user.noautocreate")
+                .cloned()
+                .unwrap_or_else(|| "0".to_string()),
+        ),
+        _ => st.config.get(key).cloned(),
+    }
+}
+
+/// File aggregate inputs for the depot statistics counter.
+#[derive(Clone, Copy, Default)]
+struct DepotStatsNumbers {
+    revisions: u64,
+    files: u64,
+    bytes: u64,
+    deleted: u64,
+}
+
+fn depot_file_numbers(st: &State, root: &str) -> DepotStatsNumbers {
+    if !st.files_loaded {
+        if let Ok(stats) = metadata::depot_file_stats(root) {
+            return DepotStatsNumbers {
+                revisions: stats.revisions,
+                files: stats.files,
+                bytes: stats.bytes,
+                deleted: stats.deleted,
+            };
+        }
+    }
+    let mut numbers = DepotStatsNumbers::default();
+    for record in st.files.values() {
+        numbers.files += 1;
+        if deletes_file(&record.head_action) {
+            numbers.deleted += 1;
+        }
+        if record.revisions.is_empty() {
+            numbers.revisions += record.head_rev as u64;
+            if !deletes_file(&record.head_action) {
+                numbers.bytes += if record.content_size > 0 {
+                    record.content_size
+                } else {
+                    record.content.len() as u64
+                };
+            }
+        } else {
+            for revision in &record.revisions {
+                numbers.revisions += 1;
+                if !deletes_file(&revision.action) {
+                    numbers.bytes += if revision.content_size > 0 {
+                        revision.content_size
+                    } else {
+                        revision.content.len() as u64
+                    };
+                }
+            }
+        }
+    }
+    numbers
+}
+
+/// The server's current depot statistics body, without the counter signature.
+fn depot_stats_head(st: &State, root: &str) -> String {
+    let numbers = depot_file_numbers(st, root);
+    let total_changes = st.changes.len() as u64;
+    let submitted = st
+        .changes
+        .values()
+        .filter(|change| change.status.is_empty() || change.status == "submitted")
+        .count() as u64;
+    let mut times: Vec<(u32, i64)> = st
+        .changes
+        .iter()
+        .map(|(number, change)| (*number, change.time))
+        .collect();
+    times.sort();
+    let (first_number, first_time) = times.first().copied().unwrap_or((0, 0));
+    let (last_number, last_time) = times.last().copied().unwrap_or((0, 0));
+    let users = st.users.len() as u64;
+    format!(
+        "revs({}R/{}F/{}B/{}D/0C/0U); \
+         changes({total_changes}T/{submitted}C/{last_number}:{last_time}L/\
+         {last_number}:{last_time}LC/{first_number}:{first_time}F/0:0FC); \
+         users({users}); lastCalculated({})",
+        numbers.revisions,
+        numbers.files,
+        numbers.bytes,
+        numbers.deleted,
+        unix_now()
+    )
+}
+
+/// The server's current depot statistics counter value.
+fn depot_stats_value(st: &State, root: &str) -> String {
+    let head = depot_stats_head(st, root);
+    let digest = sha256_hex(head.as_bytes());
+    format!("{head};#{digest}")
+}
+
+fn counter_value(st: &State, root: &str, name: &str) -> Option<String> {
+    match name {
+        "security" => Some(configured_security(st).to_string()),
+        "depotStats" => Some(depot_stats_value(st, root)),
+        _ => st.counters.get(name).cloned(),
+    }
+}
+
+fn counter_filter_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ni;
+        } else if let Some(star_index) = star {
+            pi = star_index + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn counter_listing_args(msg: &Message) -> (Option<String>, Option<usize>) {
+    let args = msg.args();
+    let mut filter = None;
+    let mut limit = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = String::from_utf8_lossy(&args[index]).into_owned();
+        if arg == "-e" {
+            index += 1;
+            if let Some(value) = args.get(index) {
+                filter = Some(String::from_utf8_lossy(value).into_owned());
+            }
+        } else if let Some(value) = arg.strip_prefix("-e") {
+            if !value.is_empty() {
+                filter = Some(value.to_string());
+            }
+        } else if arg == "-m" {
+            index += 1;
+            if let Some(value) = args.get(index) {
+                limit = String::from_utf8_lossy(value).parse::<usize>().ok();
+            }
+        } else if let Some(value) = arg.strip_prefix("-m") {
+            if !value.is_empty() {
+                limit = value.parse::<usize>().ok();
+            }
+        }
+        index += 1;
+    }
+    (filter, limit)
+}
+
+fn send_counters(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let counters: BTreeMap<String, String> = {
+        let st = state.read_ok();
+        let mut counters: BTreeMap<String, String> = st
             .counters
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+            .collect();
+        counters.insert("security".to_string(), configured_security(&st).to_string());
+        counters.insert("depotStats".to_string(), depot_stats_value(&st, root));
+        counters
     };
-    counters.sort();
-    for (name, value) in counters {
+    let (filter, mut limit) = counter_listing_args(msg);
+    for (name, value) in counters.into_iter() {
+        if let Some(pattern) = filter.as_deref() {
+            if !counter_filter_matches(pattern, &name) {
+                continue;
+            }
+        }
+        if limit.is_some_and(|max| max == 0) {
+            break;
+        }
+        if let Some(max) = limit.as_mut() {
+            *max -= 1;
+        }
         send_message_line(
             stream,
             "301996240",
@@ -39240,6 +44311,7 @@ fn send_counters(stream: &mut impl Write, state: &Arc<RwLock<State>>) -> std::io
 fn send_counter(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     user: &str,
     name: &str,
     value: Option<&str>,
@@ -39284,7 +44356,7 @@ fn send_counter(
         if let Some(v) = value {
             st.counters.insert(name.to_string(), v.to_string());
         }
-        st.counters.get(name).cloned().unwrap_or_else(|| "0".to_string())
+        counter_value(&st, root, name).unwrap_or_else(|| "0".to_string())
     };
     send_message_line(stream, "285219942", "%counterValue%", &[("+counter", name), ("counterValue", &val)])?;
     send_release(stream)
@@ -39313,6 +44385,35 @@ fn send_sizes_file(
     )
 }
 
+fn send_sizes_summary(
+    stream: &mut impl Write,
+    path: &str,
+    count: usize,
+    total: u64,
+) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "335550910",
+        "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
+        &[
+            ("path", path),
+            ("fileCount", &count.to_string()),
+            ("fileSize", &total.to_string()),
+            ("blockCount", ""),
+        ],
+    )
+}
+
+fn send_sizes_missing(stream: &mut impl Write, path: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "554768759",
+        "[%argc% - no|No] such file(s).",
+        &[("argc", path)],
+    )
+}
+
+#[cfg(test)]
 fn send_sizes(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -39321,114 +44422,245 @@ fn send_sizes(
     user: &str,
     use_store: bool,
 ) -> std::io::Result<()> {
+    send_sizes_at(stream, state, root, msg, user, use_store, "", "")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_sizes_fold<W: Write>(
+    stream: &mut W,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    client: &str,
+    cwd: &str,
+    typed: &str,
+    summary: bool,
+    all_revs: bool,
+) -> std::io::Result<()> {
+    let parsed = pick::Pick::parse(&state.read_ok(), client, cwd, typed);
+    let pick = match parsed {
+        Ok(pick) => pick,
+        Err(refusal) => return pick::refuse(stream, &refusal),
+    };
+    ensure_snapshot_files(state, root);
+    pick.load(state, root, all_revs);
+    let mut rows: Vec<(String, u32, u64)> = Vec::new();
+    let mut total = 0u64;
+    let mut hidden_match = false;
+    let matched_any;
+    {
+        let st = state.read_ok();
+        let files = pick.files(&st);
+        matched_any = !files.is_empty();
+        for (depot, rec) in files {
+            if !has_list_access(&st, user, depot) {
+                hidden_match = true;
+                continue;
+            }
+            for (rev, _, _) in pick.revisions(&st, depot, rec, all_revs) {
+                let stored = rec.revisions.iter().find(|known| known.rev == rev);
+                let (content, size, digest) = match stored {
+                    Some(known) => (
+                        known.content.as_slice(),
+                        known.content_size,
+                        known.content_digest.as_str(),
+                    ),
+                    None if rev == rec.head_rev => (
+                        rec.content.as_slice(),
+                        rec.content_size,
+                        rec.content_digest.as_str(),
+                    ),
+                    None => continue,
+                };
+                let bytes = stored_size_digest(content, size, digest).0;
+                total += bytes;
+                rows.push((depot.to_string(), rev, bytes));
+            }
+        }
+    }
+    if summary {
+        return send_sizes_summary(stream, typed, rows.len(), total);
+    }
+    if rows.is_empty() {
+        if hidden_match {
+            return send_hidden_path(stream, typed);
+        }
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, matched_any)
+        };
+        return pick::refuse(stream, &refusal);
+    }
+    for (depot, rev, bytes) in rows {
+        let rev = format!("#{rev}");
+        let size = bytes.to_string();
+        send_message_line(
+            stream,
+            "335550918",
+            "%depotFile%%depotRev% %fileSize% bytes [%blockCount% blocks]",
+            &[
+                ("depotFile", &depot),
+                ("depotRev", &rev),
+                ("fileSize", &size),
+                ("blockCount", ""),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_sizes_at(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    msg: &Message,
+    user: &str,
+    use_store: bool,
+    cwd: &str,
+    client: &str,
+) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
         .iter()
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let summary = args.iter().any(|a| a == "-s");
-    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let matcher = |depot: &str| {
-        patterns.is_empty()
-            || patterns
-                .iter()
-                .any(|p| depot_matches(p, depot) || bare_name_eq(p, depot))
-    };
-    if use_store {
-        let streamed = if summary {
+    let all_revs = args.iter().any(|a| a == "-a");
+    let mut patterns: Vec<String> = Vec::new();
+    let mut at = 0usize;
+    while at < args.len() {
+        let arg = &args[at];
+        if arg == "-b" || arg == "-m" {
+            at += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            patterns.push(arg.clone());
+        }
+        at += 1;
+    }
+    if patterns.is_empty() {
+        let mut usage = Message::new();
+        usage
+            .put("code0", "805372935")
+            .put("fmt0", "Missing/wrong number of arguments.")
+            .put("code1", "805379413")
+            .put(
+                "fmt1",
+                "Usage: %'sizes [ -a ] [ -s | -z ] [ -b blocksize ] [ -h | -H ] [ -m max ] [ [--ignore-changeview] -S | -U | -A ] files...'%",
+            )
+            .put("func", "client-Message");
+        send(stream, &usage)?;
+        return send_release(stream);
+    }
+    for typed in patterns {
+        if let Some(refusal) = pick::wildcard_juxtaposition(&typed) {
+            pick::refuse(stream, &refusal)?;
+            continue;
+        }
+        if all_revs || revision::find_mark(&typed).is_some() {
+            send_sizes_fold(stream, state, root, user, client, cwd, &typed, summary, all_revs)?;
+            continue;
+        }
+        let pattern = if cwd.is_empty() {
+            typed.clone()
+        } else {
+            depot_for(cwd, &typed)
+        };
+        let matcher = |depot: &str| {
+            pattern.is_empty() || depot_matches(&pattern, depot) || bare_name_eq(&pattern, depot)
+        };
+        let mut streamed = false;
+        if use_store {
             let mut count = 0usize;
             let mut total = 0u64;
+            let mut matched_any = false;
+            let mut hidden_match = false;
             let result = for_each_store_record(
                 root,
-                &patterns,
+                std::slice::from_ref(&pattern),
                 false,
                 &matcher,
                 |depot, rec| {
-                    if !has_list_access(&state.read_ok(), user, &depot) {
+                    if !matcher(&depot) {
                         return Ok(());
                     }
-                    count += 1;
-                    total +=
-                        stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).0;
+                    matched_any = true;
+                    if !has_list_access(&state.read_ok(), user, &depot) {
+                        hidden_match = true;
+                        return Ok(());
+                    }
+                    if summary {
+                        count += 1;
+                        total +=
+                            stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).0;
+                    } else {
+                        count += 1;
+                        send_sizes_file(stream, &depot, &rec)?;
+                    }
                     Ok(())
                 },
             );
-            match result {
-                Some(result) => {
-                    result?;
-                    let path = patterns.first().cloned().unwrap_or_default();
-                    send_message_line(
-                        stream,
-                        "335550910",
-                        "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
-                        &[
-                            ("path", &path),
-                            ("fileCount", &count.to_string()),
-                            ("fileSize", &total.to_string()),
-                            ("blockCount", ""),
-                        ],
-                    )?;
-                    true
+            if let Some(result) = result {
+                result?;
+                streamed = true;
+                if summary {
+                    send_sizes_summary(stream, &typed, count, total)?;
+                } else if count == 0 {
+                    if hidden_match {
+                        send_hidden_path(stream, &typed)?;
+                    } else if !matched_any {
+                        send_sizes_missing(stream, &typed)?;
+                    }
                 }
-                None => false,
+            }
+        }
+        if streamed {
+            continue;
+        }
+        ensure_snapshot_files(state, root);
+        let (mut list, matched_any, hidden_match): (Vec<(String, FileRecord)>, bool, bool) = {
+            let st = state.read_ok();
+            let matched: Vec<(String, FileRecord)> = st
+                .files
+                .iter()
+                .filter(|(depot, _)| matcher(depot))
+                .map(|(depot, record)| (depot.clone(), record.without_content()))
+                .collect();
+            let matched_any = !matched.is_empty();
+            let mut hidden_match = false;
+            let list = matched
+                .into_iter()
+                .filter(|(depot, _)| {
+                    if has_list_access(&st, user, depot) {
+                        true
+                    } else {
+                        hidden_match = true;
+                        false
+                    }
+                })
+                .collect();
+            (list, matched_any, hidden_match)
+        };
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        if summary {
+            let count = list.len();
+            let total: u64 = list
+                .iter()
+                .map(|(_, r)| stored_size_digest(&r.content, r.content_size, &r.content_digest).0)
+                .sum();
+            send_sizes_summary(stream, &typed, count, total)?;
+        } else if list.is_empty() {
+            if hidden_match {
+                send_hidden_path(stream, &typed)?;
+            } else if !matched_any {
+                send_sizes_missing(stream, &typed)?;
             }
         } else {
-            let result = for_each_store_record(
-                root,
-                &patterns,
-                false,
-                &matcher,
-                |depot, rec| {
-                    if !has_list_access(&state.read_ok(), user, &depot) {
-                        return Ok(());
-                    }
-                    send_sizes_file(stream, &depot, &rec)
-                },
-            );
-            match result {
-                Some(result) => {
-                    result?;
-                    true
-                }
-                None => false,
+            for (depot, rec) in list {
+                send_sizes_file(stream, &depot, &rec)?;
             }
-        };
-        if streamed {
-            return send_release(stream);
-        }
-    }
-    ensure_snapshot_files(state, root);
-    let mut list: Vec<(String, FileRecord)> = {
-        let st = state.read_ok();
-        st.files
-            .iter()
-            .filter(|(depot, _)| matcher(depot))
-            .filter(|(depot, _)| has_list_access(&st, user, depot))
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
-            .collect()
-    };
-    list.sort_by(|a, b| a.0.cmp(&b.0));
-    if summary {
-        let count = list.len().to_string();
-        let total: u64 = list
-            .iter()
-            .map(|(_, r)| stored_size_digest(&r.content, r.content_size, &r.content_digest).0)
-            .sum();
-        let path = patterns.first().cloned().unwrap_or_default();
-        send_message_line(
-            stream,
-            "335550910",
-            "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
-            &[
-                ("path", &path),
-                ("fileCount", &count),
-                ("fileSize", &total.to_string()),
-                ("blockCount", ""),
-            ],
-        )?;
-    } else {
-        for (depot, rec) in list {
-            send_sizes_file(stream, &depot, &rec)?;
         }
     }
     send_release(stream)
@@ -39463,60 +44695,6 @@ fn send_prompt(
     let mut fl = Message::new();
     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
     send(stream, &fl)
-}
-
-/// Date-only form of a unix timestamp: `YYYY/MM/DD`.
-fn fmt_date(secs: i64) -> String {
-    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
-    format!("{y:04}/{mo:02}/{d:02}")
-}
-
-/// Full form of a unix timestamp: `YYYY/MM/DD HH:MM:SS`.
-fn fmt_date_time(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, mo, d) = civil_from_days(days);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}")
-}
-
-/// The time a form has as `2026/12/31 12:00:00`; 0 when it is something else.
-fn spec_time(text: &str) -> i64 {
-    let parts: Vec<i64> = text.split(['/', ' ', ':']).map_while(|part| part.parse().ok()).collect();
-    let [year, month @ 1..=12, day @ 1..=31, ref clock @ ..] = parts[..] else { return 0 };
-    let days = forcecraft::tls_revocation::days_from_civil(year, month as u32, day as u32);
-    let at = |place: usize| clock.get(place).copied().unwrap_or(0);
-    days * 86_400 + at(0) * 3600 + at(1) * 60 + at(2)
-}
-
-/// Current UTC wall-clock time as `(full, date-only)`.
-fn utc_now() -> (String, String) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let (y, mo, d) = civil_from_days(days);
-    (
-        format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}"),
-        format!("{y:04}/{mo:02}/{d:02}"),
-    )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian (year, month, day).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097); // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -40344,6 +45522,188 @@ mod lock_enforcement_tests {
         assert_eq!(removed.len(), 1);
         assert!(!st.opened.contains_key(&open_key("orphan-ws", "/old/orphan.bin")));
     }
+
+    #[test]
+    fn lock_checks_visibility_open_membership_and_write_right_in_order() {
+        let fixture = fixture("lock-protection-order", |state, ws1, _| {
+            state.protects = "super user root * //...\n\
+write user alice * //...\n\
+=write user alice * -//depot/noopen.txt\n\
+=write user alice * -//depot/blocked.txt\n\
+list user alice * -//depot/hidden/...\n"
+                .to_string();
+            state.files.insert("//depot/noopen.txt".into(), file_record("text", "one"));
+            state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+            std::fs::create_dir_all(format!("{ws1}/hidden")).unwrap();
+            std::fs::write(format!("{ws1}/hidden/h.txt"), "one").unwrap();
+            state.have.insert(have_key("ws1", "//depot/hidden/h.txt"), format!("{ws1}/hidden/h.txt"));
+            state.have_rev.insert(have_key("ws1", "//depot/hidden/h.txt"), 1);
+            state
+                .opened
+                .open(opened_record("//depot/noopen.txt", "ws1", &format!("{ws1}/noopen.txt"), false, "text"));
+            state.opened.open(opened_record(
+                "//depot/hidden/h.txt",
+                "ws1",
+                &format!("{ws1}/hidden/h.txt"),
+                false,
+                "text",
+            ));
+        });
+        let lock = |args: &[&str]| {
+            let mut request = message("user-lock", "alice", "ws1", &fixture.ws1);
+            for arg in args {
+                request.put("", *arg);
+            }
+            run(&fixture.root_s, &fixture.state, &[request])
+        };
+
+        let frames = lock(&["//depot/noopen.txt"]);
+        assert!(saw(&frames, "//depot/noopen.txt - no permission to lock file"), "{frames:?}");
+        assert!(!saw(&frames, "You don't have permission for this operation."));
+        let frames = lock(&["//depot/blocked.txt"]);
+        assert!(saw(&frames, "//depot/blocked.txt") && saw(&frames, "not opened on this client"), "{}", frame_text(&frames));
+        assert!(!saw(&frames, "You don't have permission for this operation."));
+        let frames = lock(&["//depot/missing/x.txt"]);
+        assert!(saw(&frames, "//depot/missing/x.txt") && saw(&frames, "not opened on this client"), "{}", frame_text(&frames));
+        assert!(!saw(&frames, "You don't have permission for this operation."));
+        let frames = lock(&["//depot/hidden/..."]);
+        assert!(saw(&frames, "//depot/hidden/... - protected namespace - access denied."));
+        let frames = lock(&["//depot/hidden/h.txt"]);
+        assert!(saw(&frames, "//depot/hidden/h.txt - protected namespace - access denied."));
+        for (func, arg) in [
+            ("user-lock", "hidden/h.txt"),
+            ("user-lock", "hidden/..."),
+            ("user-unlock", "hidden/h.txt"),
+            ("user-unlock", "hidden/..."),
+        ] {
+            let mut request = message(func, "alice", "ws1", &fixture.ws1);
+            request.put("", arg);
+            let frames = run(&fixture.root_s, &fixture.state, &[request]);
+            let text = frame_text(&frames);
+            assert!(text.contains(arg) && text.contains("not opened on this client"), "{func} {arg}: {text}");
+            assert!(!text.contains("protected namespace"), "{func} {arg}: {text}");
+            assert!(!text.contains("no permission to lock file"), "{func} {arg}: {text}");
+            assert!(!text.contains("already unlocked"), "{func} {arg}: {text}");
+        }
+        let st = fixture.state.read_ok();
+        assert!(!st.opened.values().any(|entry| entry.locked));
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.depot_file == "//depot/hidden/h.txt" && !entry.locked));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn relative_operand_warnings_keep_the_typed_path() {
+        let fixture = fixture("relative-typed-warnings", |state, ws1, _| {
+            state.protects = "super user root * //...\n\
+write user alice * //...\n\
+list user alice * -//depot/hidden/...\n\
+=open user alice * -//depot/noopen/...\n"
+                .to_string();
+            for depot in ["//depot/hidden/h.txt", "//depot/noopen/no.txt"] {
+                state.files.insert(depot.into(), file_record("text", "one"));
+                let relative = depot.strip_prefix("//depot/").unwrap();
+                let local = format!("{ws1}/{relative}");
+                let parent = std::path::Path::new(&local).parent().unwrap();
+                std::fs::create_dir_all(parent).unwrap();
+                std::fs::write(&local, "one").unwrap();
+                state.have.insert(have_key("ws1", depot), local.clone());
+                state.have_rev.insert(have_key("ws1", depot), 1);
+            }
+        });
+        for foreign in [false, true] {
+            for (func, arg, needle) in [
+                ("user-files", "hidden/h.txt", "hidden/h.txt - protected namespace - access denied."),
+                ("user-print", "hidden/h.txt", "hidden/h.txt - protected namespace - access denied."),
+                ("user-edit", "noopen/no.txt", "noopen/no.txt"),
+                ("user-delete", "noopen/no.txt", "noopen/no.txt"),
+            ] {
+                let mut request = message(func, "alice", "ws1", &fixture.ws1);
+                if func == "user-edit" || func == "user-delete" {
+                    request.put("", "-n");
+                }
+                if foreign {
+                    request.put("prog", "p4");
+                }
+                request.put("", arg);
+                let frames = run(&fixture.root_s, &fixture.state, &[request]);
+                let text = frame_text(&frames);
+                assert!(text.contains(needle), "{func} {arg} foreign={foreign}: {text}");
+                assert!(!text.contains(&format!("//depot/{arg}")), "{func} {arg} foreign={foreign}: {text}");
+                if func == "user-edit" || func == "user-delete" {
+                    assert!(text.contains("permission for operation on file(s)"), "{text}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn add_wildcard_visible_open_denied_and_missing_operands() {
+        let fixture = fixture("add-open-denied-missing", |state, _, _| {
+            state.protects = "super user root * //...\n\
+read user alice * //...\n\
+open user alice * //depot/openonly/...\n\
+list user alice * -//depot/hidden/...\n"
+                .to_string();
+            state.files.insert("//depot/noopen/no.txt".into(), file_record("text", "one"));
+            state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+        });
+        for (arg, operand_shown, want) in [
+            ("//depot/noopen/...", false, "//depot/noopen/no.txt - can't add existing file"),
+            ("//depot/noopen/no.txt", true, "permission for operation on file(s)"),
+            ("//depot/missing/...", true, "permission for operation on file(s)"),
+            ("//depot/missing/x.txt", true, "permission for operation on file(s)"),
+            ("//depot/hidden/...", true, "//depot/hidden/... - protected namespace - access denied."),
+            ("//depot/hidden/h.txt", true, "//depot/hidden/h.txt - protected namespace - access denied."),
+        ] {
+            let mut request = message("user-add", "alice", "ws1", &fixture.ws1);
+            request.put("", "-n").put("", arg);
+            let frames = run(&fixture.root_s, &fixture.state, &[request]);
+            let text = frame_text(&frames);
+            if operand_shown {
+                assert!(text.contains(arg), "{arg}: {text}");
+            }
+            assert!(text.contains(want), "{arg}: {text}");
+            assert!(!text.contains("no such file(s)"), "{arg}: {text}");
+        }
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn wildcard_hidden_operands_keep_the_typed_warning_in_edit_delete_add() {
+        let fixture = fixture("hidden-edit-delete-add", |state, ws1, _| {
+            state.protects = "super user root * //...\n\
+write user alice * //...\n\
+list user alice * -//depot/hidden/...\n"
+                .to_string();
+            state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+            std::fs::create_dir_all(format!("{ws1}/hidden")).unwrap();
+            std::fs::write(format!("{ws1}/hidden/h.txt"), "one").unwrap();
+            state.have.insert(have_key("ws1", "//depot/hidden/h.txt"), format!("{ws1}/hidden/h.txt"));
+            state.have_rev.insert(have_key("ws1", "//depot/hidden/h.txt"), 1);
+        });
+        for (func, arg, want) in [
+            ("user-edit", "//depot/hidden/...", "//depot/hidden/... - protected namespace - access denied."),
+            ("user-delete", "//depot/hidden/...", "//depot/hidden/... - protected namespace - access denied."),
+            ("user-add", "//depot/hidden/...", "//depot/hidden/... - protected namespace - access denied."),
+            ("user-edit", "hidden/h.txt", "hidden/h.txt"),
+            ("user-delete", "hidden/h.txt", "hidden/h.txt"),
+            ("user-add", "hidden/new.txt", "hidden/new.txt - protected namespace - access denied."),
+        ] {
+            let mut request = message(func, "alice", "ws1", &fixture.ws1);
+            request.put("", "-n").put("", arg);
+            let frames = run(&fixture.root_s, &fixture.state, &[request]);
+            let text = frame_text(&frames);
+            assert!(text.contains(want), "{func} {arg}: {text}");
+            if arg == "hidden/h.txt" && func != "user-add" {
+                assert!(text.contains("permission for operation on file(s)"), "{text}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
 }
 
 #[cfg(test)]
@@ -40492,6 +45852,68 @@ mod stream_creation_tests {
                 .map(|text| text.contains(needle))
                 .unwrap_or(false)
         })
+    }
+
+    fn rendered_messages(frames: &[Message]) -> String {
+        fn group_has_empty(group: &str, message: &Message) -> bool {
+            group
+                .split('%')
+                .enumerate()
+                .any(|(at, part)| at % 2 == 1 && message.get_str(part).is_none_or(str::is_empty))
+        }
+        fn expand(fmt: &str, message: &Message) -> String {
+            let chars: Vec<char> = fmt.chars().collect();
+            let mut out = String::new();
+            let mut at = 0;
+            while at < chars.len() {
+                if chars[at] == '[' {
+                    let mut depth = 1;
+                    let mut end = at + 1;
+                    while end < chars.len() && depth > 0 {
+                        match chars[end] {
+                            '[' => depth += 1,
+                            ']' => depth -= 1,
+                            _ => {}
+                        }
+                        end += 1;
+                    }
+                    if depth == 0 {
+                        let inner: String = chars[at + 1..end - 1].iter().collect();
+                        if !group_has_empty(&inner, message) {
+                            out.push_str(&expand(&inner, message));
+                        }
+                        at = end;
+                        continue;
+                    }
+                }
+                if chars[at] == '%' {
+                    if let Some(rel) = chars[at + 1..].iter().position(|ch| *ch == '%') {
+                        let key: String = chars[at + 1..at + 1 + rel].iter().collect();
+                        if let Some(value) = message.get_str(&key) {
+                            out.push_str(value);
+                        } else {
+                            out.push('%');
+                            out.push_str(&key);
+                            out.push('%');
+                        }
+                        at = at + rel + 2;
+                        continue;
+                    }
+                }
+                out.push(chars[at]);
+                at += 1;
+            }
+            out
+        }
+        let mut out = Vec::new();
+        for message in frames {
+            if let Some(fmt) = message.get_str("fmt0") {
+                out.push(expand(fmt, message));
+            } else if let Some(data) = message.get_str("data") {
+                out.push(data.to_string());
+            }
+        }
+        out.join("\n")
     }
 
     fn saved(frames: &[Message], name: &str) -> bool {
@@ -40690,6 +46112,310 @@ mod stream_creation_tests {
         assert_eq!(row.get_str("options"), Some(""));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_filter_fields_and_u_option_match_reference() {
+        let root = scratch("streams-filter-fields");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+
+        let rows = |args: &[&str]| -> Vec<Message> {
+            let frames = run(&root, &state, &[with_args("user-streams", args)]);
+            frames
+                .into_iter()
+                .filter(|frame| {
+                    frame.func() == Some("client-FstatInfo")
+                        || (frame.func() == Some("client-Message")
+                            && frame
+                                .get_str("fmt0")
+                                .map(|fmt| fmt.starts_with("Stream "))
+                                .unwrap_or(false))
+                })
+                .collect()
+        };
+        assert_eq!(rows(&["-F", "Owner=alice"]).len(), 2);
+        assert_eq!(rows(&["-F", "Owner=ali*"]).len(), 2);
+        assert_eq!(rows(&["-F", "Owner=nobody"]).len(), 0);
+        assert_eq!(rows(&["-F", "Type=development"]).len(), 1);
+        assert_eq!(rows(&["-F", "Name=main"]).len(), 1);
+        assert_eq!(rows(&["-F", "Owner=alice Type=development"]).len(), 1);
+        assert_eq!(rows(&["-F", "Owner=alice|Name=nobody"]).len(), 2);
+        assert_eq!(rows(&["-F", "Owner=alice", "-F", "Type=mainline"]).len(), 2);
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-F", "=nobody"])],
+        );
+        assert_eq!(frames.iter().filter(|frame| frame.get_str("code0") == Some("822153257")).count(), 1);
+        assert!(has_field(&frames, "line", "=nobody"), "{frames:#?}");
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-u", "alice"])],
+        );
+        assert_eq!(frames.iter().filter(|frame| frame.get_str("code0") == Some("822150148")).count(), 1);
+        assert!(has_field(&frames, "option", "u"), "{frames:#?}");
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-F"])],
+        );
+        assert_eq!(frames.iter().filter(|frame| frame.get_str("code0") == Some("822150149")).count(), 1);
+        assert!(has_field(&frames, "option", "F"), "{frames:#?}");
+
+        let fields = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-T", "Type Name Stream desc Options baseParent firmerThanParent changeFlowsToParent changeFlowsFromParent"])],
+        );
+        let records: Vec<&Message> = fields
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(records.len(), 2, "{fields:#?}");
+        let keys: Vec<String> = records[0]
+            .fields
+            .iter()
+            .map(|(key, _)| String::from_utf8_lossy(key).into_owned())
+            .filter(|key| key != "func")
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "Stream", "Name", "Type", "desc", "Options", "firmerThanParent",
+                "changeFlowsToParent", "changeFlowsFromParent", "baseParent"
+            ],
+            "{fields:#?}"
+        );
+        let main = records.iter().find(|r| r.get_str("Stream") == Some("//proj/main")).unwrap();
+        assert_eq!(main.get_str("firmerThanParent"), Some("n/a"));
+        assert_eq!(main.get_str("changeFlowsToParent"), Some("false"));
+        assert_eq!(main.get_str("baseParent"), Some("none"));
+        let dev = records.iter().find(|r| r.get_str("Stream") == Some("//proj/dev")).unwrap();
+        assert_eq!(dev.get_str("firmerThanParent"), Some("false"));
+        assert_eq!(dev.get_str("changeFlowsToParent"), Some("true"));
+        assert_eq!(dev.get_str("changeFlowsFromParent"), Some("true"));
+        assert_eq!(dev.get_str("baseParent"), Some("//proj/main"));
+        assert!(dev.get_str("desc").is_some_and(|desc| desc.ends_with('\n')));
+
+        let no_fields = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-T", "bogus"])],
+        );
+        let empty: Vec<&Message> = no_fields
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(empty.len(), 2, "{no_fields:#?}");
+        assert!(empty.iter().all(|frame| frame.fields.len() == 1), "{no_fields:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_filter_negation_and_depth_match_reference() {
+        let root = scratch("streams-filter-negation");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let rows = |args: &[&str]| -> usize {
+            run(&root, &state, &[with_args("user-streams", args)])
+                .into_iter()
+                .filter(|frame| {
+                    frame.func() == Some("client-Message")
+                        && frame
+                            .get_str("fmt0")
+                            .map(|fmt| fmt.starts_with("Stream "))
+                            .unwrap_or(false)
+                })
+                .count()
+        };
+        for false_only in [
+            "!Type=mainline",
+            "!(Type=mainline)",
+            "!Name=dev",
+            "!Owner",
+            "!Type=development",
+            "!Owner=probe",
+            "!(Name=dev) | Type=mainline",
+            "Type=development | !(Type=mainline)",
+            "Type=mainline | !(Name=dev)",
+        ] {
+            assert_eq!(rows(&["-F", false_only]), 0, "{false_only}");
+        }
+        assert_eq!(rows(&["-F", "!Name=dev | Type=mainline"]), 1);
+        assert_eq!(rows(&["-F", "Type=mainline | !Type=mainline"]), 1);
+        assert_eq!(rows(&["-F", "Type=development | !Name=nobody"]), 1);
+        assert_eq!(rows(&["-F", "(Type=development) | Name=main"]), 2);
+        for nested in [
+            format!("{}{}", "(".repeat(500), ")".repeat(500)),
+            format!("{}Name=dev", "!".repeat(500)),
+        ] {
+            let frames = run(
+                &root,
+                &state,
+                &[with_args("user-streams", &["-F", &nested])],
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("code0") == Some("822153257")),
+                "{frames:#?}"
+            );
+            assert!(!frames.iter().any(|frame| frame.get_str("stream").is_some()));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_option_errors_update_and_access_match_reference() {
+        let root = scratch("streams-options-access");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let usage = streams_usage();
+        for (args, option) in [
+            (&["-m", "x"][..], "m"),
+            (&["-m", "-1"][..], "m"),
+        ] {
+            let frames = run(&root, &state, &[with_args("user-streams", args)]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("822150177")
+                        && frame.get_str("fmt0")
+                            == Some("Option: -%option% needs a non-negative integer argument.")
+                        && frame.get_str("option") == Some(option)
+                        && frame.get_str("fmt1") == Some(usage)
+                }),
+                "{args:?}: {frames:#?}"
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["--viewmatch"])],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("822150149")
+                    && frame.get_str("fmt0") == Some("Option: -%option% needs argument.")
+                    && frame.get_str("option") == Some("-viewmatch")
+                    && frame.get_str("fmt1") == Some(usage)
+            }),
+            "{frames:#?}"
+        );
+
+        // A stream's creation time stays in Access when Update changes.
+        {
+            let mut st = state.write_ok();
+            let record = st.streams.get_mut(&"//proj/dev".to_string()).unwrap();
+            record.time = 100;
+            record.access = 100;
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let record = state.read_ok().streams["//proj/dev"].clone();
+        assert_eq!(record.access, 100);
+        assert_ne!(record.time, 100);
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-T", "Stream Update Access", "//proj/dev"])],
+        );
+        let row = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        let update = record.time.to_string();
+        assert_eq!(row.get_str("Update"), Some(update.as_str()));
+        assert_eq!(row.get_str("Access"), Some("100"));
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-o", "//proj/dev"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains(&format!("Update:\t{}", fmt_date_time(record.time))), "{spec}");
+        assert!(spec.contains(&format!("Access:\t{}", fmt_date_time(100))), "{spec}");
+
+        // A server with no streams at all reports the miss; a filter that
+        // matches none of the existing streams stays quiet.
+        let empty_root = scratch("streams-none");
+        let empty = admin_state();
+        for args in [&["-U"][..], &["-F", "Owner=nobody"]] {
+            let frames = run(&empty_root, &empty, &[with_args("user-streams", args)]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("554768892")
+                        && frame.get_str("argc") == Some("")
+                }),
+                "{args:?}: {frames:#?}"
+            );
+        }
+        let frames = run(&root, &state, &[with_args("user-streams", &["-U"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768892")
+                    && frame.get_str("argc") == Some("")
+            }),
+            "{frames:#?}"
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-F", "Owner=nobody"])],
+        );
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("554768892")));
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-F", "Owner=nobody", "//proj/none"])],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768892")
+                    && frame.get_str("argc") == Some("//proj/none")
+            }),
+            "{frames:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty_root);
     }
 
     #[test]
@@ -41645,8 +47371,8 @@ mod stream_creation_tests {
                 .find(|opened| opened.depot_file == depot)
                 .map(|opened| opened.file_type.clone())
         };
-        assert_eq!(kind("//depot/a.txt").as_deref(), Some("text+C"));
-        assert_eq!(kind("//depot/b.sw").as_deref(), Some("text+CSw"));
+        assert_eq!(kind("//depot/a.txt").as_deref(), Some("text"));
+        assert_eq!(kind("//depot/b.sw").as_deref(), Some("text+Sw"));
         assert_eq!(kind("//depot/z.BBB").as_deref(), Some("binary+l"));
         // A mismatched-case extension is not matched and takes the default.
         assert_eq!(kind("//depot/w.bbb").as_deref(), Some("text"));
@@ -41671,6 +47397,1173 @@ mod stream_creation_tests {
             ),
         );
         (root, state, workspace_s)
+    }
+
+    #[test]
+    fn special_depot_names_escape_decode_and_keep_legacy_paths() {
+        let (root, state, ws) = ft_workspace(
+            "special-names",
+            &[("a@b.txt", b"at\n"), ("new@x.txt", b"new\n")],
+        );
+        let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["a@b.txt"])]);
+        let (depot, local) = {
+            let st = state.read_ok();
+            let opened = st.opened.values().next().expect("opened add");
+            (opened.depot_file.clone(), opened.local_file.clone())
+        };
+        assert_eq!(depot, "//depot/a%40b.txt", "{frames:#?}");
+        assert_eq!(local, format!("{ws}/a@b.txt"));
+
+        let mut foreign = cwd_args("user-add", &ws, &["new@x.txt"]);
+        foreign.put("prog", "p4");
+        let frames = run(&root, &state, &[foreign]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805378130")
+                    && frame.get_str("fmt1") == Some("The file named '%filename%' contains wildcards [@#%*].")
+                    && frame.get_str("filename") == Some("new@x.txt")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!state
+            .read_ok()
+            .opened
+            .values()
+            .any(|open| open.depot_file == "//depot/new%40x.txt"));
+
+        let mut forced = cwd_args("user-add", &ws, &["-f", "new@x.txt"]);
+        forced.put("prog", "p4");
+        let frames = run(&root, &state, &[forced]);
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("depotFile") == Some("//depot/new%40x.txt")),
+            "{frames:#?}"
+        );
+        assert!(state
+            .read_ok()
+            .opened
+            .values()
+            .any(|open| open.depot_file == "//depot/new%40x.txt"
+                && open.local_file == format!("{ws}/new@x.txt")));
+
+        {
+            let st = state.read_ok();
+            assert!(st.escaped_paths.contains("//depot/a%40b.txt"), "{:?}", st.escaped_paths);
+            assert!(st.escaped_paths.contains("//depot/new%40x.txt"), "{:?}", st.escaped_paths);
+        }
+        let mapped = VIEW_CTX.with(|view| {
+            *view.borrow_mut() = ViewCtx {
+                client: "ws".into(),
+                root: ws.clone(),
+                rules: vec![ViewRule {
+                    depot: "//depot/...".into(),
+                    client: "//ws/...".into(),
+                }],
+                escaped_paths: ["//depot/a%40b.txt".to_string()].into_iter().collect(),
+                ..Default::default()
+            };
+            let decoded = view.borrow().depot_to_local("//depot/a%40b.txt");
+            let legacy = view.borrow().depot_to_local("//depot/legacy%40raw.txt");
+            (decoded, legacy)
+        });
+        assert_eq!(mapped.0, Some(format!("{ws}/a@b.txt")));
+        assert_eq!(mapped.1, Some(format!("{ws}/legacy%40raw.txt")));
+
+        seed_source_file(&root, &state, "//depot/legacy%40raw.txt", b"percent\n", "add");
+        seed_source_file(&root, &state, "//depot/legacy@raw", b"old\n", "add");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-where",
+                &ws,
+                &["//depot/a%40b.txt", "//depot/legacy%40raw.txt", "//depot/legacy@raw"],
+            )],
+        );
+        let local = |depot: &str| {
+            frames
+                .iter()
+                .find(|frame| frame.get_str("depotFile") == Some(depot))
+                .and_then(|frame| frame.get_str("localPath"))
+                .map(str::to_string)
+        };
+        assert_eq!(local("//depot/a%40b.txt"), Some(format!("{ws}/a@b.txt")), "{frames:#?}");
+        assert_eq!(
+            local("//depot/legacy%40raw.txt"),
+            Some(format!("{ws}/legacy%40raw.txt")),
+            "{frames:#?}"
+        );
+        assert_eq!(local("//depot/legacy@raw"), Some(format!("{ws}/legacy@raw")), "{frames:#?}");
+
+        let mut legacy = cwd_args("user-files", &ws, &["//depot/legacy@raw"]);
+        legacy.put("prog", "p4");
+        let frames = run(&root, &state, &[legacy]);
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("depotFile") == Some("//depot/legacy@raw")),
+            "{frames:#?}"
+        );
+        let root_s = root.to_string_lossy().into_owned();
+        metadata::save(&root_s, &mut state.write_ok()).unwrap();
+        let loaded = metadata::load(&root_s).expect("reload state");
+        assert!(loaded.escaped_paths.contains("//depot/a%40b.txt"));
+        assert!(!loaded.escaped_paths.contains("//depot/legacy%40raw.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn special_depot_names_do_not_overwrite_legacy_raw_names() {
+        let (root, state, ws) = ft_workspace(
+            "special-legacy-collision",
+            &[("legacy@raw.txt", b"new\n"), ("legacy@raw", b"newraw\n")],
+        );
+        seed_source_file(&root, &state, "//depot/legacy%40raw.txt", b"old\n", "add");
+        seed_source_file(&root, &state, "//depot/legacy@raw", b"oldraw\n", "add");
+        let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["legacy@raw.txt"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("%depotFile% - can't add existing file")
+                    && frame.get_str("depotFile") == Some("//depot/legacy%40raw.txt")
+            }),
+            "{frames:#?}"
+        );
+        let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["legacy@raw"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("%depotFile% - can't add existing file")
+                    && frame.get_str("depotFile") == Some("//depot/legacy@raw")
+            }),
+            "{frames:#?}"
+        );
+        let st = state.read_ok();
+        assert!(st.opened.is_empty());
+        assert!(st.escaped_paths.is_empty(), "{:?}", st.escaped_paths);
+        assert_eq!(st.files["//depot/legacy%40raw.txt"].content_digest, md5_hex(b"old\n"));
+        assert_eq!(st.files["//depot/legacy@raw"].content_digest, md5_hex(b"oldraw\n"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn special_depot_names_encode_inside_a_special_workspace_root() {
+        let root = scratch("special-workspace-root");
+        let workspace = root.join("ws @#%*");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("a@b.txt"), b"at\n").unwrap();
+        std::fs::write(workspace.join("plain.txt"), b"plain\n").unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t//depot/... //wsa/...\n"
+            ),
+        );
+        let absolute = format!("{ws}/a@b.txt");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-add", &ws, &[absolute.as_str()])],
+        );
+        assert!(
+            state
+                .read_ok()
+                .opened
+                .values()
+                .any(|open| open.depot_file == "//depot/a%40b.txt"
+                    && open.local_file == absolute),
+            "{frames:#?}"
+        );
+        assert!(state.read_ok().escaped_paths.contains("//depot/a%40b.txt"));
+        let plain = format!("{ws}/plain.txt");
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-add", &ws, &[plain.as_str()])],
+        );
+        assert!(
+            !frames.iter().any(|frame| frame.get_str("code0") == Some("805378130")),
+            "{frames:#?}"
+        );
+        assert!(
+            state
+                .read_ok()
+                .opened
+                .values()
+                .any(|open| open.depot_file == "//depot/plain.txt"
+                    && open.local_file == plain),
+            "{frames:#?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pick_marks_report_embedded_revision_separators_like_reference() {
+        let (root, state, ws) = ft_workspace("pick-marks", &[]);
+        let go = |spec: &str| run(&root, &state, &[cwd_args("user-files", &ws, &[spec])]);
+        for (spec, arg) in [
+            ("//depot/a.txt#1#2", "1#2"),
+            ("//depot/a.txt@1#2", "1#2"),
+            ("//depot/a.txt@1@2", "1@2"),
+            ("//depot/a.txt#1,2#3", "2#3"),
+            ("//depot/a.txt@1,2@3", "2@3"),
+            ("//depot/a.txt@#2", ""),
+            ("//depot/a.txt##2", ""),
+            ("//depot/a.txt@@2", "@2"),
+        ] {
+            let frames = go(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("822155366")
+                        && frame.get_str("arg") == Some(arg)
+                        && frame.get_str("fmt0")
+                            == Some("Unintelligible revision specification '%arg%'.")
+                }),
+                "{spec}: {frames:#?}"
+            );
+        }
+        for (spec, rev) in [("//depot/a.txt#1@2", "1@2"), ("//depot/a.txt#@2", "@2")] {
+            let frames = go(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("822155281")
+                        && frame.get_str("rev") == Some(rev)
+                }),
+                "{spec}: {frames:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adjacent_wildcards_are_refused_across_commands() {
+        let (root, state, ws) = case_workspace("wildcard-juxtaposition");
+        seed_source_file(&root, &state, "//depot/a.txt", b"one\n", "add");
+        let check = |func: &str, args: &[&str], arg: &str| {
+            let frames = run(&root, &state, &[p4_args(func, &ws, args)]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("824643658")
+                        && frame.get_str("fmt0")
+                            == Some("Senseless juxtaposition of wildcards in '%arg%'.")
+                        && frame.get_str("arg") == Some(arg)
+                }),
+                "{func} {args:?}: {frames:#?}"
+            );
+        };
+        for (func, args) in [
+            ("user-files", &["//depot/**/*.txt#1"][..]),
+            ("user-files", &["//depot/**"][..]),
+            ("user-files", &["//depot/*..."][..]),
+            ("user-files", &["//depot/...*"][..]),
+            ("user-files", &["//depot/a**b"][..]),
+            ("user-print", &["//depot/**/*.txt"][..]),
+            ("user-fstat", &["//depot/**/*.txt"][..]),
+            ("user-sizes", &["//depot/**/*.txt"][..]),
+            ("user-changes", &["//depot/**/*.txt"][..]),
+            ("user-sync", &["-n", "//depot/**/*.txt"][..]),
+            ("user-filelog", &["//depot/**/*.txt"][..]),
+            ("user-annotate", &["//depot/**/*.txt"][..]),
+            ("user-grep", &["-e", "x", "//depot/**/*.txt"][..]),
+            ("user-have", &["//depot/**/*.txt"][..]),
+            ("user-where", &["//depot/**/*.txt"][..]),
+            ("user-opened", &["//depot/**/*.txt"][..]),
+            ("user-integrated", &["//depot/**/*.txt"][..]),
+        ] {
+            let expected = if args[0].contains('#') {
+                args[0].split('#').next().unwrap()
+            } else {
+                args[args.len() - 1]
+            };
+            check(func, args, expected);
+        }
+        check("user-dirs", &["//depot/**"], "//depot/**/...");
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-files", &ws, &["//depot/... ..."])],
+        );
+        assert!(
+            !frames.iter().any(|frame| frame.get_str("code0") == Some("824643658")),
+            "{frames:#?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_and_reconcile_refuse_foreign_special_names_without_force() {
+        let (root, state, ws) = ft_workspace("reconcile-special-names", &[("new@x.txt", b"new\n")]);
+        let local = format!("{ws}/new@x.txt");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", local.as_str())
+            .put("type0", "text");
+        let warning = |frames: &[Message], file: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("553917093")
+                    && frame.get_str("fmt0")
+                        == Some("%file% - can't reconcile filename with wildcards [@#%*]. Use -f to force reconcile.")
+                    && frame.get_str("file") == Some(file)
+            })
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &[]), adds.clone()],
+        );
+        assert!(warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+        assert!(!state.read_ok().files.contains_key("//depot/new%40x.txt"));
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &["new@x.txt"]), adds.clone()],
+        );
+        assert!(warning(&frames, "new@x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-n", "-a"]), adds.clone()],
+        );
+        assert!(warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-a"]), adds.clone()],
+        );
+        assert!(warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &["-f", "new@x.txt"]), adds.clone()],
+        );
+        assert!(!warning(&frames, "new@x.txt"), "{frames:#?}");
+        let preview = frames
+            .iter()
+            .find(|frame| frame.get_str("fmt0") == Some("%localfile% - reconcile to %action% %depotFile%%workRev%"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        assert_eq!(preview.get_str("localfile"), Some("new@x.txt"));
+        assert_eq!(preview.get_str("depotFile"), Some("//depot/new%40x.txt"));
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-n", "-f", "-a", "new@x.txt"]), adds.clone()],
+        );
+        assert!(!warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("318773544")
+                    && frame.get_str("depotFile") == Some("//depot/new%40x.txt")
+            }),
+            "{frames:#?}"
+        );
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-f", "-a"]), adds.clone()],
+        );
+        assert!(!warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(st.opened.values().any(|open| open.depot_file == "//depot/new%40x.txt"
+            && open.action == "add"
+            && open.local_file == local));
+        assert!(st.escaped_paths.contains("//depot/new%40x.txt"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hash_exact_and_mixed_revision_selectors_match_reference() {
+        let (root, state, ws) = ft_workspace("hash-exact-mixed", &[]);
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/file.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                        (3, 3, "edit", b"three\n".to_vec()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/dir/a.txt".into(),
+                move_history_record("text", &[(1, 4, "add", b"a-one\n".to_vec())]),
+            );
+            let key = have_key("wsa", "//depot/file.txt");
+            st.have.insert(key.clone(), format!("{ws}/file.txt"));
+            st.have_rev.insert(key, 3);
+            let key = have_key("wsa", "//depot/dir/a.txt");
+            st.have.insert(key.clone(), format!("{ws}/dir/a.txt"));
+            st.have_rev.insert(key, 1);
+        }
+        let go = |args: &[&str]| run(&root, &state, &[p4_args("user-files", &ws, args)]);
+        let revs = |frames: &[Message]| -> Vec<String> {
+            frames
+                .iter()
+                .filter_map(|frame| frame.get_str("depotRev").map(str::to_string))
+                .collect()
+        };
+        let warning = |frames: &[Message], code: &str, fmt: &str, argc: &str| {
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some(code)
+                        && frame.get_str("fmt0") == Some(fmt)
+                        && frame.get_str("argc") == Some(argc)
+                }),
+                "{frames:#?}"
+            );
+            assert!(revs(frames).is_empty(), "{frames:#?}");
+        };
+        for args in [
+            &["//depot/file.txt#=none"][..],
+            &["-a", "//depot/file.txt#=none"],
+            &["//depot/file.txt#=none,2"],
+            &["//depot/file.txt#=0,2"],
+            &["//depot/file.txt#=2,#=3"],
+        ] {
+            let spec = args[args.len() - 1];
+            let frames = go(args);
+            warning(
+                &frames,
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+                spec,
+            );
+        }
+        for args in [
+            &["//depot/file.txt#=head,2"][..],
+            &["//depot/file.txt#=head,0"],
+            &["//depot/file.txt#=head,none"],
+            &["//depot/file.txt#head,2"],
+            &["//depot/file.txt#=have,1"],
+            &["//depot/file.txt#=have,2"],
+            &["//depot/file.txt#have,2"],
+            &["//depot/file.txt#2,1"],
+            &["//depot/file.txt#2,#none"],
+            &["//depot/file.txt#=2,1"],
+            &["//depot/file.txt#<1,2"],
+        ] {
+            let spec = args[args.len() - 1];
+            let frames = go(args);
+            warning(
+                &frames,
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+                spec,
+            );
+        }
+        for (args, expected) in [
+            (&["//depot/file.txt#=head"][..], vec!["#3"]),
+            (&["-a", "//depot/file.txt#=head"], vec!["#3"]),
+            (&["//depot/file.txt#=have"], vec!["#3"]),
+            (&["-a", "//depot/file.txt#=have"], vec!["#3"]),
+            (&["//depot/file.txt#=head,3"], vec!["#3"]),
+            (&["//depot/file.txt#=head,4"], vec!["#3"]),
+            (&["//depot/file.txt#head,4"], vec!["#3"]),
+            (&["//depot/file.txt#=have,3"], vec!["#3"]),
+            (&["//depot/file.txt#=have,4"], vec!["#3"]),
+            (&["//depot/file.txt#have,4"], vec!["#3"]),
+            (&["//depot/dir/a.txt#=have,1"], vec!["#1"]),
+            (&["//depot/dir/a.txt#=have,2"], vec!["#1"]),
+            (&["//depot/file.txt#=1,2"], vec!["#1"]),
+            (&["//depot/file.txt#=2,3"], vec!["#2"]),
+            (&["//depot/file.txt#2,#=head"], vec!["#3"]),
+            (&["//depot/file.txt#0,2"], vec!["#2"]),
+            (&["//depot/file.txt#none,2"], vec!["#2"]),
+            (&["-a", "//depot/file.txt#0,2"], vec!["#2", "#1"]),
+            (&["//depot/file.txt#<=1,2"], vec!["#1"]),
+        ] {
+            let frames = go(args);
+            assert_eq!(revs(&frames), expected, "{args:?}: {frames:#?}");
+        }
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", "//depot/file.txt");
+            st.have.remove(&key);
+            st.have_rev.remove(&key);
+            st.have_time.remove(&key);
+        }
+        let spec = "//depot/file.txt#=have,4";
+        let frames = go(&[spec]);
+        warning(
+            &frames,
+            "554768760",
+            "[%argc% - file(s)|File(s)] not on client.",
+            spec,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_and_undo_bounded_hash_ranges_do_not_delete_held_files() {
+        let (root, state, ws) =
+            ft_workspace("bounded-sync", &[("file.txt", b"three\n")]);
+        std::fs::create_dir_all(format!("{ws}/dir")).unwrap();
+        std::fs::write(format!("{ws}/dir/a.txt"), b"a-one\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/file.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                        (3, 3, "edit", b"three\n".to_vec()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/dir/a.txt".into(),
+                move_history_record("text", &[(1, 4, "add", b"a-one\n".to_vec())]),
+            );
+            for (number, files) in [
+                (1u32, vec!["//depot/file.txt"]),
+                (2, vec!["//depot/file.txt"]),
+                (3, vec!["//depot/file.txt"]),
+                (4, vec!["//depot/dir/a.txt"]),
+            ] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + i64::from(number),
+                        description: format!("change {number}"),
+                        files: files.into_iter().map(str::to_string).collect(),
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            for (depot, local, rev) in [
+                ("//depot/file.txt", "file.txt", 3u32),
+                ("//depot/dir/a.txt", "dir/a.txt", 1),
+            ] {
+                let key = have_key("wsa", depot);
+                st.have.insert(key.clone(), format!("{ws}/{local}"));
+                st.have_rev.insert(key.clone(), rev);
+                st.have_time.insert(key, 1_700_000_000);
+            }
+        }
+        let sync = |spec: &str| run(&root, &state, &[p4_args("user-sync", &ws, &[spec])]);
+        let no_step = |frames: &[Message]| {
+            assert!(
+                !frames.iter().any(|frame| matches!(
+                    frame.func(),
+                    Some("client-DeleteFile" | "client-OpenFile")
+                )),
+                "{frames:#?}"
+            );
+        };
+        for spec in [
+            "//depot/file.txt#=head,4",
+            "//depot/file.txt#=have,4",
+            "//depot/dir/a.txt#=have,2",
+        ] {
+            let frames = sync(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("554768772")
+                        && frame.get_str("argc") == Some(spec)
+                }),
+                "{spec}: {frames:#?}"
+            );
+            no_step(&frames);
+        }
+        for (spec, code, fmt) in [
+            (
+                "//depot/file.txt#=head,2",
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+            ),
+            (
+                "//depot/file.txt#=have,2",
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+            ),
+            (
+                "//depot/file.txt#=none,2",
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+            ),
+            (
+                "//depot/file.txt#=0,2",
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+            ),
+            (
+                "//depot/file.txt#=2,#=3",
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+            ),
+        ] {
+            let frames = sync(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some(code)
+                        && frame.get_str("fmt0") == Some(fmt)
+                        && frame.get_str("argc") == Some(spec)
+                }),
+                "{spec}: {frames:#?}"
+            );
+            no_step(&frames);
+        }
+        {
+            let st = state.read_ok();
+            assert_eq!(st.have_rev[&have_key("wsa", "//depot/file.txt")], 3);
+            assert_eq!(st.have_rev[&have_key("wsa", "//depot/dir/a.txt")], 1);
+            assert!(st.opened.is_empty());
+        }
+
+        let undo = |spec: &str| {
+            run(
+                &root,
+                &state,
+                &[p4_args("user-undo", &ws, &["-n", spec])],
+            )
+        };
+        for spec in ["//depot/file.txt#=head,4", "//depot/file.txt#=have,4"] {
+            let frames = undo(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("318773544")
+                        && frame.get_str("depotFile") == Some("//depot/file.txt")
+                        && frame.get_str("workRev") == Some("#3")
+                        && frame.get_str("action") == Some("integrate")
+                }),
+                "{spec}: {frames:#?}"
+            );
+            no_step(&frames);
+        }
+        for spec in ["//depot/file.txt#=head,2", "//depot/file.txt#=have,2"] {
+            let frames = undo(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("554768788")
+                        && frame.get_str("argc") == Some(spec)
+                }),
+                "{spec}: {frames:#?}"
+            );
+            assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("318773544")));
+            no_step(&frames);
+        }
+        assert!(state.read_ok().opened.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_head_have_selectors_apply_across_query_commands() {
+        let (root, state, ws) = ft_workspace("bounded-queries", &[("file.txt", b"three\n")]);
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/file.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                        (3, 3, "edit", b"three\n".to_vec()),
+                    ],
+                ),
+            );
+            for number in 1..=3u32 {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + i64::from(number),
+                        description: format!("change {number}"),
+                        files: vec!["//depot/file.txt".into()],
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            let key = have_key("wsa", "//depot/file.txt");
+            st.have.insert(key.clone(), format!("{ws}/file.txt"));
+            st.have_rev.insert(key.clone(), 3);
+            st.have_time.insert(key, 1_700_000_003);
+        }
+        let go = |func: &str, args: &[&str]| run(&root, &state, &[p4_args(func, &ws, args)]);
+        for spec in ["//depot/file.txt#=head,4", "//depot/file.txt#=have,4"] {
+            let frames = go(
+                "user-fstat",
+                &["-T", "depotFile,headRev,headChange,headAction", spec],
+            );
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("depotFile") == Some("//depot/file.txt")
+                        && frame.get_str("headRev") == Some("3")
+                        && frame.get_str("headAction") == Some("edit")
+                }),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-sizes", &["-s", spec]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("fileSize") == Some("6")),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-filelog", &[spec]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("depotRev") == Some("#3")),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-annotate", &[spec]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame
+                        .fields
+                        .iter()
+                        .any(|(name, value)| {
+                            !name.starts_with(b"+")
+                                && String::from_utf8_lossy(value).contains("three")
+                        })
+                }),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-grep", &["-e", "three", spec]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.fields.iter().any(|(_, value)| {
+                        String::from_utf8_lossy(value).contains("three")
+                    })
+                }),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-changes", &[spec]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("change") == Some("Change 3")),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-verify", &[spec]);
+            assert!(
+                verify_render(&frames)
+                    .iter()
+                    .any(|line| line.starts_with("//depot/file.txt#3 - edit change 3 (text)")),
+                "{spec}: {frames:#?}"
+            );
+        }
+        for (spec, code) in [
+            ("//depot/file.txt#=head,2", "554768788"),
+            ("//depot/file.txt#=have,2", "554768788"),
+            ("//depot/file.txt#=none,2", "554768782"),
+            ("//depot/file.txt#=0,2", "554768782"),
+            ("//depot/file.txt#=2,#=3", "554768782"),
+        ] {
+            for (func, args) in [
+                ("user-fstat", vec![spec]),
+                ("user-sizes", vec![spec]),
+                ("user-filelog", vec![spec]),
+                ("user-annotate", vec![spec]),
+                ("user-grep", vec!["-e", "three", spec]),
+                ("user-changes", vec![spec]),
+                ("user-verify", vec![spec]),
+            ] {
+                let frames = go(func, &args);
+                if func != "user-changes" {
+                    assert!(
+                        frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                        "{func} {spec}: {frames:#?}"
+                    );
+                }
+                assert!(
+                    !frames.iter().any(|frame| {
+                        frame.get_str("depotRev") == Some("#3")
+                            || frame.get_str("headRev") == Some("3")
+                            || frame.get_str("change") == Some("Change 3")
+                    }),
+                    "{func} {spec}: {frames:#?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_warnings_filter_to_the_operand_and_plain_unmatched() {
+        let (root, state, ws) = ft_workspace(
+            "reconcile-special-filter",
+            &[("new@x.txt", b"new\n"), ("new2*x.txt", b"star\n")],
+        );
+        let first = format!("{ws}/new@x.txt");
+        let second = format!("{ws}/new2*x.txt");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", first.as_str())
+            .put("file1", second.as_str())
+            .put("type0", "text")
+            .put("type1", "text");
+        for func in ["user-status", "user-reconcile"] {
+            let args: &[&str] = if func == "user-status" {
+                &["new@x.txt"]
+            } else {
+                &["-n", "new@x.txt"]
+            };
+            let frames = run(&root, &state, &[p4_args(func, &ws, args), adds.clone()]);
+            let warnings: Vec<&str> = frames
+                .iter()
+                .filter(|frame| frame.get_str("code0") == Some("553917093"))
+                .filter_map(|frame| frame.get_str("file"))
+                .collect();
+            assert_eq!(warnings, ["new@x.txt"], "{func}: {frames:#?}");
+            let unmatched: Vec<&Message> = frames
+                .iter()
+                .filter(|frame| frame.get_str("code0") == Some("554769067"))
+                .collect();
+            assert_eq!(unmatched.len(), 1, "{func}: {frames:#?}");
+            assert_eq!(unmatched[0].get_str("argc"), Some(""), "{func}: {frames:#?}");
+            assert!(state.read_ok().opened.is_empty());
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &[]), adds],
+        );
+        let mut warnings: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame.get_str("code0") == Some("553917093"))
+            .filter_map(|frame| frame.get_str("file"))
+            .collect();
+        warnings.sort();
+        assert_eq!(
+            warnings,
+            ["//depot/new%40x.txt", "//depot/new2%2Ax.txt"],
+            "{frames:#?}"
+        );
+        assert!(state.read_ok().opened.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_copy_and_merge_diagnostics_match_reference() {
+        let (root, state, ws) = case_workspace("stream-copy-diagnostics");
+        let set_view = |view: &str| {
+            state.write_ok().clients.insert(
+                "wsa".to_string(),
+                format!(
+                    "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t{view} //wsa/...\n"
+                ),
+            );
+        };
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//streams/main".to_string(),
+                StreamRecord {
+                    name: "//streams/main".to_string(),
+                    owner: "alice".to_string(),
+                    kind: "mainline".to_string(),
+                    parent: "none".to_string(),
+                    parent_view: "inherit".to_string(),
+                    options: "allsubmit unlocked notoparent nofromparent mergedown".to_string(),
+                    paths: "share ...".to_string(),
+                    ..Default::default()
+                },
+            );
+            st.streams.insert(
+                "//streams/dev".to_string(),
+                StreamRecord {
+                    name: "//streams/dev".to_string(),
+                    owner: "alice".to_string(),
+                    kind: "development".to_string(),
+                    parent: "//streams/main".to_string(),
+                    parent_view: "inherit".to_string(),
+                    options: "allsubmit unlocked toparent fromparent mergedown".to_string(),
+                    paths: "share ...".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let go = |func: &str, args: &[&str]| run(&root, &state, &[p4_args(func, &ws, args)]);
+        let has_code = |frames: &[Message], code: &str| {
+            frames.iter().any(|frame| frame.get_str("code0") == Some(code))
+        };
+        let frame_with = |frames: &[Message], code: &str| -> Message {
+            frames
+                .iter()
+                .find(|frame| frame.get_str("code0") == Some(code))
+                .cloned()
+                .unwrap_or_else(|| panic!("{frames:#?}"))
+        };
+
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "/tmp/not-in-view"],
+        );
+        let refused = frame_with(&frames, "839061543");
+        let expected_path =
+            format!("Path '/tmp/not-in-view' is not under client's root '{ws}'.");
+        assert_eq!(refused.get_str("message"), Some(expected_path.as_str()));
+
+        set_view("//streams/dev/...");
+        let frames = go("user-copy", &["-n", "-S", "//streams/dev"]);
+        let missing = frame_with(&frames, "571545968");
+        assert_eq!(missing.get_str("argc"), Some(""));
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "//streams/dev/x.txt"],
+        );
+        let branch = frame_with(&frames, "571546079");
+        assert_eq!(branch.get_str("argc"), Some(""));
+
+        set_view("//streams/main/...");
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "//streams/main/x.txt"],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768759")
+                    && frame.get_str("fmt0") == Some("No such file(s).")
+            }),
+            "{frames:#?}"
+        );
+        let frames = go("user-copy", &["-n", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "554768759"), "{frames:#?}");
+        let frames = go("user-merge", &["-n", "-r", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "571545968"), "{frames:#?}");
+        let frames = go(
+            "user-merge",
+            &["-n", "-r", "-S", "//streams/dev", "//streams/dev/x.txt"],
+        );
+        let not_client = frame_with(&frames, "571546077");
+        assert_eq!(not_client.get_str("argc"), Some("//streams/dev/x.txt"));
+
+        set_view("//streams/dev/...");
+        let frames = go("user-merge", &["-n", "-r", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "554768759"), "{frames:#?}");
+        let frames = go(
+            "user-merge",
+            &["-n", "-r", "-S", "//streams/dev", "//streams/dev/x.txt"],
+        );
+        assert!(has_code(&frames, "554768759"), "{frames:#?}");
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "//streams/main/x.txt"],
+        );
+        let not_client = frame_with(&frames, "571546077");
+        assert_eq!(not_client.get_str("argc"), Some(""));
+
+        seed_source_file(&root, &state, "//streams/main/s.txt", b"s\n", "add");
+        set_view("//streams/main/...");
+        let frames = go("user-merge", &["-n", "-r", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "571545968"), "{frames:#?}");
+        let frames = go(
+            "user-merge",
+            &["-n", "-r", "-S", "//streams/dev", "//streams/main/s.txt"],
+        );
+        let branch = frame_with(&frames, "571546079");
+        assert_eq!(branch.get_str("argc"), Some("//streams/main/s.txt"));
+
+        // A target operand above the view root is refused before any request;
+        // the usage line is ForceCraft's own option summary.
+        let frames = go("user-copy", &["-n", "-P", "//streams/main"]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379522")
+                    && frame.get_str("fmt0").is_some_and(|fmt| {
+                        fmt.starts_with("Usage: %'copy [ -n ]")
+                            && fmt.contains("[ -S stream [ -P parent ] ]")
+                            && fmt.contains("[ file ... ]")
+                            && !fmt.contains("-As")
+                            && !fmt.contains("-K")
+                            && !fmt.contains("--from")
+                    })
+            }),
+            "{frames:#?}"
+        );
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("805372935")));
+        let frames = go("user-merge", &["-n", "-P", "//streams/main"]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379595")
+                    && frame.get_str("fmt0").is_some_and(|fmt| {
+                        fmt.starts_with("Usage: %'merge [ -n ]")
+                            && fmt.contains("[ -S stream [ -P parent ] ]")
+                            && !fmt.contains("-As")
+                            && !fmt.contains("--from")
+                    })
+            }),
+            "{frames:#?}"
+        );
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("805372935")));
+        let frames = go("user-copy", &["-n", "-S", "//streams/dev", "-P"]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("822150149")
+                    && frame.get_str("option") == Some("P")
+                    && frame.get_str("code1") == Some("805379522")
+                    && frame.get_str("fmt1").is_some_and(|fmt| fmt.starts_with("Usage: %'copy [ -n ]"))
+            }),
+            "{frames:#?}"
+        );
+
+        // A stream workspace: ForceCraft still refuses -P without -S with its
+        // own usage line (recorded residual; the reference infers the stream).
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nStream:\t//streams/main\n\nView:\n\t//streams/main/... //wsa/...\n"
+            ),
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-copy", &ws, &["-n", "-P", "//streams/main"])],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379522")
+                    && frame
+                        .get_str("fmt0")
+                        .is_some_and(|fmt| fmt.starts_with("Usage: %'copy [ -n ]"))
+            }),
+            "{frames:#?}"
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-merge", &ws, &["-n", "-P", "//streams/main"])],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379595")
+                    && frame
+                        .get_str("fmt0")
+                        .is_some_and(|fmt| fmt.starts_with("Usage: %'merge [ -n ]"))
+            }),
+            "{frames:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_lines_are_original_forcecraft_wording() {
+        let (root, state, ws) = ft_workspace("usage-wording", &[]);
+        let frames = run(&root, &state, &[with_args("user-streams", &["-m"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.get_str("code0") == Some("822150149"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        assert_eq!(record.get_str("code1"), Some("805379459"));
+        let usage = record.get_str("fmt1").unwrap_or("");
+        assert!(usage.starts_with("Usage: %'streams"), "{usage}");
+        for token in ["-U", "-F filter", "-T fields", "-m max", "--viewmatch depotPath"] {
+            assert!(usage.contains(token), "{usage}");
+        }
+        assert!(!usage.contains("//depotPath1"), "{usage}");
+        for (func, code) in [("user-copy", "805379522"), ("user-merge", "805379595")] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args(func, &ws, &["-n", "-P", "//streams/main"])],
+            );
+            let record = frames
+                .iter()
+                .find(|frame| frame.get_str("code0") == Some(code))
+                .unwrap_or_else(|| panic!("{func}: {frames:#?}"));
+            let usage = record.get_str("fmt0").unwrap_or("");
+            assert!(usage.contains("[ -n ]"), "{usage}");
+            assert!(usage.contains("[ -S stream [ -P parent ] ]"), "{usage}");
+            assert!(!usage.contains("-As") && !usage.contains("--from"), "{usage}");
+            let missing = run(
+                &root,
+                &state,
+                &[cwd_args(func, &ws, &["-n", "-S"])],
+            );
+            let record = missing
+                .iter()
+                .find(|frame| frame.get_str("code0") == Some("822150149"))
+                .unwrap_or_else(|| panic!("{func} missing: {missing:#?}"));
+            assert_eq!(record.get_str("option"), Some("S"));
+            assert_eq!(record.get_str("code1"), Some(code));
+            assert!(record
+                .get_str("fmt1")
+                .is_some_and(|fmt| fmt.contains("[ -S stream [ -P parent ] ]")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tagged_diff2_one_sided_none_fields_match_reference() {
+        let (root, state, ws) = case_workspace("tagged-diff2-none");
+        seed_source_file(&root, &state, "//depot/a", b"one\n", "add");
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args(
+                "user-diff2",
+                &ws,
+                &["//depot/none", "//depot/a#1"],
+            )],
+        );
+        let right = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        assert_eq!(
+            field_order(right),
+            ["status", "depotFile2", "rev2", "type2"]
+        );
+        assert_eq!(right.get_str("status"), Some("right only"));
+        assert_eq!(right.get_str("depotFile2"), Some("//depot/a"));
+        assert_eq!(right.get_str("rev2"), Some("1"));
+        assert_eq!(right.get_str("type2"), Some("text"));
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args(
+                "user-diff2",
+                &ws,
+                &["//depot/a#1", "//depot/none"],
+            )],
+        );
+        let left = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        assert_eq!(field_order(left), ["status", "depotFile", "rev", "type"]);
+        assert_eq!(left.get_str("status"), Some("left only"));
+        assert_eq!(left.get_str("depotFile"), Some("//depot/a"));
+        assert_eq!(left.get_str("rev"), Some("1"));
+        assert_eq!(left.get_str("type"), Some("text"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn ft_lbr(path: &str) -> Message {
@@ -42068,7 +48961,7 @@ mod stream_creation_tests {
         for (action, had, head, head_action, goes) in [
             ("edit", Some(1), 1, "add", true),
             ("edit", Some(1), 2, "edit", false),
-            ("delete", Some(1), 2, "edit", false),
+            ("delete", Some(1), 2, "edit", true),
             ("add", None, 1, "add", false),
             ("add", None, 2, "delete", true),
             ("add", Some(1), 2, "delete", true),
@@ -42109,9 +49002,655 @@ mod stream_creation_tests {
             let st = state.read_ok();
             assert_eq!(st.opened.len(), 1, "{case}: the work stays open");
             assert!(!st.resolves.values().next().unwrap().resolved, "{case}");
-            assert_eq!(st.have_rev.get(&hk), Some(&head), "{case}");
+            assert_eq!(st.have_rev.get(&hk).copied(), had, "{case}");
             assert_eq!(st.files[&depot].head_rev, head, "{case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn add_second_revision(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        depot: &str,
+        action: &str,
+        body: &[u8],
+    ) {
+        let root_s = root.to_string_lossy().into_owned();
+        let content_id = write_blob(&root_s, body).unwrap();
+        let digest = md5_hex(body);
+        let now = unix_now();
+        let key = depot.to_string();
+        let mut st = state.write_ok();
+        let file = st.files.get_mut(&key).unwrap();
+        let mut next = file.revisions[0].clone();
+        next.rev = 2;
+        next.action = action.to_string();
+        next.change = 2;
+        next.time = now;
+        next.content = body.to_vec();
+        next.content_id = content_id.clone();
+        next.content_size = body.len() as u64;
+        next.content_digest = digest.clone();
+        file.revisions.push(next);
+        file.head_rev = 2;
+        file.head_action = action.to_string();
+        file.head_change = 2;
+        file.head_time = now;
+        file.head_mod_time = now;
+        file.content = body.to_vec();
+        file.content_id = content_id;
+        file.content_size = body.len() as u64;
+        file.content_digest = digest;
+    }
+
+    fn p4_args(func: &str, cwd: &str, args: &[&str]) -> Message {
+        let mut msg = cwd_args(func, cwd, args);
+        msg.put("prog", "p4/LINUX26X86_64/2026.2");
+        msg
+    }
+
+    #[test]
+    fn revision_query_forms_select_expected_revisions_across_read_commands() {
+        let (root, state, ws) = ft_workspace("query-forms", &[]);
+        seed_source_file(&root, &state, "//depot/a.txt", b"one", "add");
+        add_second_revision(&root, &state, "//depot/a.txt", "edit", b"twoo");
+        let ask = |func: &str, args: &[&str]| run(&root, &state, &[p4_args(func, &ws, args)]);
+        let field = |frames: &[Message], key: &str, value: &str| {
+            frames.iter().any(|frame| frame.get_str(key) == Some(value))
+        };
+
+        for (spec, rev, change, action) in [
+            ("//depot/a.txt@>1", "2", "2", "edit"),
+            ("//depot/a.txt@<2", "1", "1", "add"),
+            ("//depot/a.txt#=2", "2", "2", "edit"),
+            ("//depot/a.txt#>1", "2", "2", "edit"),
+            ("//depot/a.txt#<2", "1", "1", "add"),
+        ] {
+            let frames = ask(
+                "user-fstat",
+                &["-T", "depotFile,headRev,headChange,headAction", spec],
+            );
+            assert!(field(&frames, "depotFile", "//depot/a.txt"), "{spec}: {frames:#?}");
+            assert!(field(&frames, "headRev", rev), "{spec}: {frames:#?}");
+            assert!(field(&frames, "headChange", change), "{spec}: {frames:#?}");
+            assert!(field(&frames, "headAction", action), "{spec}: {frames:#?}");
+        }
+        let fstat_zero = ask("user-fstat", &["//depot/a.txt#0"]);
+        assert!(
+            fstat_zero.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] file(s) at that revision.")
+                    && frame.get_str("argc") == Some("//depot/a.txt#0")
+            }),
+            "{fstat_zero:#?}"
+        );
+
+        let sizes = |args: &[&str]| ask("user-sizes", args);
+        let size_of = |spec: &str| -> String {
+            sizes(&["-s", spec])
+                .iter()
+                .find_map(|frame| frame.get_str("fileSize").map(str::to_string))
+                .unwrap_or_default()
+        };
+        assert_eq!(size_of("//depot/a.txt#1"), "3");
+        assert_eq!(size_of("//depot/a.txt#2"), "4");
+        assert_eq!(size_of("//depot/a.txt@<2"), "3");
+        assert_eq!(size_of("//depot/a.txt@>1"), "4");
+        assert_eq!(size_of("//depot/a.txt#0"), "0");
+        let sizes_plain = sizes(&["//depot/a.txt#1"]);
+        assert!(
+            sizes_plain.iter().any(|frame| {
+                frame.get_str("depotRev") == Some("#1") && frame.get_str("fileSize") == Some("3")
+            }),
+            "{sizes_plain:#?}"
+        );
+        let sizes_zero = sizes(&["//depot/a.txt#0"]);
+        assert!(
+            sizes_zero.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] file(s) at that revision.")
+                    && frame.get_str("argc") == Some("//depot/a.txt#0")
+            }),
+            "{sizes_zero:#?}"
+        );
+
+        let filelog_revs = |spec: &str| -> Vec<String> {
+            ask("user-filelog", &[spec])
+                .iter()
+                .filter_map(|frame| frame.get_str("depotRev").map(str::to_string))
+                .collect()
+        };
+        assert_eq!(filelog_revs("//depot/a.txt#1"), ["#1"]);
+        assert_eq!(filelog_revs("//depot/a.txt#2"), ["#2", "#1"]);
+        assert_eq!(filelog_revs("//depot/a.txt@>1"), ["#2"]);
+        let filelog_zero = ask("user-filelog", &["//depot/a.txt#0"]);
+        assert!(
+            filelog_zero.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] revision(s) below that revision.")
+                    && frame.get_str("argc") == Some("//depot/a.txt#0")
+            }),
+            "{filelog_zero:#?}"
+        );
+
+        for func in ["user-annotate", "user-grep"] {
+            let args: &[&str] = if func == "user-grep" {
+                &["-e", ".", "//depot/a.txt#0"]
+            } else {
+                &["//depot/a.txt#0"]
+            };
+            let frames = ask(func, args);
+            if func == "user-annotate" {
+                assert!(
+                    frames.iter().any(|frame| {
+                        frame.get_str("fmt0") == Some("[%argc% - no|No] revision(s) below that revision.")
+                    }),
+                    "{frames:#?}"
+                );
+            } else {
+                assert!(
+                    frames.iter().any(|frame| {
+                        frame.get_str("fmt0") == Some("[%argc% - no|No] file(s) at that revision.")
+                    }),
+                    "{frames:#?}"
+                );
+            }
+        }
+        let files = ask("user-files", &["//depot/a.txt#=2"]);
+        assert!(
+            files.iter().any(|frame| {
+                frame.get_str("depotFile") == Some("//depot/a.txt")
+                    && frame.get_str("depotRev") == Some("#2")
+            }),
+            "{files:#?}"
+        );
+        for (spec, rev) in [
+            ("//depot/a.txt@>1", "#2"),
+            ("//depot/a.txt#<2", "#1"),
+            ("//depot/a.txt#=2", "#2"),
+        ] {
+            let frames = ask("user-sync", &["-n", spec]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("depotFile") == Some("//depot/a.txt")
+                        && frame.get_str("depotRev") == Some(rev)
+                }),
+                "{spec}: {frames:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_exclude_deleted_reports_no_such_file() {
+        let (root, state, ws) = case_workspace("files-e-deleted");
+        let depot = "//depot/wd/c.txt";
+        seed_source_file(&root, &state, depot, b"c\n", "add");
+        add_second_revision(&root, &state, depot, "delete", b"c\n");
+        let files = |args: &[&str], prog: Option<&str>| {
+            let mut msg = cwd_args("user-files", &ws, args);
+            if let Some(prog) = prog {
+                msg.put("prog", prog);
+            }
+            run(&root, &state, &[msg])
+        };
+        let no_such = |frames: &[Message], operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] such file(s).")
+                    && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let missing_mark = |frames: &[Message], fmt: &str, operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some(fmt) && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let rev1 = format!("{depot}#1");
+        let rev2 = format!("{depot}#2");
+        let rev99 = format!("{depot}#99");
+        let dated = format!("{depot}@2000/01/01");
+        for prog in [None, Some("p4/LINUX26X86_64/2026.2")] {
+            let frames = files(&["-e", depot], prog);
+            assert!(no_such(&frames, depot), "{prog:?}: {frames:#?}");
+            assert!(
+                !frames.iter().any(|f| f.get_str("depotFile").is_some()),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &rev1], prog);
+            assert!(
+                frames.iter().any(|f| f.get_str("depotFile") == Some(depot)
+                    && f.get_str("depotRev") == Some("#1")),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &rev2], prog);
+            assert!(no_such(&frames, &rev2), "{prog:?}: {frames:#?}");
+
+            let frames = files(&["-e", &rev99], prog);
+            assert!(
+                missing_mark(
+                    &frames,
+                    "[%argc% - no|No] file(s) at that revision.",
+                    &rev99
+                ),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &dated], prog);
+            assert!(
+                missing_mark(
+                    &frames,
+                    "[%argc% - no|No] file(s) as of that date.",
+                    &dated
+                ),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&[depot], prog);
+            assert!(
+                frames.iter().any(|f| f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("delete")),
+                "{prog:?}: {frames:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_of_a_deleted_file_warns_with_deleted_wording() {
+        let (root, state, ws) = case_workspace("edit-deleted-warning");
+        let depot = "//depot/wd/c.txt";
+        seed_source_file(&root, &state, depot, b"c\n", "add");
+        add_second_revision(&root, &state, depot, "delete", b"c\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wd/c.txt"));
+            st.have_rev.insert(key, 1);
+        }
+        let frames = run(&root, &state, &[p4_args("user-edit", &ws, &["wd/c.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile% - warning: %action% of deleted file")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("edit")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must sync/resolve"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.opened.values().next().map(|o| o.action.as_str()), Some("edit"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_of_a_moved_file_warns_with_moved_wording() {
+        let (root, state, ws) = case_workspace("edit-moved-warning");
+        let depot = "//depot/wd/mv1.txt";
+        seed_source_file(&root, &state, depot, b"moved\n", "add");
+        add_second_revision(&root, &state, depot, "move/delete", b"moved\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wd/mv1.txt"));
+            st.have_rev.insert(key, 1);
+        }
+        let frames = run(&root, &state, &[p4_args("user-edit", &ws, &["wd/mv1.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile% - warning: %action% of moved file")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("edit")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must sync/resolve"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.opened.values().next().map(|o| o.action.as_str()), Some("edit"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn own_client_files_excludes_deleted_before_limit_and_handles_mixed_operands() {
+        let (root, state, ws) = case_workspace("own-files-e-limit");
+        for (name, action) in [("a", "delete"), ("b", "add"), ("c", "add")] {
+            let depot = format!("//depot/wd/{name}.txt");
+            seed_source_file(&root, &state, &depot, b"body\n", "add");
+            if action == "delete" {
+                add_second_revision(&root, &state, &depot, action, b"body\n");
+            }
+        }
+        let files = |args: &[&str]| run(&root, &state, &[cwd_args("user-files", &ws, args)]);
+        let rows = |frames: &[Message]| -> Vec<String> {
+            frames
+                .iter()
+                .filter_map(|f| f.get_str("depotFile").map(str::to_string))
+                .collect()
+        };
+        let no_such = |frames: &[Message], operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] such file(s).")
+                    && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let all = "//depot/wd/...";
+        let b = "//depot/wd/b.txt";
+        let c = "//depot/wd/c.txt";
+        let a = "//depot/wd/a.txt";
+
+        let frames = files(&["-e", "-m", "1", all]);
+        assert_eq!(rows(&frames), [b], "{frames:#?}");
+        let frames = files(&["-e", "-m", "2", all]);
+        assert_eq!(rows(&frames), [b, c], "{frames:#?}");
+        let frames = files(&["-e", "-m", "0", all]);
+        assert_eq!(rows(&frames), [b, c], "{frames:#?}");
+        let frames = files(&["-m", "0", all]);
+        assert_eq!(rows(&frames), [a, b, c], "{frames:#?}");
+
+        let frames = files(&["-e", "-m", "0", a]);
+        assert!(rows(&frames).is_empty(), "{frames:#?}");
+        assert!(no_such(&frames, a), "{frames:#?}");
+
+        let frames = files(&["-e", a, b]);
+        assert_eq!(rows(&frames), [b], "{frames:#?}");
+        assert!(no_such(&frames, a), "{frames:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outdated_submit_uses_out_of_date_wording_and_sync_skips_duplicate() {
+        let (root, state, ws) = case_workspace("outdated-wording");
+        let depot = "//depot/wg/a.txt";
+        seed_source_file(&root, &state, depot, b"one\n", "add");
+        add_second_revision(&root, &state, depot, "edit", b"two\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wg/a.txt"));
+            st.have_rev.insert(key, 1);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/wg/a.txt"),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-d", "outdated"])],
+        );
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("{depot} - must resolve before submitting")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&format!("{depot} - must resolve #2")), "{lines:?}");
+        assert!(
+            has_fmt(&frames, "Out of date files must be resolved or reverted."),
+            "{frames:#?}"
+        );
+        assert!(
+            has_fmt(
+                &frames,
+                "Submit failed -- fix problems above then use 'p4 submit -c %change%'."
+            ),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "Merges still pending"), "{frames:#?}");
+        let change = {
+            let st = state.read_ok();
+            assert_eq!(
+                st.have_rev.get(&have_key("wsa", depot)).copied(),
+                Some(1),
+                "the refused submit keeps the workspace revision"
+            );
+            let rec = st.resolves.get(&resolve_key("wsa", depot)).unwrap();
+            assert_eq!(
+                (rec.source_rev, rec.base_rev, rec.resolved),
+                (2, 1, false)
+            );
+            let change = st.opened.values().next().unwrap().change;
+            assert!(change > 0 && st.changes[&change].status == "pending");
+            change
+        };
+
+        // Repeating submit -c on the pending change before sync reports the
+        // pending merge only, not the out-of-date lines again.
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-c", &change.to_string()])],
+        );
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("//wsa/wg/a.txt - must resolve {depot}#2")),
+            "{lines:?}"
+        );
+        assert!(
+            has_fmt(&frames, "Merges still pending -- use 'resolve' to merge files."),
+            "{frames:#?}"
+        );
+        assert!(
+            has_fmt(
+                &frames,
+                "Submit failed -- fix problems above then use 'p4 submit -c %change%'."
+            ),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "Out of date files must be resolved or reverted."), "{frames:#?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("must resolve before submitting")),
+            "{lines:?}"
+        );
+        assert_eq!(state.read_ok().resolves.len(), 1);
+
+        let opened = run(&root, &state, &[p4_args("user-opened", &ws, &[])]);
+        let row = opened
+            .iter()
+            .find(|f| f.get_str("depotFile") == Some(depot))
+            .expect("opened row");
+        assert_eq!(row.get_str("workRev"), Some("#2"), "{opened:#?}");
+
+        let frames = run(&root, &state, &[p4_args("user-sync", &ws, &["wg/a.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile%%workRev% - is opened and not being changed")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("workRev") == Some("#2")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must resolve"), "{frames:#?}");
+        assert_eq!(
+            state
+                .read_ok()
+                .have_rev
+                .get(&have_key("wsa", depot))
+                .copied(),
+            Some(2)
+        );
+        let again = run(&root, &state, &[p4_args("user-sync", &ws, &["wg/a.txt"])]);
+        assert!(has_fmt(&again, "up-to-date"), "{again:#?}");
+
+        // Without an earlier refused submit, sync records the new head and
+        // warns that it must be resolved.
+        let other = "//depot/wg/b.txt";
+        seed_source_file(&root, &state, other, b"one\n", "add");
+        add_second_revision(&root, &state, other, "edit", b"two\n");
+        {
+            let mut st = state.write_ok();
+            st.opened.clear();
+            st.resolves.clear();
+            let key = have_key("wsa", other);
+            st.have.insert(key.clone(), format!("{ws}/wg/b.txt"));
+            st.have_rev.insert(key, 1);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: other.to_string(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/wg/b.txt"),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(&root, &state, &[p4_args("user-sync", &ws, &["wg/b.txt"])]);
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("{other}#2 - is opened and not being changed")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("must resolve #2 before submitting")),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outdated_submit_lists_pending_merges_with_out_of_date_files() {
+        let (root, state, ws) = case_workspace("outdated-mixed");
+        let (f, g) = ("//depot/wg/f.txt", "//depot/wg/g.txt");
+        for (depot, have) in [(f, 2), (g, 1)] {
+            seed_source_file(&root, &state, depot, b"one\n", "add");
+            add_second_revision(&root, &state, depot, "edit", b"two\n");
+            let name = depot.rsplit('/').next().unwrap();
+            let local = format!("{ws}/wg/{name}");
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key, have);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local,
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let local_f = format!("{ws}/wg/f.txt");
+        let client_f = "//wsa/wg/f.txt".to_string();
+        state.write_ok().resolves.insert(
+            resolve_key("wsa", f),
+            ResolveRecord {
+                depot: f.to_string(),
+                client: "wsa".to_string(),
+                local: local_f.clone(),
+                action: "sync".to_string(),
+                source_depot: f.to_string(),
+                source_rev: 2,
+                base_rev: 1,
+                target_rev: 1,
+                note: "file is open; sync left the workspace copy unchanged".to_string(),
+                ..Default::default()
+            },
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-d", "mixed"])],
+        );
+        let lines = message_lines(&frames);
+        let merge_at = lines
+            .iter()
+            .position(|line| line == &format!("{client_f} - must resolve {f}#2"))
+            .unwrap_or_else(|| panic!("missing pending merge line: {lines:?}"));
+        let out_of_date_at = lines
+            .iter()
+            .position(|line| line == &format!("{g} - must resolve before submitting"))
+            .unwrap_or_else(|| panic!("missing out-of-date line: {lines:?}"));
+        assert!(merge_at < out_of_date_at, "{lines:?}");
+        let out_err = frames
+            .iter()
+            .position(|f| f.get_str("fmt0") == Some("Out of date files must be resolved or reverted."))
+            .expect("out-of-date error");
+        let merge_err = frames
+            .iter()
+            .position(|f| {
+                f.get_str("fmt0")
+                    == Some("Merges still pending -- use 'resolve' to merge files.")
+            })
+            .expect("merge pending error");
+        assert!(out_err < merge_err, "{frames:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_submit_locks_opens_and_revert_reports_unlocked() {
+        let (root, state, ws) = case_workspace("submit-lock-revert");
+        for name in ["a", "b"] {
+            let depot = format!("//depot/{name}");
+            seed_source_file(&root, &state, &depot, b"one\n", "add");
+            let key = have_key("wsa", &depot);
+            let mut st = state.write_ok();
+            st.have.insert(key.clone(), format!("{ws}/{name}"));
+            st.have_rev.insert(key, 1);
+        }
+        run(&root, &state, &[cwd_args("user-edit", &ws, &["a", "b"])]);
+        let open = |name: &str| {
+            let mut msg = cwd_args("dm-LbrOpen", &ws, &[]);
+            msg.put("path", format!("{ws}/{name}"));
+            msg
+        };
+        let answer = |func: &str| {
+            let mut msg = cwd_args(func, &ws, &[]);
+            msg.put("handle", "submit");
+            msg
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-submit", &ws, &["-d", "missing"]),
+                open("a"),
+                answer("lbr-ForsakeFile"),
+                open("b"),
+                answer("dm-SubmitFile"),
+            ],
+        );
+        let submit_lines = message_lines(&frames);
+        assert!(
+            submit_lines
+                .iter()
+                .any(|line| line.contains("Submit aborted")),
+            "{submit_lines:?}"
+        );
+        {
+            let st = state.read_ok();
+            let locked: Vec<bool> = st.opened.values().map(|open| open.locked).collect();
+            assert!(!locked.is_empty() && locked.iter().all(|locked| *locked), "{locked:?}");
+            assert!(st.changes.values().any(|change| change.status == "pending"));
+        }
+        let revert = p4_args("user-revert", &ws, &["//..."]);
+        let mut answers = Vec::new();
+        for name in ["a", "b"] {
+            let mut msg = Message::new();
+            msg.put("path", format!("{ws}/{name}"))
+                .put("status", "modified")
+                .put("func", "server-ReleaseFile");
+            answers.push(msg);
+        }
+        let frames = run(&root, &state, &[revert, answers[0].clone(), answers[1].clone()]);
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&"//depot/a#1 - was edit, unlocked and reverted".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"//depot/b#1 - was edit, unlocked and reverted".to_string()),
+            "{lines:?}"
+        );
+        assert!(state.read_ok().opened.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -42174,6 +49713,3630 @@ mod stream_creation_tests {
         // Errors stay sentences.
         let frames = ask("user-files", &["//depot/none"], true);
         assert!(has_fmt(&frames, "such file(s)"), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn field_order(frame: &Message) -> Vec<String> {
+        frame
+            .fields
+            .iter()
+            .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+            .filter(|name| name != "func")
+            .collect()
+    }
+
+    fn tagged_args(func: &str, cwd: &str, args: &[&str]) -> Message {
+        let mut message = cwd_args(func, cwd, args);
+        message.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+        message
+    }
+
+    #[test]
+    fn structured_have_carries_the_sync_time() {
+        let (root, state, ws) = case_workspace("tagged-have-time");
+        let depot = "//depot/x.txt".to_string();
+        let local = format!("{ws}/x.txt");
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", &depot);
+            st.have.insert(key.clone(), local);
+            st.have_rev.insert(key.clone(), 1);
+            st.have_time.insert(key, 1700000123);
+        }
+        let frames = run(&root, &state, &[tagged_args("user-have", &ws, &[])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            ["depotFile", "clientFile", "path", "haveRev", "syncTime"]
+        );
+        assert_eq!(record.get_str("haveRev"), Some("1"));
+        assert_eq!(record.get_str("syncTime"), Some("1700000123"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_info_reports_capabilities_and_short_form() {
+        let (root, state, ws) = case_workspace("tagged-info");
+        state.write_ok().case_insensitive = false;
+        state.write_ok().dataset_id = "TEST-DATASET".to_string();
+        let frames = run(&root, &state, &[tagged_args("user-info", &ws, &[])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        let names = field_order(record);
+        assert_eq!(
+            names,
+            [
+                "userName", "password", "clientName", "clientRoot", "clientLock",
+                "clientCwd", "clientHost", "clientCase", "peerAddress", "clientAddress",
+                "monitor", "serverAddress", "serverRoot", "serverDate", "tzoffset",
+                "serverUptime", "serverVersion", "serverServices", "datasetID",
+                "serverLicense", "caseHandling", "allowStreamSpecInteg",
+                "parentViewDefault", "unloadSupport", "extensionsSupport",
+                "resourcePressureLastUpdate", "resourcePressureCPU", "resourcePressureMem",
+            ]
+        );
+        assert_eq!(record.get_str("password"), Some("enabled"));
+        assert_eq!(record.get_str("monitor"), Some("enabled"));
+        assert_eq!(record.get_str("clientLock"), Some("none"));
+        assert_eq!(record.get_str("clientCase"), Some("sensitive"));
+        assert_eq!(record.get_str("datasetID"), Some("TEST-DATASET"));
+        let frames = run(&root, &state, &[tagged_args("user-info", &ws, &["-s"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        let names = field_order(record);
+        assert!(!names.iter().any(|name| matches!(
+            name.as_str(),
+            "password" | "clientRoot" | "clientLock" | "resourcePressureLastUpdate"
+        )), "{names:?}");
+        assert_eq!(record.get_str("monitor"), Some("enabled"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_info_adds_depot_stats_only_for_marshalled_requests() {
+        let (root, state, ws) = case_workspace("tagged-info-marshalled");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        let frames = run(&root, &state, &[tagged_args("user-info", &ws, &[])]);
+        let plain_tag = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert!(!field_order(plain_tag).iter().any(|name| name == "depotStats"), "{frames:?}");
+
+        for protocol_tag in [false, true] {
+            for short in [false, true] {
+                let mut hello = Message::new();
+                hello
+                    .put("func", "protocol")
+                    .put("client", "wsa")
+                    .put("user", "alice")
+                    .put("specstring", "");
+                if protocol_tag {
+                    hello.put("tag", "");
+                }
+                let args = if short { vec!["-s"] } else { Vec::new() };
+                let frames = run(
+                    &root,
+                    &state,
+                    &[hello, tagged_args("user-info", &ws, &args)],
+                );
+                let record = frames
+                    .iter()
+                    .find(|frame| frame.func() == Some("client-FstatInfo") && frame.get_str("userName").is_some())
+                    .unwrap_or_else(|| panic!("{frames:?}"));
+                let names = field_order(record);
+                if short {
+                    assert_eq!(names.last().map(String::as_str), Some("extensionsSupport"), "{names:?}");
+                    assert!(!names.iter().any(|name| name == "depotStats"), "{names:?}");
+                } else {
+                    assert_eq!(
+                        &names[names.len() - 2..],
+                        ["resourcePressureMem", "depotStats"],
+                        "{names:?}"
+                    );
+                    let stats = record.get_str("depotStats").unwrap_or("");
+                    assert!(
+                        stats.starts_with("revs(1R/1F/4B/0D/0C/0U); changes(0T/0C/0:0L/0:0LC/0:0F/0:0FC); users("),
+                        "{stats}"
+                    );
+                    assert!(stats.contains("); lastCalculated("), "{stats}");
+                    assert!(stats.ends_with(");"), "{stats}");
+                    assert!(!stats.contains(";#"), "{stats}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_forms_add_workspace_and_user_defaults() {
+        let (root, state, ws) = case_workspace("tagged-form-defaults");
+        let spec = format!(
+            "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //wsa/...\n"
+        );
+        state.write_ok().clients.insert("wsa".to_string(), spec);
+        state.write_ok().users.insert("alice".to_string(), "alice@example.invalid".to_string());
+        let frames = run(&root, &state, &[tagged_args("user-client", &ws, &["-o", "wsa"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        let names: Vec<String> = field_order(record).into_iter().filter(|name| name != "specFormatted").collect();
+        assert!(names.ends_with(&["Type".to_string(), "Backup".to_string()]), "{names:?}");
+        assert_eq!(record.get_str("Type"), Some("writeable"));
+        assert_eq!(record.get_str("Backup"), Some("enable"));
+
+        let frames = run(&root, &state, &[tagged_args("user-user", &ws, &["-o", "alice"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        let names: Vec<String> = field_order(record).into_iter().filter(|name| name != "specFormatted").collect();
+        assert!(names.ends_with(&["Type".to_string(), "AuthMethod".to_string()]), "{names:?}");
+        assert_eq!(record.get_str("Type"), Some("standard"));
+        assert_eq!(record.get_str("AuthMethod"), Some("perforce"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_client_form_roundtrip_keeps_scripted_fields() {
+        let (root, state, ws) = case_workspace("tagged-form-roundtrip");
+        let spec = format!(
+            "Client:\twsa\n\nOwner:\talice\n\nDescription:\tscripted\n\nRoot:\t{ws}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //wsa/...\n"
+        );
+        let _ = run(&root, &state, &[update_spec("dm-UpdateClientSpec", &spec)]);
+        let stored = { state.read_ok().clients.get("wsa").cloned().unwrap_or_default() };
+        assert!(stored.contains("scripted") && stored.contains("View:"), "{stored}");
+        let frames = run(&root, &state, &[tagged_args("user-client", &ws, &["-o", "wsa"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(record.get_str("Description").map(str::trim), Some("scripted"));
+        assert_eq!(record.get_str("Type"), Some("writeable"));
+        assert_eq!(record.get_str("Backup"), Some("enable"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_opened_short_uses_only_the_short_fields() {
+        let (root, state, ws) = case_workspace("tagged-opened-short");
+        let depot = "//depot/x.txt".to_string();
+        let local = format!("{ws}/x.txt");
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        state.write_ok().opened.insert(
+            open_key("wsa", &local),
+            OpenedFile {
+                depot_file: depot,
+                action: "edit".into(),
+                local_file: local,
+                change: 0,
+                client: "wsa".into(),
+                file_type: "text".into(),
+                ..Default::default()
+            },
+        );
+        let frames = run(&root, &state, &[tagged_args("user-opened", &ws, &["-s"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            ["depotFile", "action", "change", "user", "client"]
+        );
+        assert_eq!(record.get_str("change"), Some("default"));
+        assert_eq!(record.get_str("user"), Some("alice"));
+        assert_eq!(record.get_str("client"), Some("wsa"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_status_lists_opened_and_typed_reconcile_records() {
+        let (root, state, ws) = case_workspace("tagged-status");
+        let depot = "//depot/x.txt".to_string();
+        let local = format!("{ws}/x.txt");
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", &depot);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key.clone(), 1);
+            st.have_time.insert(key, 1700000123);
+            st.opened.insert(
+                open_key("wsa", &local),
+                OpenedFile {
+                    depot_file: depot,
+                    action: "edit".into(),
+                    local_file: local.clone(),
+                    change: 0,
+                    client: "wsa".into(),
+                    file_type: "text".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut reply = Message::new();
+        reply
+            .put("func", "server-ReconcileFile")
+            .put("path", local.as_str())
+            .put("status", "same");
+        let newfile = format!("{ws}/newfile.txt");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", newfile.as_str())
+            .put("type0", "ctext");
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-status", &ws, &[]), reply, adds],
+        );
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(records.len(), 2, "{frames:?}");
+        let opened = records.iter().find(|r| r.get_str("depotFile") == Some("//depot/x.txt")).unwrap();
+        assert_eq!(
+            field_order(opened),
+            ["depotFile", "clientFile", "localFile", "workRev", "action", "change", "type"]
+        );
+        assert_eq!(opened.get_str("localFile"), Some("x.txt"));
+        assert_eq!(opened.get_str("change"), Some("default"));
+        let added = records
+            .iter()
+            .find(|r| r.get_str("depotFile") == Some("//depot/newfile.txt"))
+            .unwrap();
+        assert_eq!(
+            field_order(added),
+            ["depotFile", "clientFile", "localFile", "workRev", "action", "type"]
+        );
+        assert_eq!(added.get_str("type"), Some("text"));
+        assert_eq!(added.get_str("localFile"), Some("newfile.txt"));
+
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", format!("{ws}/grouped/one.txt"))
+            .put("type0", "ctext")
+            .put("file1", format!("{ws}/grouped/two.txt"))
+            .put("type1", "ctext");
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-status", &ws, &["-s"]), adds],
+        );
+        let summary = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo") && frame.get_str("depotFile") == Some("//depot/grouped/..."))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(summary),
+            ["depotFile", "clientFile", "localFile", "workRev", "action", "type"]
+        );
+        assert_eq!(summary.get_str("localFile"), Some("grouped/..."));
+        assert_eq!(summary.get_str("workRev"), Some("none"));
+        assert_eq!(summary.get_str("type"), Some("unset"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_status_summary_orders_and_plain_lines() {
+        let (root, state, ws) = case_workspace("tagged-status-order");
+        let opened_depot = "//depot/file.txt".to_string();
+        let opened_local = format!("{ws}/file.txt");
+        let bin_depot = "//depot/bin.dat".to_string();
+        let bin_local = format!("{ws}/bin.dat");
+        let kw_depot = "//depot/kw.txt".to_string();
+        let kw_local = format!("{ws}/kw.txt");
+        for (depot, body) in [(&opened_depot, "f\n"), (&bin_depot, "b\n"), (&kw_depot, "k\n")] {
+            seed_source_file(&root, &state, depot, body.as_bytes(), "add");
+        }
+        {
+            let mut st = state.write_ok();
+            st.opened.insert(
+                open_key("wsa", &opened_local),
+                OpenedFile {
+                    depot_file: opened_depot.clone(),
+                    action: "edit".into(),
+                    local_file: opened_local.clone(),
+                    change: 0,
+                    client: "wsa".into(),
+                    file_type: "text".into(),
+                    ..Default::default()
+                },
+            );
+            for (depot, local) in [(&bin_depot, &bin_local), (&kw_depot, &kw_local)] {
+                let key = have_key("wsa", depot);
+                st.have.insert(key.clone(), local.clone());
+                st.have_rev.insert(key, 1);
+            }
+        }
+        let mut bin_reply = Message::new();
+        bin_reply
+            .put("func", "server-ReconcileFile")
+            .put("path", bin_local.as_str())
+            .put("status", "diff");
+        let mut kw_reply = Message::new();
+        kw_reply
+            .put("func", "server-ReconcileFile")
+            .put("path", kw_local.as_str())
+            .put("status", "missing");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", format!("{ws}/aa/x.txt"))
+            .put("type0", "ctext")
+            .put("file1", format!("{ws}/mid/one.txt"))
+            .put("type1", "ctext")
+            .put("file2", format!("{ws}/znew.txt"))
+            .put("type2", "ctext")
+            .put("file3", format!("{ws}/anew.txt"))
+            .put("type3", "ctext");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                tagged_args("user-status", &ws, &["-s"]),
+                bin_reply,
+                kw_reply,
+                adds.clone(),
+            ],
+        );
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        let depots: Vec<&str> = records
+            .iter()
+            .map(|record| record.get_str("depotFile").unwrap_or(""))
+            .collect();
+        assert_eq!(
+            depots,
+            [
+                "//depot/file.txt",
+                "//depot/aa/...",
+                "//depot/bin.dat",
+                "//depot/kw.txt",
+                "//depot/mid/...",
+                "//depot/anew.txt",
+                "//depot/znew.txt",
+            ],
+            "{frames:?}"
+        );
+
+        let mut plain_bin = Message::new();
+        plain_bin
+            .put("func", "server-ReconcileFile")
+            .put("path", bin_local.as_str())
+            .put("status", "diff");
+        let mut plain_kw = Message::new();
+        plain_kw
+            .put("func", "server-ReconcileFile")
+            .put("path", kw_local.as_str())
+            .put("status", "missing");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-status", &ws, &["-s"]),
+                plain_bin,
+                plain_kw,
+                adds,
+            ],
+        );
+        let plain_rows: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame.get_str("localfile"))
+            .collect();
+        assert_eq!(
+            plain_rows,
+            ["aa/...", "anew.txt", "bin.dat", "kw.txt", "mid/...", "znew.txt"],
+            "{frames:?}"
+        );
+        assert!(frames.iter().any(|frame| frame.get_str("line").is_some_and(|line| line.starts_with("file.txt - submit change"))), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_status_scopes_entries_to_cwd() {
+        let (root, state, ws) = case_workspace("tagged-status-cwd");
+        let sub = format!("{ws}/sub");
+        let local = |path: &str| format!("{ws}/{path}");
+        for (depot, path, action) in [
+            ("//depot/rootopen.txt", "rootopen.txt", "edit"),
+            ("//depot/sub/open.txt", "sub/open.txt", "edit"),
+        ] {
+            seed_source_file(&root, &state, depot, b"body\n", "add");
+            let local_path = local(path);
+            let key = open_key("wsa", &local_path);
+            state.write_ok().opened.insert(
+                key,
+                OpenedFile {
+                    depot_file: depot.into(),
+                    action: action.into(),
+                    local_file: local_path,
+                    change: 0,
+                    client: "wsa".into(),
+                    file_type: "text".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        for (depot, path) in [
+            ("//depot/rootchanged.txt", "rootchanged.txt"),
+            ("//depot/rootdeleted.txt", "rootdeleted.txt"),
+            ("//depot/sub/deep/changed.txt", "sub/deep/changed.txt"),
+            ("//depot/sub/deleted.txt", "sub/deleted.txt"),
+        ] {
+            seed_source_file(&root, &state, depot, b"body\n", "add");
+            let key = have_key("wsa", depot);
+            state.write_ok().have.insert(key.clone(), local(path));
+            state.write_ok().have_rev.insert(key, 1);
+        }
+        let mut changed = Message::new();
+        changed
+            .put("func", "server-ReconcileFile")
+            .put("path", local("sub/deep/changed.txt"))
+            .put("status", "diff");
+        let mut deleted = Message::new();
+        deleted
+            .put("func", "server-ReconcileFile")
+            .put("path", local("sub/deleted.txt"))
+            .put("status", "missing");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", sub.as_str())
+            .put("file0", local("rootnew.txt"))
+            .put("type0", "ctext")
+            .put("file1", local("sub/deep/newdeep.txt"))
+            .put("type1", "ctext")
+            .put("file2", local("sub/newsub.txt"))
+            .put("type2", "ctext");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                tagged_args("user-status", &sub, &[]),
+                changed,
+                deleted,
+                adds,
+            ],
+        );
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        let names: Vec<&str> = records
+            .iter()
+            .map(|record| record.get_str("depotFile").unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "//depot/sub/open.txt",
+                "//depot/sub/deep/changed.txt",
+                "//depot/sub/deleted.txt",
+                "//depot/sub/deep/newdeep.txt",
+                "//depot/sub/newsub.txt",
+            ],
+            "{frames:?}"
+        );
+        let locals: Vec<&str> = records
+            .iter()
+            .map(|record| record.get_str("localFile").unwrap_or(""))
+            .collect();
+        assert_eq!(
+            locals,
+            ["open.txt", "deep/changed.txt", "deleted.txt", "deep/newdeep.txt", "newsub.txt"],
+            "{frames:?}"
+        );
+        assert!(records.iter().all(|record| !record.get_str("depotFile").unwrap_or("").contains("root")), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_upper_a_reconciles_and_opens_files() {
+        let (root, state, ws) = case_workspace("status-A");
+        let edited = "//depot/a.txt".to_string();
+        let deleted = "//depot/b.txt".to_string();
+        let added = "//depot/new.txt".to_string();
+        let a_local = format!("{ws}/a.txt");
+        let b_local = format!("{ws}/b.txt");
+        let new_local = format!("{ws}/new.txt");
+        for depot in [&edited, &deleted] {
+            seed_source_file(&root, &state, depot, b"one\n", "add");
+        }
+        {
+            let mut st = state.write_ok();
+            for (depot, local) in [(&edited, &a_local), (&deleted, &b_local)] {
+                let key = have_key("wsa", depot);
+                st.have.insert(key.clone(), local.clone());
+                st.have_rev.insert(key, 1);
+            }
+        }
+        let mut edit_reply = Message::new();
+        edit_reply
+            .put("func", "server-ReconcileFile")
+            .put("path", a_local.as_str())
+            .put("status", "diff");
+        let mut delete_reply = Message::new();
+        delete_reply
+            .put("func", "server-ReconcileFile")
+            .put("path", b_local.as_str())
+            .put("status", "missing");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", new_local.as_str())
+            .put("type0", "ctext");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                tagged_args("user-status", &ws, &["-A"]),
+                edit_reply,
+                delete_reply,
+                adds,
+            ],
+        );
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(records.len(), 3, "{frames:?}");
+        let by_depot = |depot: &str| {
+            records
+                .iter()
+                .find(|record| record.get_str("depotFile") == Some(depot))
+                .unwrap_or_else(|| panic!("{depot}: {frames:?}"))
+        };
+        for depot in [&edited, &deleted, &added] {
+            assert_eq!(
+                field_order(by_depot(depot)),
+                ["depotFile", "clientFile", "localFile", "workRev", "action", "type"]
+            );
+        }
+        assert_eq!(by_depot(&edited).get_str("action"), Some("edit"));
+        assert_eq!(by_depot(&deleted).get_str("action"), Some("delete"));
+        assert_eq!(by_depot(&added).get_str("action"), Some("add"));
+        assert_eq!(by_depot(&added).get_str("localFile"), Some("new.txt"));
+        let st = state.read_ok();
+        let action = |depot: &str| {
+            st.opened
+                .values()
+                .find(|open| open.depot_file == depot)
+                .map(|open| open.action.as_str())
+        };
+        assert_eq!(action(&edited), Some("edit"));
+        assert_eq!(action(&deleted), Some("delete"));
+        assert_eq!(action(&added), Some("add"));
+        assert_eq!(st.opened.values().find(|open| open.depot_file == added).unwrap().file_type, "text");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_status_rejects_exclusive_option_sets() {
+        let (root, state, ws) = case_workspace("status-invalid");
+        let usage = "Usage: status [ -c changelist# ] [ -A | [ -a -e -d -M ] | [ -s ] ] [ -f -m -I ] [--parallel=N] [files...]";
+        for args in [
+            &["-a", "-s"][..],
+            &["-A", "-s"][..],
+            &["-e", "-s"][..],
+            &["-d", "-s"][..],
+            &["-A", "-a"][..],
+            &["-A", "-e"][..],
+            &["-A", "-d"][..],
+            &["-a", "-e", "-s"][..],
+        ] {
+            let frames = run(&root, &state, &[tagged_args("user-status", &ws, args)]);
+            assert!(frames.iter().any(|frame| frame.get_str("fmt0") == Some(usage)), "{args:?}: {frames:?}");
+            assert!(!frames.iter().any(|frame| frame.func() == Some("client-FstatInfo")), "{args:?}: {frames:?}");
+            assert!(state.read_ok().opened.is_empty(), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_n_is_rejected_without_changing_state() {
+        let (root, state, ws) = case_workspace("status-invalid-n");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let local = format!("{ws}/a.txt");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", &depot);
+            st.have.insert(key.clone(), local);
+            st.have_rev.insert(key, 1);
+        }
+        let usage = "Usage: status [ -c changelist# ] [ -A | [ -a -e -d -M ] | [ -s ] ] [ -f -m -I ] [--parallel=N] [files...]";
+        for args in [&["-n"][..], &["-A", "-n"][..]] {
+            let frames = run(&root, &state, &[tagged_args("user-status", &ws, args)]);
+            assert!(
+                frames.iter().any(|frame| frame.get_str("fmt0") == Some(usage)),
+                "{args:?}: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|frame| frame.get_str("fmt0") == Some("Invalid option: -n.")),
+                "{args:?}: {frames:?}"
+            );
+            assert!(!frames.iter().any(|frame| frame.func() == Some("client-ReconcileEdit")), "{args:?}: {frames:?}");
+            assert!(!frames.iter().any(|frame| frame.func() == Some("client-FstatInfo")), "{args:?}: {frames:?}");
+            assert!(state.read_ok().opened.is_empty(), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_preview_uses_typemap_for_adds() {
+        let (root, state, ws) = case_workspace("status-typemap");
+        state.write_ok().typemap = "text+x //depot/tx/...".to_string();
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", format!("{ws}/tx/x.txt"))
+            .put("type0", "ctext");
+        let frames = run(&root, &state, &[tagged_args("user-status", &ws, &[]), adds]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(record.get_str("depotFile"), Some("//depot/tx/x.txt"));
+        assert_eq!(record.get_str("type"), Some("text+x"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_review_and_verify_fields() {
+        let (root, state, ws) = case_workspace("tagged-review-verify");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.users.insert("alice".to_string(), "alice@example.invalid".to_string());
+            st.user_specs.insert(
+                "alice".to_string(),
+                UserRecord {
+                    name: "alice".into(),
+                    email: "alice@example.invalid".into(),
+                    full_name: "Alice A".into(),
+                    ..Default::default()
+                },
+            );
+            st.changes.insert(
+                1,
+                ChangeRecord {
+                    number: 1,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 5,
+                    description: "first".into(),
+                    files: vec![depot.clone()],
+                    status: "submitted".into(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let frames = run(&root, &state, &[tagged_args("user-review", &ws, &[])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(field_order(record), ["change", "user", "email", "name"]);
+        assert_eq!(record.get_str("change"), Some("1"));
+        assert_eq!(record.get_str("email"), Some("alice@example.invalid"));
+        assert_eq!(record.get_str("name"), Some("Alice A"));
+
+        let frames = run(&root, &state, &[tagged_args("user-verify", &ws, &["//depot/x.txt"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            [
+                "depotFile", "rev", "action", "change", "type", "digest",
+                "fileSize", "expectedDigest", "expectedFileSize"
+            ]
+        );
+        let digest = md5_hex(b"one\n");
+        assert_eq!(record.get_str("rev"), Some("1"));
+        assert_eq!(record.get_str("action"), Some("add"));
+        assert_eq!(record.get_str("change"), Some("1"));
+        assert_eq!(record.get_str("digest"), Some(digest.as_str()));
+        assert_eq!(record.get_str("fileSize"), Some("4"));
+        assert_eq!(record.get_str("expectedDigest"), Some(digest.as_str()));
+        assert_eq!(record.get_str("expectedFileSize"), Some("4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_reports_revisions_options_and_refusals_like_the_reference() {
+        let (root, state, ws) = case_workspace("verify-reference");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/a.txt".into(),
+                move_history_record("text", &[(1, 1, "add", b"a1\n".to_vec())]),
+            );
+            st.files.insert(
+                "//depot/b.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"b1\n".to_vec()),
+                        (2, 2, "edit", b"b2\n".to_vec()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/d.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"d1\n".to_vec()),
+                        (2, 3, "delete", Vec::new()),
+                    ],
+                ),
+            );
+        }
+        let lines = |args: &[&str]| {
+            verify_render(&run(&root, &state, &[cwd_args("user-verify", &ws, args)]))
+        };
+        let raw = |args: &[&str]| {
+            let frames = run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+            frames
+                .iter()
+                .filter_map(|frame| {
+                    let mut line = frame.get_str("fmt0")?.to_string();
+                    for (key, value) in &frame.fields {
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let key = String::from_utf8_lossy(key);
+                        let value = String::from_utf8_lossy(value);
+                        line = line.replace(&format!("%{key}%"), &value);
+                    }
+                    Some(line)
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = format!("//depot/a.txt#1 - add change 1 (text) {}", md5_hex(b"a1\n"));
+        let b2 = format!("//depot/b.txt#2 - edit change 2 (text) {}", md5_hex(b"b2\n"));
+        let b1 = format!("//depot/b.txt#1 - add change 1 (text) {}", md5_hex(b"b1\n"));
+        let d1 = format!("//depot/d.txt#1 - add change 1 (text) {}", md5_hex(b"d1\n"));
+        assert_eq!(lines(&["//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert!(lines(&["-q", "//..."]).is_empty());
+        assert_eq!(lines(&["-m", "1", "//..."]), [a.clone()]);
+        assert_eq!(lines(&["-m", "0", "//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert_eq!(lines(&["-s", "//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert_eq!(lines(&["-v", "//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert_eq!(lines(&["-m", "1", "//depot/b.txt", "//depot/b.txt"]), [b2.clone(), b2.clone()]);
+        assert_eq!(lines(&["//depot/b.txt#1"]), [b1.clone()]);
+        assert_eq!(lines(&["//depot/b.txt#2"]), [b2.clone(), b1.clone()]);
+        assert_eq!(lines(&["//depot/b.txt@=2"]), [b2.clone()]);
+        assert_eq!(
+            lines(&["//depot/b.txt#none"]),
+            ["//depot/b.txt#none - no revision(s) below that revision.".to_string()]
+        );
+        assert_eq!(
+            lines(&["//depot/d.txt#2,#2"]),
+            ["//depot/d.txt#2,#2 - file(s) already have digests.".to_string()]
+        );
+        assert_eq!(lines(&["//depot/nope"]), ["//depot/nope - no such file(s).".to_string()]);
+        assert_eq!(
+            lines(&["-u", "//depot/b.txt"]),
+            ["//depot/b.txt - file(s) already have digests.".to_string()]
+        );
+        assert!(lines(&["--only", "BAD", "//..."]).is_empty());
+        assert_eq!(
+            raw(&[]),
+            [VERIFY_USAGE.to_string(), "Missing/wrong number of arguments.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-Q", "//..."]),
+            [VERIFY_USAGE.to_string(), "Invalid option: -Q.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-m", "abc", "//..."]),
+            [
+                VERIFY_USAGE.to_string(),
+                "Option: -m needs a non-negative integer argument.".to_string(),
+            ]
+        );
+        assert_eq!(raw(&["-u", "-v", "//..."]), [VERIFY_USAGE.to_string()]);
+        assert_eq!(
+            raw(&["-t", "//..."]),
+            ["Verify -t only allowed on replica servers.".to_string()]
+        );
+        assert_eq!(
+            raw(&["--only"]),
+            [VERIFY_USAGE.to_string(), "Option: --only needs argument.".to_string()]
+        );
+        // A changed saved digest is reported as an error-severity row with the
+        // computed digest and survives both filters.
+        {
+            let key = "//depot/b.txt".to_string();
+            state.write_ok().files.get_mut(&key).unwrap().content_digest =
+                "00000000000000000000000000000000".into();
+        }
+        let bad = format!(
+            "//depot/b.txt#2 - edit change 2 (text) {} BAD!",
+            md5_hex(b"b2\n")
+        );
+        for args in [
+            &["-q", "//depot/b.txt"][..],
+            &["--only", "BAD", "//depot/b.txt"][..],
+        ] {
+            let frames = run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+            assert_eq!(verify_render(&frames), [bad.clone()], "{args:?}");
+            let row = frames
+                .iter()
+                .find(|frame| frame.get_str("fmt0") == Some(VERIFY_ERROR_FMT))
+                .unwrap_or_else(|| panic!("{args:?}: {frames:?}"));
+            assert_eq!(row.get_str("code0"), Some(VERIFY_ERROR_CODE), "{args:?}");
+            let severity = (VERIFY_ERROR_CODE.parse::<u32>().unwrap() >> 28) & 0xf;
+            assert_eq!(severity, 3, "{args:?}");
+            assert_eq!(row.get_str("status"), Some("BAD!"), "{args:?}");
+            assert_eq!(row.get_str("digest"), Some(md5_hex(b"b2\n").as_str()), "{args:?}");
+            assert_eq!(row.get_str("expectedDigest"), Some("00000000000000000000000000000000"), "{args:?}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [bad.clone()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        }
+        let only_missing = run(&root, &state, &[cwd_args("user-verify", &ws, &["--only", "MISSING", "//depot/b.txt"])]);
+        assert!(verify_rows(&only_missing).is_empty(), "{only_missing:?}");
+        let (_, stderr, exit) = verify_client_outcome(&only_missing);
+        assert!(stderr.is_empty() && exit == 0, "{only_missing:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn verify_reference_args(func: &str, cwd: &str, args: &[&str]) -> Message {
+        let mut message = cwd_args(func, cwd, args);
+        message.put("prog", "p4");
+        message
+    }
+
+    fn verify_raw_lines(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let mut line = frame.get_str("fmt0")?.to_string();
+                for (key, value) in &frame.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    line = line.replace(&format!("%{key}%"), &value);
+                }
+                Some(line)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verify_selectors_and_archive_warnings_match_reference() {
+        let (root, state, ws) = case_workspace("verify-selectors");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/base.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"base one\n".to_vec()),
+                        (2, 3, "edit", b"base two\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, status) in [(1, "submitted"), (3, "submitted"), (2, "pending")] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + number as i64,
+                        description: format!("change {number}"),
+                        files: vec!["//depot/base.txt".into()],
+                        status: status.into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let check_warning = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 0, "{args:?}");
+        };
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        let b2 = format!("//depot/base.txt#2 - edit change 3 (text) {}", md5_hex(b"base two\n"));
+        let b1 = format!("//depot/base.txt#1 - add change 1 (text) {}", md5_hex(b"base one\n"));
+        assert_eq!(rendered(&["//depot/base.txt"]), [b2.clone(), b1.clone()]);
+        assert_eq!(rendered(&["//depot/base.txt@1"]), [b1.clone()]);
+        assert_eq!(rendered(&["//depot/base.txt@=3"]), [b2.clone()]);
+        check_error(
+            &["//depot/base.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_error(
+            &["//bogus/file.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_warning(
+            &["//depot/base.txt@2020/01/01"],
+            "554768779",
+            "//depot/base.txt@2020/01/01 - no file(s) as of that date.",
+        );
+        check_warning(
+            &["//depot/base.txt#2,#1"],
+            "554768788",
+            "//depot/base.txt#2,#1 - no revision(s) below that revision.",
+        );
+        check_warning(
+            &["//depot/base.txt#none"],
+            "554768788",
+            "//depot/base.txt#none - no revision(s) below that revision.",
+        );
+        check_warning(
+            &["//depot/nope"],
+            "554768759",
+            "//depot/nope - no such file(s).",
+        );
+        check_error(
+            &["//bogus/file.txt"],
+            "838998116",
+            "//bogus/file.txt - must refer to client 'wsa' or a depot.",
+        );
+        let empty = "An empty string is not allowed as a file name.";
+        let frames = go(&[""]);
+        assert_eq!(verify_raw_lines(&frames), [empty.to_string()]);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805378144")));
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+        let frames = go(&["", "//depot/base.txt"]);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805378144")));
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert_eq!(stdout, [b2.clone(), b1.clone()]);
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+
+        check_warning(
+            &["-A", "//depot/base.txt"],
+            "554768759",
+            "//depot/base.txt - file(s) already have digests.",
+        );
+        for (arg, code, line) in [
+            (
+                "//depot/base.txt#2",
+                "554768788",
+                "//depot/base.txt#2 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#none",
+                "554768788",
+                "//depot/base.txt#none - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#0",
+                "554768788",
+                "//depot/base.txt#0 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#9",
+                "554768788",
+                "//depot/base.txt#9 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#2,#1",
+                "554768777",
+                "//depot/base.txt#2,#1 - no revision(s) above that revision.",
+            ),
+            (
+                "//depot/base.txt#1,#2",
+                "554768777",
+                "//depot/base.txt#1,#2 - no revision(s) above that revision.",
+            ),
+            (
+                "//depot/base.txt@=1",
+                "554768778",
+                "//depot/base.txt@=1 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/base.txt@=999",
+                "554768778",
+                "//depot/base.txt@=999 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/base.txt@1",
+                "554768778",
+                "//depot/base.txt@1 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/base.txt@=0",
+                "554768779",
+                "//depot/base.txt@=0 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/base.txt@2026/01/01",
+                "554768779",
+                "//depot/base.txt@2026/01/01 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/base.txt@2030/01/01",
+                "554768779",
+                "//depot/base.txt@2030/01/01 - no file(s) as of that date.",
+            ),
+        ] {
+            check_warning(&["-A", arg], code, line);
+        }
+        check_error(
+            &["-A", "//depot/base.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_error(
+            &["-A", "//depot/base.txt@=2,@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_error(
+            &["-A", "//depot/base.txt#abc"],
+            "822155281",
+            "Invalid revision number 'abc'.",
+        );
+        check_error(
+            &["-A", "//depot/base.txt@abc"],
+            "822351973",
+            "Invalid changelist/client/label/date '@abc'.",
+        );
+        check_error(
+            &["-A", "//bogus/file.txt"],
+            "838998116",
+            "//bogus/file.txt - must refer to client 'wsa' or a depot.",
+        );
+        check_error(
+            &["-A", "//bogus/file.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_warning(
+            &["-A", "//depot/nope"],
+            "554768759",
+            "//depot/nope - file(s) already have digests.",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_pending_selector_ranges_and_unload_unknown_depots_match_reference() {
+        let (root, state, ws) = case_workspace("verify-pending-ranges");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/file.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"file 1\n".to_vec()),
+                        (2, 2, "edit", b"file 2\n".to_vec()),
+                    ],
+                ),
+            );
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 7,
+                    description: "shelf".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![shelved_entry("//depot/file.txt", "edit", b"file shelf\n", 1, "text")],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let check_warning = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 0, "{args:?}");
+        };
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        let f2 = format!("//depot/file.txt#2 - edit change 2 (text) {}", md5_hex(b"file 2\n"));
+        let f1 = format!("//depot/file.txt#1 - add change 1 (text) {}", md5_hex(b"file 1\n"));
+        for arg in ["//depot/file.txt@7", "//depot/file.txt@1,7"] {
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [f2.clone(), f1.clone()], "{arg}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert_eq!(stdout, [f2.clone(), f1.clone()], "{arg}");
+            assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
+        }
+        check_warning(
+            &["//depot/file.txt@7,7"],
+            "554768759",
+            "//depot/file.txt@7,7 - no such file(s).",
+        );
+        let pending = "Can't use a pending changelist number for this command.";
+        for arg in [
+            "//depot/file.txt@=7",
+            "//depot/file.txt@7,@=7",
+            "//depot/file.txt@=7,7",
+        ] {
+            check_error(&[arg], "805378474", pending);
+        }
+        for arg in [
+            "//depot/file.txt@7",
+            "//depot/...@7",
+            "//depot/file.txt@7,7",
+        ] {
+            let line = format!("{arg} - no file(s) at that changelist number.");
+            check_warning(&["-A", arg], "554768778", &line);
+        }
+        check_error(&["-A", "//depot/file.txt@=7"], "805378474", pending);
+        check_warning(
+            &["-U", "//depot/file.txt@7"],
+            "554768759",
+            "//depot/file.txt@7 - no such unloaded client(s), label(s), or task stream(s).",
+        );
+        let frames = go(&["-R", "//depot/file.txt@7"]);
+        assert_eq!(verify_render(&frames), [f2.clone(), f1.clone()]);
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert_eq!(stdout, [f2, f1]);
+        assert!(stderr.is_empty() && exit == 0, "{stderr:?}");
+        for args in [
+            &["-U", "//depot/file.txt@=7"][..],
+            &["-R", "//depot/file.txt@=7"][..],
+        ] {
+            check_error(args, "805378474", pending);
+        }
+        check_error(
+            &["-U", "//bogus/file.txt"],
+            "838998116",
+            "//bogus/file.txt - must refer to client 'wsa' or a depot.",
+        );
+        check_error(
+            &["-U", "//wsbogus/file.txt"],
+            "838998116",
+            "//wsbogus/file.txt - must refer to client 'wsa' or a depot.",
+        );
+        for arg in ["//depot/nope", "//depot/file.txt"] {
+            let line = format!("{arg} - no such unloaded client(s), label(s), or task stream(s).");
+            check_warning(&["-U", arg], "554768759", &line);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_zero_dates_archive_ranges_and_multipart_selectors_match_reference() {
+        let (root, state, ws) = case_workspace("verify-selector-edges");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            let mut file = move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"file 1\n".to_vec()),
+                    (2, 2, "edit", b"file 2\n".to_vec()),
+                    (3, 3, "edit", b"file 3\n".to_vec()),
+                ],
+            );
+            for revision in &mut file.revisions {
+                revision.time = 1_800_000_000;
+            }
+            file.head_time = 1_800_000_000;
+            file.head_mod_time = 1_800_000_000;
+            st.files.insert("//depot/file.txt".into(), file);
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let check_warning = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 0, "{args:?}");
+        };
+        let f3 = format!("//depot/file.txt#3 - edit change 3 (text) {}", md5_hex(b"file 3\n"));
+        let f2 = format!("//depot/file.txt#2 - edit change 2 (text) {}", md5_hex(b"file 2\n"));
+        let f1 = format!("//depot/file.txt#1 - add change 1 (text) {}", md5_hex(b"file 1\n"));
+        for arg in [
+            "//depot/file.txt@0",
+            "//depot/file.txt@=0",
+            "//depot/file.txt@0,0",
+            "//depot/file.txt@2,0",
+            "//depot/file.txt@=0,2",
+            "//depot/file.txt@2026/13/01",
+        ] {
+            let line = format!("{arg} - no file(s) as of that date.");
+            check_warning(&[arg], "554768779", &line);
+        }
+        check_warning(
+            &["-A", "//depot/file.txt@2026/13/01"],
+            "554768779",
+            "//depot/file.txt@2026/13/01 - no file(s) as of that date.",
+        );
+        for arg in [
+            "//depot/file.txt@1,2",
+            "//depot/file.txt@2,3",
+            "//depot/file.txt@1,2,3",
+        ] {
+            let line = format!("{arg} - no revision(s) above those at that changelist number.");
+            check_warning(&["-A", arg], "554768773", &line);
+        }
+        check_warning(
+            &["-A", "//depot/file.txt@1,1"],
+            "554768778",
+            "//depot/file.txt@1,1 - no file(s) at that changelist number.",
+        );
+        check_warning(
+            &["-A", "//depot/file.txt@0,1"],
+            "554768774",
+            "//depot/file.txt@0,1 - no revision(s) after that date.",
+        );
+        check_warning(
+            &["-A", "//depot/file.txt@=0,1"],
+            "554768779",
+            "//depot/file.txt@=0,1 - no file(s) as of that date.",
+        );
+        check_warning(
+            &["-A", "//depot/file.txt@=1,2"],
+            "554768778",
+            "//depot/file.txt@=1,2 - no file(s) at that changelist number.",
+        );
+        check_warning(
+            &["-S", "//depot/file.txt@2026/13/01"],
+            "554768759",
+            "//depot/file.txt@2026/13/01 - no such file(s).",
+        );
+
+        let rows = |arg: &str, expected: &[String]| {
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), expected, "{arg}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert_eq!(stdout, expected, "{arg}");
+            assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
+        };
+        rows("//depot/file.txt@=1,2", &[f1.clone()]);
+        rows("//depot/file.txt@=1,=1", &[f1.clone()]);
+        rows("//depot/file.txt@1,2", &[f2.clone(), f1.clone()]);
+        rows("//depot/file.txt@1,2,3", &[f2.clone(), f1.clone()]);
+        rows("//depot/file.txt@1,3,2", &[f2.clone(), f1.clone()]);
+        rows("//depot/file.txt@=2,3", &[f2.clone()]);
+        rows("//depot/file.txt@1,=2", &[f2.clone()]);
+        rows("//depot/file.txt@=3,3", &[f3.clone()]);
+        check_warning(
+            &["//depot/file.txt@=1,=2"],
+            "554768759",
+            "//depot/file.txt@=1,=2 - no such file(s).",
+        );
+        let files = run(
+            &root,
+            &state,
+            &[verify_reference_args(
+                "user-files",
+                &ws,
+                &["-a", "//depot/file.txt@1,2,3"],
+            )],
+        );
+        assert_eq!(
+            verify_render(&files),
+            [
+                "//depot/file.txt#2 - edit change 2 (text)".to_string(),
+                "//depot/file.txt#1 - add change 1 (text)".to_string(),
+            ]
+        );
+        let files = run(
+            &root,
+            &state,
+            &[verify_reference_args(
+                "user-files",
+                &ws,
+                &["//depot/file.txt@2026/13/01"],
+            )],
+        );
+        assert_eq!(
+            verify_render(&files),
+            ["//depot/file.txt@2026/13/01 - no file(s) as of that date.".to_string()]
+        );
+        assert!(files.iter().any(|frame| frame.get_str("code0") == Some("554768779")));
+        for arg in ["@0", "@=0"] {
+            let files = run(
+                &root,
+                &state,
+                &[verify_reference_args(
+                    "user-files",
+                    &ws,
+                    &["-a", &format!("//depot/file.txt{arg}")],
+                )],
+            );
+            assert_eq!(
+                verify_render(&files),
+                [format!("//depot/file.txt{arg} - no file(s) as of that date.")]
+            );
+            assert!(files.iter().any(|frame| frame.get_str("code0") == Some("554768779")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_archive_selector_warning_classification_matches_reference() {
+        let (root, state, ws) = case_workspace("verify-selector-table");
+        state.write_ok().case_insensitive = false;
+        let go = |typed: &str| {
+            run(
+                &root,
+                &state,
+                &[verify_reference_args(
+                    "user-verify",
+                    &ws,
+                    &["-q", "-A", typed],
+                )],
+            )
+        };
+        let cases = [
+            ("#=2", "554768782", "no file(s) at that revision."),
+            ("#=0", "554768782", "no file(s) at that revision."),
+            ("#=none", "554768782", "no file(s) at that revision."),
+            ("#1,2", "554768777", "no revision(s) above that revision."),
+            ("#2,#3", "554768777", "no revision(s) above that revision."),
+            ("#1,1", "554768777", "no revision(s) above that revision."),
+            ("#>2", "554768777", "no revision(s) above that revision."),
+            ("#>=2", "554768777", "no revision(s) above that revision."),
+            ("#<2", "554768788", "no revision(s) below that revision."),
+            ("#<=2", "554768788", "no revision(s) below that revision."),
+            ("#<1,2", "554768788", "no revision(s) below that revision."),
+            ("#<=1,2", "554768788", "no revision(s) below that revision."),
+            ("#=head", "554768758", "file(s) already have digests."),
+            ("#=have", "554768760", "file(s) not on client."),
+            ("#=none,2", "554768782", "no file(s) at that revision."),
+            ("#=head,2", "554768788", "no revision(s) below that revision."),
+            ("#=head,4", "554768788", "no revision(s) below that revision."),
+            ("#=have,2", "554768760", "file(s) not on client."),
+            ("#=have,4", "554768760", "file(s) not on client."),
+            ("#=0,2", "554768782", "no file(s) at that revision."),
+            ("#=2,3", "554768782", "no file(s) at that revision."),
+            ("#2,3", "554768777", "no revision(s) above that revision."),
+            ("#2,#none", "554768777", "no revision(s) above that revision."),
+            ("#0", "554768788", "no revision(s) below that revision."),
+            ("#none", "554768788", "no revision(s) below that revision."),
+            ("#2", "554768788", "no revision(s) below that revision."),
+            ("@>2", "554768773", "no revision(s) above those at that changelist number."),
+            ("@>=2", "554768773", "no revision(s) above those at that changelist number."),
+            ("@1,2", "554768773", "no revision(s) above those at that changelist number."),
+            ("@>1,3", "554768773", "no revision(s) above those at that changelist number."),
+            ("@3,1", "554768773", "no revision(s) above those at that changelist number."),
+            ("@<2", "554768784", "no revision(s) below those at that changelist number."),
+            ("@2", "554768778", "no file(s) at that changelist number."),
+            ("@=2", "554768778", "no file(s) at that changelist number."),
+            ("@<=2", "554768778", "no file(s) at that changelist number."),
+            ("@1,1", "554768778", "no file(s) at that changelist number."),
+            ("@=1,2", "554768778", "no file(s) at that changelist number."),
+            ("@=1,=2", "554768778", "no file(s) at that changelist number."),
+            ("@0", "554768779", "no file(s) as of that date."),
+            ("@=0", "554768779", "no file(s) as of that date."),
+            ("@now", "554768779", "no file(s) as of that date."),
+            ("@=now", "554768779", "no file(s) as of that date."),
+            ("@2026/12/31", "554768779", "no file(s) as of that date."),
+            ("@=2026/12/31", "554768779", "no file(s) as of that date."),
+            ("@<=2026/12/31", "554768779", "no file(s) as of that date."),
+            ("@<2026/12/31", "554768785", "no revision(s) before that date."),
+            ("@<now", "554768785", "no revision(s) before that date."),
+            ("@>2026/12/31", "554768774", "no revision(s) after that date."),
+            ("@>=2026/12/31", "554768774", "no revision(s) after that date."),
+            ("@>now", "554768774", "no revision(s) after that date."),
+            ("@0,1", "554768774", "no revision(s) after that date."),
+            ("@=0,1", "554768779", "no file(s) as of that date."),
+            ("@<0,1", "554768785", "no revision(s) before that date."),
+            ("@<=0,1", "554768779", "no file(s) as of that date."),
+            ("@>0,1", "554768774", "no revision(s) after that date."),
+            ("@>=0,1", "554768774", "no revision(s) after that date."),
+        ];
+        for (selector, code, text) in cases {
+            let typed = format!("//depot/nope{selector}");
+            let frames = go(&typed);
+            assert_eq!(
+                verify_render(&frames),
+                [format!("{typed} - {text}")],
+                "{selector}: {frames:#?}"
+            );
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{selector}: {frames:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_archive_missing_path_selectors_match_reference() {
+        let (root, state, ws) = case_workspace("verify-archive-missing");
+        state.write_ok().case_insensitive = false;
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".into(),
+                client: "wsa".into(),
+                time: 7,
+                description: "shelf".into(),
+                files: Vec::new(),
+                status: "shelved".into(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let check_warning = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 0, "{args:?}");
+        };
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        for (arg, code, line) in [
+            (
+                "//depot/nope@=1",
+                "554768778",
+                "//depot/nope@=1 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope#2",
+                "554768788",
+                "//depot/nope#2 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/nope@1,2",
+                "554768773",
+                "//depot/nope@1,2 - no revision(s) above those at that changelist number.",
+            ),
+            (
+                "//depot/nope@0",
+                "554768779",
+                "//depot/nope@0 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope@=0",
+                "554768779",
+                "//depot/nope@=0 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope@2026/13/01",
+                "554768779",
+                "//depot/nope@2026/13/01 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope@7",
+                "554768778",
+                "//depot/nope@7 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope@7,7",
+                "554768778",
+                "//depot/nope@7,7 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope#1,#2",
+                "554768777",
+                "//depot/nope#1,#2 - no revision(s) above that revision.",
+            ),
+            (
+                "//depot/nope@=999",
+                "554768778",
+                "//depot/nope@=999 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope@2026/01/32",
+                "554768779",
+                "//depot/nope@2026/01/32 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope",
+                "554768759",
+                "//depot/nope - file(s) already have digests.",
+            ),
+        ] {
+            check_warning(&["-A", arg], code, line);
+        }
+        check_error(
+            &["-A", "//depot/nope@=7"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        for arg in [
+            "//bogus/nope@=1",
+            "//bogus/nope#2",
+            "//bogus/nope@1,2",
+            "//bogus/nope@0",
+            "//bogus/nope@7",
+            "//bogus/nope",
+        ] {
+            check_error(
+                &["-A", arg],
+                "838998116",
+                "//bogus/nope - must refer to client 'wsa' or a depot.",
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_date_selector_bounds_match_reference() {
+        let (root, state, ws) = case_workspace("verify-date-bounds");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            let mut file = move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"file 1\n".to_vec()),
+                    (2, 2, "edit", b"file 2\n".to_vec()),
+                ],
+            );
+            for revision in &mut file.revisions {
+                revision.time = 1_800_000_000;
+            }
+            file.head_time = 1_800_000_000;
+            file.head_mod_time = 1_800_000_000;
+            st.files.insert("//depot/file.txt".into(), file);
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let f2 = format!("//depot/file.txt#2 - edit change 2 (text) {}", md5_hex(b"file 2\n"));
+        let f1 = format!("//depot/file.txt#1 - add change 1 (text) {}", md5_hex(b"file 1\n"));
+        let rows = |arg: &str| {
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [f2.clone(), f1.clone()], "{arg}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert_eq!(stdout, [f2.clone(), f1.clone()], "{arg}");
+            assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
+        };
+        crate::datetime::with_timezone("UTC", || {
+            for arg in [
+                "//depot/file.txt@2026/01/01:1000000:00:00",
+                "//depot/file.txt@2026/01/01:1000000000:00:00",
+                "//depot/file.txt@2026/01/01:00:1000000000:00",
+                "//depot/file.txt@2026/01/01:00:00:1000000000",
+                "//depot/file.txt@2026/01/01:2147483647:00:00",
+                "//depot/file.txt@2147483647/01/01",
+                "//depot/file.txt@2026/01/2147483647",
+                "//depot/file.txt@2026/2147483647/01",
+                "//depot/file.txt@2026/2147483648/01",
+                "//depot/file.txt@1970/01/32",
+                "//depot/file.txt@1969/12/32",
+            ] {
+                rows(arg);
+            }
+            for arg in [
+                "//depot/file.txt@2026/01/01:1000000000000:00:00",
+                "//depot/file.txt@2026/01/01:00:1000000000000:00",
+                "//depot/file.txt@2026/01/01:2147483648:00:00",
+                "//depot/file.txt@2026/01/01:00:2147483648:00",
+                "//depot/file.txt@2147483648/01/01",
+                "//depot/file.txt@2026/01/2147483648",
+                "//depot/file.txt@1969/12/31:23:59:59",
+            ] {
+                let line = format!("Invalid changelist/client/label/date '{arg}'.");
+                let line = line.replace("//depot/file.txt", "");
+                let frames = go(&[arg]);
+                assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+                assert!(
+                    frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")),
+                    "{arg}: {frames:?}"
+                );
+                let (stdout, stderr, exit) = verify_client_outcome(&frames);
+                assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+                assert_eq!(stderr, [line], "{arg}");
+                assert_eq!(exit, 1, "{arg}");
+            }
+            for arg in [
+                "//depot/file.txt@2026/01/01:00:00:1000000000000",
+                "//depot/file.txt@2026/01/01:4294967295:00:00",
+                "//depot/file.txt@2026/01/01:4294967296:00:00",
+                "//depot/file.txt@1970/01/01",
+                "//depot/file.txt@1970/01/01:00:00:00",
+            ] {
+                let line = format!("{arg} - no file(s) as of that date.");
+                let frames = go(&[arg]);
+                assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+                assert!(
+                    frames.iter().any(|frame| frame.get_str("code0") == Some("554768779")),
+                    "{arg}: {frames:?}"
+                );
+                let (stdout, stderr, exit) = verify_client_outcome(&frames);
+                assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+                assert_eq!(stderr, [line], "{arg}");
+                assert_eq!(exit, 0, "{arg}");
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_epoch_timezone_boundaries_match_reference() {
+        let (root, state, ws) = case_workspace("verify-epoch-tz");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            let mut file = move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"file 1\n".to_vec()),
+                    (2, 2, "edit", b"file 2\n".to_vec()),
+                ],
+            );
+            for revision in &mut file.revisions {
+                revision.time = 1_800_000_000;
+            }
+            file.head_time = 1_800_000_000;
+            file.head_mod_time = 1_800_000_000;
+            st.files.insert("//depot/file.txt".into(), file);
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let f2 = format!("//depot/file.txt#2 - edit change 2 (text) {}", md5_hex(b"file 2\n"));
+        let f1 = format!("//depot/file.txt#1 - add change 1 (text) {}", md5_hex(b"file 1\n"));
+        let rows = |arg: &str| {
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [f2.clone(), f1.clone()], "{arg}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert_eq!(stdout, [f2.clone(), f1.clone()], "{arg}");
+            assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
+        };
+        let warning = |arg: &str| {
+            let line = format!("{arg} - no file(s) as of that date.");
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some("554768779")),
+                "{arg}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+            assert_eq!(stderr, [line], "{arg}");
+            assert_eq!(exit, 0, "{arg}");
+        };
+        let error = |arg: &str| {
+            let line = format!("Invalid changelist/client/label/date '{}'.", &arg[arg.find('@').unwrap()..]);
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")),
+                "{arg}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+            assert_eq!(stderr, [line], "{arg}");
+            assert_eq!(exit, 1, "{arg}");
+        };
+        crate::datetime::with_timezone("UTC", || {
+            warning("//depot/file.txt@1970/01/01:00:00:00");
+            error("//depot/file.txt@1969/12/31:23:59:59");
+            rows("//depot/file.txt@1970/01/32");
+            rows("//depot/file.txt@1969/12/32");
+        });
+        if std::path::Path::new("/usr/share/zoneinfo/Europe/London").is_file() {
+            crate::datetime::with_timezone("Europe/London", || {
+                for arg in [
+                    "//depot/file.txt@1970/01/01:00:00:00",
+                    "//depot/file.txt@1970/01/01:00:00:01",
+                    "//depot/file.txt@1970/01/01:00:59:59",
+                ] {
+                    error(arg);
+                }
+                let line = "Invalid changelist/client/label/date '@1970/01/01:00:59:59'.";
+                let frames = go(&["-A", "//depot/file.txt@1970/01/01:00:59:59"]);
+                assert_eq!(verify_render(&frames), [line.to_string()]);
+                assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")));
+                let (_, stderr, exit) = verify_client_outcome(&frames);
+                assert_eq!(stderr, [line.to_string()]);
+                assert_eq!(exit, 1);
+                let files = run(
+                    &root,
+                    &state,
+                    &[verify_reference_args(
+                        "user-files",
+                        &ws,
+                        &["//depot/file.txt@1970/01/01:00:59:59"],
+                    )],
+                );
+                assert_eq!(verify_render(&files), [line.to_string()]);
+                assert!(files.iter().any(|frame| frame.get_str("code0") == Some("822351973")));
+                warning("//depot/file.txt@1970/01/01:01:00:00");
+                warning("//depot/file.txt@1970/01/01:01:00:01");
+                rows("//depot/file.txt@1970/01/32");
+                rows("//depot/file.txt@1969/12/32");
+            });
+        }
+        if std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            crate::datetime::with_timezone("America/New_York", || {
+                error("//depot/file.txt@1969/12/31:18:59:59");
+                warning("//depot/file.txt@1969/12/31:19:00:00");
+                warning("//depot/file.txt@1970/01/01:00:00:00");
+                rows("//depot/file.txt@1970/01/32");
+                rows("//depot/file.txt@1969/12/32");
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_shelf_paths_selectors_revisions_and_deletes_match_reference() {
+        let (root, state, ws) = case_workspace("verify-shelf-matrix");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/base.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"base one\n".to_vec()),
+                        (2, 3, "edit", b"base two\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, status) in [(1, "submitted"), (3, "submitted")] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + number as i64,
+                        description: format!("change {number}"),
+                        files: vec!["//depot/base.txt".into()],
+                        status: status.into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            st.changes.insert(
+                2,
+                ChangeRecord {
+                    number: 2,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 1_700_000_002,
+                    description: "shelf two".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![
+                        shelved_entry("//depot/base.txt", "edit", b"shelf base two\n", 1, "text"),
+                        shelved_entry("//depot/new.txt", "add", b"shelf new two\n", 0, "text"),
+                        shelved_entry("//depot/del.txt", "delete", b"", 1, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.changes.insert(
+                4,
+                ChangeRecord {
+                    number: 4,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 1_700_000_004,
+                    description: "shelf four".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![
+                        shelved_entry("//depot/base.txt", "edit", b"shelf base four\n", 2, "text"),
+                        shelved_entry("//depot/new2.txt", "add", b"shelf new2 four\n", 0, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let row = |depot: &str, rev: &str, action: &str, change: u32, digest: String| {
+            format!("{depot}{rev} - {action} change {change} (text) {digest}")
+        };
+        let base4 = row(
+            "//depot/base.txt",
+            "#2",
+            "edit",
+            4,
+            md5_hex(b"shelf base four\n"),
+        );
+        let base2 = row(
+            "//depot/base.txt",
+            "#1",
+            "edit",
+            2,
+            md5_hex(b"shelf base two\n"),
+        );
+        let new2 = row("//depot/new.txt", "#none", "add", 2, md5_hex(b"shelf new two\n"));
+        let new4 = row("//depot/new2.txt", "#none", "add", 4, md5_hex(b"shelf new2 four\n"));
+        assert_eq!(rendered(&["-S", "//depot/base.txt"]), [base4.clone(), base2.clone()]);
+        assert_eq!(rendered(&["-S", "base.txt"]), [base4.clone(), base2.clone()]);
+        assert_eq!(rendered(&["-S", "//depot/new.txt"]), [new2.clone()]);
+        assert_eq!(
+            rendered(&["-S", "//depot/del.txt"]),
+            ["//depot/del.txt - no such file(s).".to_string()]
+        );
+        assert_eq!(
+            rendered(&["-S", "//depot/del.txt@=2"]),
+            ["//depot/del.txt@=2 - no such file(s).".to_string()]
+        );
+        assert_eq!(
+            rendered(&["-S", "//depot/..."]),
+            [base4.clone(), base2.clone(), new2.clone(), new4.clone()]
+        );
+        assert_eq!(rendered(&["-S", "@=2"]), [base2.clone(), new2.clone()]);
+        assert_eq!(rendered(&["-S", "//...@=4"]), [base4.clone(), new4.clone()]);
+        assert_eq!(rendered(&["-S", "//depot/base.txt@=2"]), [base2.clone()]);
+        assert_eq!(rendered(&["-S", "//depot/base.txt@=4"]), [base4.clone()]);
+        assert_eq!(rendered(&["-S", "//wsa/base.txt@=2"]), [base2.clone()]);
+        assert_eq!(rendered(&["-S", "-m", "1", "//..."]), [base4.clone()]);
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        for arg in [
+            "//depot/base.txt@=1",
+            "//depot/base.txt@=3",
+            "//depot/base.txt@=999",
+            "//depot/base.txt@=0",
+            "//depot/base.txt@=2026/01/01",
+            "//depot/base.txt@=2,4",
+            "//depot/base.txt@=2,@=4",
+            "//depot/base.txt@=4,@=4",
+            "//depot/base.txt@=7,@=7",
+            "//depot/base.txt#1,#2",
+        ] {
+            check_error(
+                &["-S", arg],
+                "805378146",
+                "A revision range cannot be used here.",
+            );
+        }
+        for arg in ["//depot/base.txt@2026/01/01", "//depot/base.txt#1"] {
+            let line = format!("{arg} - no such file(s).");
+            let frames = go(&["-S", arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("554768759")));
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty());
+            assert_eq!(stderr, [line]);
+            assert_eq!(exit, 0);
+        }
+        check_error(
+            &["-S", "//depot/base.txt@=abc"],
+            "822351973",
+            "Invalid changelist/client/label/date '@=abc'.",
+        );
+        check_error(
+            &["-S", "//depot/base.txt@abc"],
+            "822351973",
+            "Invalid changelist/client/label/date '@abc'.",
+        );
+        for (arg, path) in [
+            ("//bogus/file.txt", "//bogus/file.txt"),
+            ("//bogus/file.txt@=2", "//bogus/file.txt"),
+            ("//wsbogus/base.txt@=2", "//wsbogus/base.txt"),
+        ] {
+            let line = format!("{path} - must refer to client 'wsa' or a depot.");
+            check_error(&["-S", arg], "838998116", &line);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_error_rows_missing_content_and_blob_removal_match_reference() {
+        let (root, state, ws) = case_workspace("verify-error-rows");
+        state.write_ok().case_insensitive = false;
+        let root_s = root.to_string_lossy().into_owned();
+        let blob_one = write_blob(&root_s, b"one\n").unwrap();
+        let blob_two = write_blob(&root_s, b"two\n").unwrap();
+        let blob_shelf = write_blob(&root_s, b"shelf\n").unwrap();
+        seed_source_file(&root, &state, "//depot/shelf.txt", b"base\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/b.txt".into(),
+                FileRecord {
+                    head_rev: 2,
+                    head_action: "edit".into(),
+                    head_type: "text".into(),
+                    head_time: 2,
+                    head_change: 2,
+                    head_mod_time: 2,
+                    content: Vec::new(),
+                    content_id: blob_two.clone(),
+                    content_size: 4,
+                    content_digest: md5_hex(b"two\n"),
+                    revisions: vec![
+                        Revision {
+                            rev: 1,
+                            action: "add".into(),
+                            change: 1,
+                            time: 1,
+                            content: Vec::new(),
+                            content_id: blob_one.clone(),
+                            content_size: 4,
+                            content_digest: md5_hex(b"one\n"),
+                        },
+                        Revision {
+                            rev: 2,
+                            action: "edit".into(),
+                            change: 2,
+                            time: 2,
+                            content: Vec::new(),
+                            content_id: blob_two.clone(),
+                            content_size: 4,
+                            content_digest: md5_hex(b"two\n"),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+            st.files.insert(
+                "//depot/blank.txt".into(),
+                FileRecord {
+                    head_rev: 1,
+                    head_action: "add".into(),
+                    head_type: "text".into(),
+                    head_time: 1,
+                    head_change: 1,
+                    head_mod_time: 1,
+                    content: Vec::new(),
+                    content_id: String::new(),
+                    content_size: 7,
+                    content_digest: "ABCDEF0123456789ABCDEF0123456789".into(),
+                    revisions: vec![Revision {
+                        rev: 1,
+                        action: "add".into(),
+                        change: 1,
+                        time: 1,
+                        content: Vec::new(),
+                        content_id: String::new(),
+                        content_size: 7,
+                        content_digest: "ABCDEF0123456789ABCDEF0123456789".into(),
+                    }],
+                    ..Default::default()
+                },
+            );
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 7,
+                    description: "shelf".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![ShelvedFile {
+                        depot_file: "//depot/shelf.txt".into(),
+                        action: "edit".into(),
+                        content: Vec::new(),
+                        content_id: blob_shelf.clone(),
+                        content_size: 6,
+                        content_digest: md5_hex(b"shelf\n"),
+                        base_rev: 1,
+                        file_type: "text".into(),
+                        moved: String::new(),
+                    }],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let state = Arc::new(RwLock::new(load_state(&root_s).unwrap()));
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let check_error = |frames: &[Message],
+                           line: &str,
+                           code: &str,
+                           status: Option<&str>,
+                           digest: &str,
+                           expected: &str,
+                           size: &str| {
+            assert_eq!(verify_render(frames), [line.to_string()], "{frames:?}");
+            let row = frames
+                .iter()
+                .find(|frame| frame.get_str("fmt0") == Some(VERIFY_ERROR_FMT))
+                .unwrap_or_else(|| panic!("{frames:?}"));
+            assert_eq!(row.get_str("code0"), Some(code), "{frames:?}");
+            if let Some(status) = status {
+                assert_eq!(row.get_str("status"), Some(status), "{frames:?}");
+            }
+            assert_eq!(row.get_str("digest"), Some(digest), "{frames:?}");
+            assert_eq!(row.get_str("expectedDigest"), Some(expected), "{frames:?}");
+            assert_eq!(row.get_str("fileSize"), Some(size), "{frames:?}");
+            assert_eq!(row.get_str("expectedFileSize"), Some(size), "{frames:?}");
+            let (stdout, stderr, exit) = verify_client_outcome(frames);
+            assert!(stdout.is_empty(), "{frames:?}");
+            assert_eq!(stderr, [line.to_string()], "{frames:?}");
+            assert_eq!(exit, 1, "{frames:?}");
+        };
+        let b2 = format!("//depot/b.txt#2 - edit change 2 (text) {}", md5_hex(b"two\n"));
+        let b1 = format!("//depot/b.txt#1 - add change 1 (text) {}", md5_hex(b"one\n"));
+        assert_eq!(rendered(&["//depot/b.txt"]), [b2.clone(), b1.clone()]);
+
+        state.write_ok().files.get_mut(&"//depot/b.txt".to_string()).unwrap().content_digest =
+            "00000000000000000000000000000000".into();
+        let bad = format!("//depot/b.txt#2 - edit change 2 (text) {} BAD!", md5_hex(b"two\n"));
+        for args in [
+            &["-q", "//depot/b.txt"][..],
+            &["--only", "BAD", "//depot/b.txt"][..],
+        ] {
+            let frames = go(args);
+            check_error(
+                &frames,
+                &bad,
+                VERIFY_ERROR_CODE,
+                Some("BAD!"),
+                &md5_hex(b"two\n"),
+                "00000000000000000000000000000000",
+                "4",
+            );
+        }
+        let frames = go(&["--only", "MISSING", "//depot/b.txt"]);
+        assert!(verify_render(&frames).is_empty(), "{frames:?}");
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty() && stderr.is_empty() && exit == 0, "{frames:?}");
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-verify", &ws, &["--only", "BAD", "//depot/b.txt"])],
+        );
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            [
+                "depotFile", "rev", "action", "change", "type", "digest",
+                "fileSize", "status", "expectedDigest", "expectedFileSize"
+            ]
+        );
+        assert_eq!(record.get_str("rev"), Some("2"));
+        assert_eq!(record.get_str("change"), Some("2"));
+        assert_eq!(record.get_str("status"), Some("BAD!"));
+        assert_eq!(record.get_str("digest"), Some(md5_hex(b"two\n").as_str()));
+        assert_eq!(record.get_str("expectedDigest"), Some("00000000000000000000000000000000"));
+        assert!(!frames.iter().any(|frame| frame.get_str("fmt0") == Some(VERIFY_ERROR_FMT)));
+        let mut hello = Message::new();
+        hello
+            .put("func", "protocol")
+            .put("client", "wsa")
+            .put("user", "alice")
+            .put("tag", "")
+            .put("specstring", "");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                hello,
+                cwd_args("user-verify", &ws, &["--only", "BAD", "//depot/b.txt"]),
+            ],
+        );
+        let msg = frames
+            .iter()
+            .find(|frame| frame.get_str("code0") == Some(VERIFY_ERROR_CODE))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(msg.func(), Some("client-Message"));
+        assert_eq!(msg.get_str("fmt0"), Some(VERIFY_ERROR_FMT));
+        assert_eq!(msg.get_str("depotRev"), Some("#2"));
+        assert_eq!(msg.get_str("change"), Some("change 2"));
+        assert_eq!(msg.get_str("status"), Some("BAD!"));
+        assert_eq!(msg.get_str("digest"), Some(md5_hex(b"two\n").as_str()));
+        assert_eq!(msg.get_str("expectedDigest"), Some("00000000000000000000000000000000"));
+
+        state.write_ok().files.get_mut(&"//depot/b.txt".to_string()).unwrap().content_digest = md5_hex(b"two\n");
+        std::fs::remove_file(blob_path(&root_s, &blob_two).unwrap()).unwrap();
+        content_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let missing = format!(
+            "//depot/b.txt#2 - edit change 2 (text) {} MISSING!",
+            md5_hex(b"two\n")
+        );
+        for args in [
+            &["-q", "//depot/b.txt#2"][..],
+            &["--only", "MISSING", "//depot/b.txt#2"][..],
+        ] {
+            let frames = go(args);
+            check_error(
+                &frames,
+                &missing,
+                VERIFY_ERROR_CODE,
+                Some("MISSING!"),
+                &md5_hex(b"two\n"),
+                &md5_hex(b"two\n"),
+                "4",
+            );
+        }
+        let frames = go(&["--only", "BAD", "//depot/b.txt#2"]);
+        assert!(verify_render(&frames).is_empty(), "{frames:?}");
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty() && stderr.is_empty() && exit == 0, "{frames:?}");
+        let blank = "//depot/blank.txt#1 - add change 1 (text) ABCDEF0123456789ABCDEF0123456789 MISSING!";
+        let frames = go(&["//depot/blank.txt"]);
+        check_error(
+            &frames,
+            blank,
+            VERIFY_ERROR_CODE,
+            Some("MISSING!"),
+            "ABCDEF0123456789ABCDEF0123456789",
+            "ABCDEF0123456789ABCDEF0123456789",
+            "7",
+        );
+
+        let shelf_ok = format!("//depot/shelf.txt#1 - edit change 7 (text) {}", md5_hex(b"shelf\n"));
+        assert_eq!(rendered(&["-S", "//depot/shelf.txt@=7"]), [shelf_ok]);
+        state.write_ok().changes.get_mut(&7).unwrap().shelved[0].content_digest =
+            "00000000000000000000000000000000".into();
+        let shelf_bad = format!(
+            "//depot/shelf.txt#1 - edit change 7 (text) {} BAD!",
+            md5_hex(b"shelf\n")
+        );
+        let frames = go(&["-S", "--only", "BAD", "//depot/shelf.txt@=7"]);
+        check_error(
+            &frames,
+            &shelf_bad,
+            VERIFY_ERROR_CODE,
+            Some("BAD!"),
+            &md5_hex(b"shelf\n"),
+            "00000000000000000000000000000000",
+            "6",
+        );
+        state.write_ok().changes.get_mut(&7).unwrap().shelved[0].content_digest = md5_hex(b"shelf\n");
+        std::fs::remove_file(blob_path(&root_s, &blob_shelf).unwrap()).unwrap();
+        content_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let shelf_missing = format!(
+            "//depot/shelf.txt#1 - edit change 7 (text) {} MISSING!",
+            md5_hex(b"shelf\n")
+        );
+        let frames = go(&["-S", "-q", "//depot/shelf.txt@=7"]);
+        check_error(
+            &frames,
+            &shelf_missing,
+            VERIFY_ERROR_CODE,
+            Some("MISSING!"),
+            &md5_hex(b"shelf\n"),
+            &md5_hex(b"shelf\n"),
+            "6",
+        );
+        {
+            let mut st = state.write_ok();
+            let entry = &mut st.changes.get_mut(&7).unwrap().shelved[0];
+            entry.content = Vec::new();
+            entry.content_id.clear();
+            entry.content_size = 6;
+            entry.content_digest = md5_hex(b"shelf\n");
+        }
+        let frames = go(&["-S", "--only", "MISSING", "//depot/shelf.txt@=7"]);
+        check_error(
+            &frames,
+            &shelf_missing,
+            VERIFY_ERROR_CODE,
+            Some("MISSING!"),
+            &md5_hex(b"shelf\n"),
+            &md5_hex(b"shelf\n"),
+            "6",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_options_match_reference_grammar_and_conflicts() {
+        let (root, state, ws) = case_workspace("verify-options");
+        state.write_ok().case_insensitive = false;
+        seed_source_file(&root, &state, "//depot/a.txt", b"a\n", "add");
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let raw = |args: &[&str]| verify_raw_lines(&go(args));
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let row = format!("//depot/a.txt#1 - add change 1 (text) {}", md5_hex(b"a\n"));
+        let usage = VERIFY_USAGE.to_string();
+        let r_usage = VERIFY_R_USAGE.to_string();
+        let integer = |option: &str| {
+            format!("Option: {option} needs a non-negative integer argument.")
+        };
+        let missing_arg = |option: &str| format!("Option: {option} needs argument.");
+        assert_eq!(raw(&["-m"]), [usage.clone(), missing_arg("-m")]);
+        assert_eq!(raw(&["-b"]), [usage.clone(), missing_arg("-b")]);
+        assert_eq!(raw(&["--compressed"]), [usage.clone(), missing_arg("--compressed")]);
+        assert_eq!(raw(&["--only"]), [usage.clone(), missing_arg("--only")]);
+        for (args, option) in [
+            (&["-m", "//depot/a.txt"][..], "-m"),
+            (&["-m", "-q", "//depot/a.txt"][..], "-m"),
+            (&["-m", "1 ", "//depot/a.txt"][..], "-m"),
+            (&["-m", "-1", "//depot/a.txt"][..], "-m"),
+            (&["-m", "0x2", "//depot/a.txt"][..], "-m"),
+            (&["-m", "+ 1", "//depot/a.txt"][..], "-m"),
+            (&["-m", "+", "//depot/a.txt"][..], "-m"),
+            (&["-m", "++1", "//depot/a.txt"][..], "-m"),
+            (&["-b", "//depot/a.txt"][..], "-b"),
+            (&["-b", "-1", "//depot/a.txt"][..], "-b"),
+            (&["--compressed", "//depot/a.txt"][..], "--compressed"),
+            (&["--compressed=", "//depot/a.txt"][..], "--compressed"),
+        ] {
+            assert_eq!(
+                raw(args),
+                [usage.clone(), integer(option)],
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["-m", "+2", "//depot/a.txt"][..],
+            &["-m", " 1", "//depot/a.txt"][..],
+            &["-m2", "//depot/a.txt"][..],
+            &["-m+2", "//depot/a.txt"][..],
+            &["-b", "+1", "//depot/a.txt"][..],
+            &["-b2", "//depot/a.txt"][..],
+            &["--compressed", "+1", "//depot/a.txt"][..],
+            &["--compressed", " 1", "//depot/a.txt"][..],
+            &["--compressed=2", "//depot/a.txt"][..],
+        ] {
+            assert_eq!(rendered(args), [row.clone()], "{args:?}");
+        }
+        assert_eq!(rendered(&["-m", " 1", "//depot/a.txt"]), [row.clone()]);
+        assert_eq!(
+            raw(&["--", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: --.".to_string()]
+        );
+        let after_operand = |args: &[&str]| {
+            let frames = go(args);
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            (verify_render(&frames), stdout, stderr, exit)
+        };
+        let (lines, stdout, stderr, exit) = after_operand(&["//depot/a.txt", "-q"]);
+        assert_eq!(lines, [row.clone(), "-q - no such file(s).".to_string()]);
+        assert_eq!(stdout, [row.clone()]);
+        assert_eq!(stderr, ["-q - no such file(s).".to_string()]);
+        assert_eq!(exit, 0);
+        let (lines, stdout, stderr, exit) = after_operand(&["//depot/a.txt", "-m", "1"]);
+        assert_eq!(
+            lines,
+            [
+                row.clone(),
+                "-m - no such file(s).".to_string(),
+                "1 - no such file(s).".to_string(),
+            ]
+        );
+        assert_eq!(stdout, [row.clone()]);
+        assert_eq!(
+            stderr,
+            ["-m - no such file(s).".to_string(), "1 - no such file(s).".to_string()]
+        );
+        assert_eq!(exit, 0);
+        let (lines, _, _, _) = after_operand(&["//depot/a.txt", "--only", "BAD"]);
+        assert_eq!(
+            lines,
+            [
+                row.clone(),
+                "--only - no such file(s).".to_string(),
+                "BAD - no such file(s).".to_string(),
+            ]
+        );
+        assert_eq!(
+            raw(&["-ab", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: -ab.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-qa", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: -a.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-qab", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: -ab.".to_string()]
+        );
+        assert_eq!(
+            raw(&["--bogus", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: --bogus.".to_string()]
+        );
+        let empty = "An empty string is not allowed as a file name.";
+        let frames = go(&[""]);
+        assert_eq!(verify_raw_lines(&frames), [empty.to_string()]);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805378144")));
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+        let frames = go(&["", "//depot/a.txt"]);
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert_eq!(stdout, [row.clone()]);
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+
+        for flags in [
+            &["-U", "-S"][..],
+            &["-S", "-U"][..],
+            &["-U", "-A"][..],
+            &["-A", "-U"][..],
+            &["-S", "-A"][..],
+            &["-A", "-S"][..],
+            &["-u", "-v"][..],
+            &["-u", "-z"][..],
+            &["-v", "-z"][..],
+            &["-u", "--only", "BAD"][..],
+            &["-v", "--only", "BAD"][..],
+            &["-S", "-u"][..],
+            &["-S", "-z"][..],
+            &["-S", "-Z"][..],
+            &["-S", "-r"][..],
+            &["-U", "-r"][..],
+            &["-A", "-r"][..],
+            &["-Z", "-A"][..],
+            &["-Z", "-S"][..],
+            &["-Z", "-s"][..],
+            &["-Z", "-X"][..],
+            &["-Z", "-z"][..],
+            &["-Z", "-u"][..],
+            &["-Z", "-v"][..],
+            &["-Z", "--only", "BAD"][..],
+            &["-r"][..],
+            &["-t", "-u"][..],
+            &["-t", "-v"][..],
+            &["-S", "-A", "-R"][..],
+            &["-R", "-v", "--only", "BAD"][..],
+            &["-R", "-r"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            assert_eq!(raw(&args), [usage.clone()], "{flags:?}");
+        }
+        for flags in [
+            &["-R", "-U"][..],
+            &["-R", "-A"][..],
+            &["-R", "-S"][..],
+            &["-R", "-Z"][..],
+            &["-R", "-t"][..],
+            &["-R", "-u"][..],
+            &["-R", "-z"][..],
+            &["-S", "-R"][..],
+            &["-U", "-R"][..],
+            &["-t", "-R", "-Z"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            assert_eq!(raw(&args), [r_usage.clone()], "{flags:?}");
+        }
+        for flags in [
+            &["-R", "-v"][..],
+            &["-R", "-q"][..],
+            &["-R", "-m", "1"][..],
+            &["-R", "--only", "BAD"][..],
+            &["-R", "-s"][..],
+            &["-R", "-X"][..],
+            &["-R", "-b", "1"][..],
+            &["-R", "--compressed", "0"][..],
+            &["-S", "-v"][..],
+            &["-S", "-q"][..],
+            &["-S", "-b", "1"][..],
+            &["-S", "-m", "1"][..],
+            &["-S", "-X"][..],
+            &["-S", "-s"][..],
+            &["-S", "--only", "BAD"][..],
+            &["-S", "--compressed", "0"][..],
+            &["-A", "-u"][..],
+            &["-A", "-v"][..],
+            &["-A", "-z"][..],
+            &["-A", "-q"][..],
+            &["-A", "-s"][..],
+            &["-A", "-X"][..],
+            &["-A", "-b", "1"][..],
+            &["-A", "-m", "1"][..],
+            &["-A", "--only", "BAD"][..],
+            &["-A", "--compressed", "0"][..],
+            &["-U", "-u"][..],
+            &["-U", "-v"][..],
+            &["-U", "-z"][..],
+            &["-U", "-q"][..],
+            &["-U", "-s"][..],
+            &["-U", "-X"][..],
+            &["-U", "-b", "1"][..],
+            &["-U", "-m", "1"][..],
+            &["-U", "--only", "BAD"][..],
+            &["-U", "-Z"][..],
+            &["-U", "--compressed", "0"][..],
+            &["-Z", "-q"][..],
+            &["-Z", "-U"][..],
+            &["-Z", "-m", "1"][..],
+            &["-Z", "-b", "1"][..],
+            &["-Z", "--compressed", "0"][..],
+            &["-z"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            let lines = raw(&args);
+            assert!(
+                !lines.contains(&usage) && !lines.contains(&r_usage),
+                "{flags:?}: {lines:?}"
+            );
+        }
+        assert_eq!(rendered(&["-Z", "-U", "//depot/a.txt"]), [row.clone()]);
+        for flags in [
+            &["-t", "-Z"][..],
+            &["-t", "-z"][..],
+            &["-t", "-S"][..],
+            &["-t", "-A"][..],
+            &["-t", "-U"][..],
+            &["-t", "--only", "BAD"][..],
+            &["-t", "-s"][..],
+            &["-t", "-X"][..],
+            &["-t", "-b", "1"][..],
+            &["-t", "-m", "1"][..],
+            &["-t", "--compressed", "0"][..],
+            &["-t", "-r"][..],
+            &["-t", "-q"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            assert_eq!(
+                raw(&args),
+                ["Verify -t only allowed on replica servers.".to_string()],
+                "{flags:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn verify_shelf_fixture(
+        tag: &str,
+        global: bool,
+    ) -> (std::path::PathBuf, Arc<RwLock<State>>, String) {
+        let (root, state, ws) = case_workspace(tag);
+        state.write_ok().case_insensitive = false;
+        seed_source_file(&root, &state, "//depot/dir.txt", b"dir head\n", "add");
+        seed_source_file(&root, &state, "//depot/open.txt", b"open head\n", "add");
+        seed_source_file(&root, &state, "//depot/secret.txt", b"secret head\n", "add");
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".into(),
+                client: "wsa".into(),
+                time: 0,
+                description: "shelf".into(),
+                files: Vec::new(),
+                status: "shelved".into(),
+                shelved: vec![
+                    shelved_entry("//depot/dir.txt", "edit", b"dir shelf\n", 1, "text"),
+                    shelved_entry("//depot/open.txt", "edit", b"open shelf\n", 1, "text"),
+                    shelved_entry("//depot/secret.txt", "edit", b"secret shelf\n", 1, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global,
+                unsubmitted: false,
+            },
+        );
+        (root, state, ws)
+    }
+
+    fn verify_rows(frames: &[Message]) -> Vec<(String, String)> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let fmt = frame.get_str("fmt0")?;
+                if fmt != VERIFY_ROW_FMT && fmt != VERIFY_ERROR_FMT {
+                    return None;
+                }
+                Some((
+                    frame.get_str("depotFile")?.to_string(),
+                    frame.get_str("digest")?.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    fn has_verify_message(frames: &[Message], fmt: &str, field: &str, value: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame.get_str("fmt0") == Some(fmt) && frame.get_str(field) == Some(value)
+        })
+    }
+
+    fn has_verify_fmt(frames: &[Message], fmt: &str) -> bool {
+        frames.iter().any(|frame| frame.get_str("fmt0") == Some(fmt))
+    }
+
+    fn verify_render_frame(frame: &Message) -> Option<String> {
+        let mut line = frame.get_str("fmt0")?.to_string();
+        loop {
+            let Some(start) = line.find('[') else { break };
+            let Some(end) = line[start..].find(']').map(|at| start + at) else { break };
+            let inner = line[start + 1..end].to_string();
+            let chosen = if let Some((left, right)) = inner.split_once('|') {
+                let empty = left
+                    .split('%')
+                    .enumerate()
+                    .any(|(at, part)| at % 2 == 1 && frame.get_str(part).is_none_or(str::is_empty));
+                if empty { right } else { left }
+            } else {
+                let empty = inner
+                    .split('%')
+                    .enumerate()
+                    .any(|(at, part)| at % 2 == 1 && frame.get_str(part).is_none_or(str::is_empty));
+                if empty { "" } else { inner.as_str() }
+            };
+            line.replace_range(start..=end, chosen);
+        }
+        Some(line)
+    }
+
+    fn verify_render(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let mut line = verify_render_frame(frame)?;
+                for (key, value) in &frame.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    line = line.replace(&format!("%{key}%"), &value);
+                }
+                Some(line)
+            })
+            .collect()
+    }
+
+    fn verify_client_outcome(frames: &[Message]) -> (Vec<String>, Vec<String>, i32) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit = 0;
+        for frame in frames {
+            let Some(code) = frame.get_str("code0") else { continue };
+            let Ok(number) = code.parse::<u32>() else { continue };
+            let severity = (number >> 28) & 0xf;
+            let Some(line) = verify_render_frame(frame) else { continue };
+            let line = frame.fields.iter().fold(line, |mut text, (key, value)| {
+                if key.is_empty() {
+                    return text;
+                }
+                let key = String::from_utf8_lossy(key);
+                let value = String::from_utf8_lossy(value);
+                text = text.replace(&format!("%{key}%"), &value);
+                text
+            });
+            match severity {
+                0 | 1 => stdout.push(line),
+                2 => stderr.push(line),
+                _ => {
+                    stderr.push(line);
+                    exit = 1;
+                }
+            }
+        }
+        (stdout, stderr, exit)
+    }
+
+    #[test]
+    fn verify_shelf_and_paths_apply_file_permissions_without_leaks() {
+        let (root, state, ws) = verify_shelf_fixture("verify-protected-list", false);
+        // Admin on //... but list/read revoked on secret after shelving.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user alice * //...\nread user alice * -//depot/secret.txt\n"
+                .to_string();
+        let go = |args: &[&str]| run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+        let rows = |args: &[&str]| verify_rows(&go(args));
+        let dir = ("//depot/dir.txt".to_string(), md5_hex(b"dir shelf\n"));
+        let open = ("//depot/open.txt".to_string(), md5_hex(b"open shelf\n"));
+        assert_eq!(rows(&["-S", "//...@=7"]), [dir.clone(), open.clone()]);
+        assert_eq!(rows(&["-S", "@=7"]), [dir.clone(), open.clone()]);
+        assert_eq!(rows(&["-S", "//depot/open.txt@=7"]), [open.clone()]);
+        let denied = go(&["-S", "//depot/secret.txt@=7"]);
+        assert!(verify_rows(&denied).is_empty(), "{denied:?}");
+        assert!(has_verify_message(
+            &denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt@=7"
+        ), "{denied:?}");
+        let pattern = go(&["-S", "//depot/s*@=7"]);
+        assert!(verify_rows(&pattern).is_empty(), "{pattern:?}");
+        assert!(has_verify_message(
+            &pattern,
+            "%pattern% - no such file(s).",
+            "pattern",
+            "//depot/s*@=7"
+        ), "{pattern:?}");
+        let quiet = go(&["-S", "-q", "//depot/open.txt@=7"]);
+        assert!(verify_rows(&quiet).is_empty() && !has_verify_fmt(&quiet, "%pattern% - protected namespace - access denied."), "{quiet:?}");
+        let quiet_denied = go(&["-S", "-q", "//depot/secret.txt@=7"]);
+        assert!(verify_rows(&quiet_denied).is_empty(), "{quiet_denied:?}");
+        assert!(has_verify_message(
+            &quiet_denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt@=7"
+        ), "{quiet_denied:?}");
+
+        // Regular verify and -A follow the same list-access gate.
+        assert_eq!(rows(&["//..."]), [
+            ("//depot/dir.txt".to_string(), md5_hex(b"dir head\n")),
+            ("//depot/open.txt".to_string(), md5_hex(b"open head\n")),
+        ]);
+        let regular_denied = go(&["//depot/secret.txt"]);
+        assert!(verify_rows(&regular_denied).is_empty(), "{regular_denied:?}");
+        assert!(has_verify_message(
+            &regular_denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt"
+        ), "{regular_denied:?}");
+        let regular_pattern = go(&["//depot/s*"]);
+        assert!(verify_rows(&regular_pattern).is_empty(), "{regular_pattern:?}");
+        assert!(has_verify_message(
+            &regular_pattern,
+            "%pattern% - no such file(s).",
+            "pattern",
+            "//depot/s*"
+        ), "{regular_pattern:?}");
+        let archive_denied = go(&["-A", "//depot/secret.txt"]);
+        assert!(has_verify_message(
+            &archive_denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt"
+        ), "{archive_denied:?}");
+        let archive_open = go(&["-A", "//depot/open.txt"]);
+        assert!(has_verify_message(
+            &archive_open,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//depot/open.txt"
+        ), "{archive_open:?}");
+        let archive_all = go(&["-A", "//..."]);
+        assert!(has_verify_message(
+            &archive_all,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//..."
+        ), "{archive_all:?}");
+        let archive_pattern = go(&["-A", "//depot/s*"]);
+        assert!(has_verify_message(
+            &archive_pattern,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//depot/s*"
+        ), "{archive_pattern:?}");
+        for args in [&["-A", "//...@=7"][..], &["-A", "@=7"][..]] {
+            let frames = go(args);
+            assert!(has_verify_fmt(
+                &frames,
+                "Can't use a pending changelist number for this command."
+            ), "{args:?}: {frames:?}");
+            assert!(frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805378474")
+            }), "{args:?}: {frames:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_denied_read_right_and_per_file_admin_fail_closed() {
+        let (root, state, ws) = verify_shelf_fixture("verify-protected-rights", false);
+        let go = |args: &[&str]| run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+        let dir = ("//depot/dir.txt".to_string(), md5_hex(b"dir shelf\n"));
+        let open = ("//depot/open.txt".to_string(), md5_hex(b"open shelf\n"));
+        // The reference leaks a digest when only =read is denied to an admin;
+        // fail closed here with the permission refusal instead.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user alice * //...\n=read user alice * -//depot/secret.txt\n"
+                .to_string();
+        assert_eq!(verify_rows(&go(&["-S", "//...@=7"])), [dir.clone(), open.clone()]);
+        for args in [
+            &["-S", "//depot/secret.txt@=7"][..],
+            &["//depot/secret.txt"][..],
+            &["-A", "//depot/secret.txt"][..],
+        ] {
+            let frames = go(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_message(
+                &frames,
+                "[%argc% - no|No] permission for operation on file(s).",
+                "argc",
+                args[args.len() - 1]
+            ), "{args:?}: {frames:?}");
+        }
+
+        // Admin rights on some paths only: other readable paths are refused.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user alice * //depot/open.txt\nadmin user alice * //depot/dir.txt\n"
+                .to_string();
+        assert_eq!(verify_rows(&go(&["-S", "//...@=7"])), [dir, open]);
+        for args in [
+            &["-S", "//depot/s*@=7"][..],
+            &["-S", "//depot/secret.txt@=7"][..],
+            &["//depot/s*"][..],
+            &["//depot/secret.txt"][..],
+            &["-A", "//depot/s*"][..],
+            &["-A", "//depot/secret.txt"][..],
+        ] {
+            let frames = go(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_message(
+                &frames,
+                "[%argc% - no|No] permission for operation on file(s).",
+                "argc",
+                args[args.len() - 1]
+            ), "{args:?}: {frames:?}");
+        }
+        let archive_all = go(&["-A", "//..."]);
+        assert!(has_verify_message(
+            &archive_all,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//..."
+        ), "{archive_all:?}");
+
+        // No admin grant anywhere refuses the command itself.
+        state.write_ok().protects = "write user * * //...\n".to_string();
+        for args in [
+            &["-S", "//...@=7"][..],
+            &["//..."][..],
+            &["-A", "//..."][..],
+        ] {
+            let frames = go(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_fmt(&frames, "You don't have permission for this operation."), "{args:?}: {frames:?}");
+            assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805705769")), "{args:?}: {frames:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_global_shelf_keeps_per_file_protections() {
+        let (root, state, ws) = verify_shelf_fixture("verify-protected-global", true);
+        let wsb = root.join("wsb");
+        std::fs::create_dir_all(&wsb).unwrap();
+        let wsb_s = wsb.to_string_lossy().into_owned();
+        state.write_ok().clients.insert(
+            "wsb".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsb\n\nOwner:\tbob\n\nRoot:\t{wsb_s}\n\nView:\n\t//depot/... //wsb/...\n"
+            ),
+        );
+        let bob = |args: &[&str]| {
+            let mut frame = request("user-verify", "bob", "wsb");
+            frame.put("cwd", wsb_s.as_str());
+            for arg in args {
+                frame.put("", *arg);
+            }
+            run(&root, &state, &[frame])
+        };
+        // A global shelf visible to bob still checks admin access per file.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user bob * //depot/open.txt\nadmin user bob * //depot/dir.txt\n"
+                .to_string();
+        assert_eq!(verify_rows(&bob(&["-S", "//...@=7"])), [
+            ("//depot/dir.txt".to_string(), md5_hex(b"dir shelf\n")),
+            ("//depot/open.txt".to_string(), md5_hex(b"open shelf\n")),
+        ]);
+        let denied = bob(&["-S", "//depot/secret.txt@=7"]);
+        assert!(verify_rows(&denied).is_empty(), "{denied:?}");
+        assert!(has_verify_message(
+            &denied,
+            "[%argc% - no|No] permission for operation on file(s).",
+            "argc",
+            "//depot/secret.txt@=7"
+        ), "{denied:?}");
+
+        // A global shelf with a file bob cannot read stays hidden as a whole.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user bob * //...\nread user bob * -//depot/secret.txt\n"
+                .to_string();
+        for args in [
+            &["-S", "//...@=7"][..],
+            &["-S", "//depot/open.txt@=7"][..],
+        ] {
+            let frames = bob(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_message(
+                &frames,
+                "%path% - no such file(s).",
+                "path",
+                args[1]
+            ), "{args:?}: {frames:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = ws;
+    }
+
+    #[test]
+    fn undo_first_revision_submit_leaves_no_dangling_state() {
+        let (root, state, ws) = case_workspace("undo-first-state");
+        state.write_ok().case_insensitive = false;
+        let depot = "//depot/x.txt".to_string();
+        let local = format!("{ws}/x.txt");
+        std::fs::write(&local, b"two\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                depot.clone(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, description, time) in [(1, "first", 1_700_000_001i64), (2, "second", 1_700_000_002)] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time,
+                        description: description.into(),
+                        files: vec![depot.clone()],
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            st.next_change = 3;
+            let key = have_key("wsa", &depot);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key.clone(), 2);
+            st.have_time.insert(key, 1_700_000_002);
+        }
+        let preview = run(&root, &state, &[cwd_args("user-undo", &ws, &["-n", "//depot/x.txt#1"])]);
+        assert_eq!(
+            message_lines(&preview),
+            [format!("{depot}#1 - opened for delete")]
+        );
+        assert!(state.read_ok().opened.is_empty(), "preview opened files");
+        assert_eq!(state.read_ok().have_rev.get(&have_key("wsa", &depot)), Some(&2));
+
+        let mut taken = Message::new();
+        taken.put("func", "dm-IntegFile");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-undo", &ws, &["//depot/x.txt#1"]), taken],
+        );
+        assert_eq!(message_lines(&frames), [format!("{depot}#1 - opened for delete")]);
+        assert!(frames.iter().any(|frame| {
+            frame.func() == Some("client-DeleteFile") && frame.get_str("path") == Some(local.as_str())
+        }));
+        std::fs::remove_file(&local).unwrap();
+        {
+            let st = state.read_ok();
+            let opened = st
+                .opened
+                .values()
+                .find(|open| open.depot_file == depot)
+                .expect("undo opened the file");
+            assert_eq!(opened.action, "delete");
+            assert_eq!(opened.change, 0);
+            let key = have_key("wsa", &depot);
+            assert_eq!(st.have_rev.get(&key), Some(&1), "workspace has the undone revision");
+            assert!(st.resolves.is_empty(), "undo delete created a resolve record");
+            assert!(st.credits.is_empty(), "undo delete created a credit record");
+            assert_eq!(st.changes.len(), 2);
+            assert_eq!(st.next_change, 3);
+        }
+        let open_text = rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-a"])]));
+        assert!(
+            open_text.contains(&format!("{depot}#1 - delete default change (text)")),
+            "{open_text}"
+        );
+
+        let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+        answer.put("path", local.as_str()).put("status", "missing");
+        let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+        sent.put("handle", "submit");
+        let commit = cwd_args("dm-CommitSubmit", &ws, &[]);
+        let submit = cwd_args("user-submit", &ws, &["-d", "undo first"]);
+        let frames = run(&root, &state, &[submit, answer, sent, commit]);
+        let said = rendered_messages(&frames);
+        assert!(said.contains("delete //depot/x.txt#3"), "{said}");
+        assert!(said.contains("Change 3 submitted."), "{said}");
+        {
+            let st = state.read_ok();
+            let record = st.files.get(&depot).expect("history remains");
+            assert_eq!((record.head_rev, record.head_action.as_str()), (3, "delete"));
+            assert_eq!(
+                record
+                    .revisions
+                    .iter()
+                    .map(|rev| (rev.rev, rev.action.as_str(), rev.change))
+                    .collect::<Vec<_>>(),
+                vec![(1, "add", 1), (2, "edit", 2), (3, "delete", 3)]
+            );
+            assert!(st.opened.is_empty(), "submit left open state");
+            assert!(st.resolves.is_empty(), "submit left resolve state");
+            assert!(st.credits.is_empty(), "submit left credit state");
+            assert!(
+                st.have.is_empty() && st.have_rev.is_empty() && st.have_time.is_empty(),
+                "submit left have state"
+            );
+            assert!(!st.changes.contains_key(&4), "a pending change was left behind");
+        }
+        let changes = rendered_messages(&run(&root, &state, &[cwd_args("user-changes", &ws, &[])]));
+        assert!(changes.contains("Change 3 on "), "{changes}");
+        assert!(changes.contains("'undo first'"), "{changes}");
+        assert!(changes.contains("Change 2 on "), "{changes}");
+        assert!(changes.contains("Change 1 on "), "{changes}");
+        assert!(!changes.contains("pending"), "{changes}");
+        let pending = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-changes", &ws, &["-s", "pending"])],
+        ));
+        assert!(pending.trim().is_empty(), "{pending}");
+        let resolve = rendered_messages(&run(&root, &state, &[cwd_args("user-resolve", &ws, &["-n"])]));
+        assert!(resolve.contains("file(s) to resolve."), "{resolve}");
+        let verified = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-verify", &ws, &["-q", "//..."])],
+        ));
+        assert!(verified.trim().is_empty(), "{verified}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_first_change_opens_its_files_and_clears_state_after_submit() {
+        let (root, state, ws) = case_workspace("undo-first-change-state");
+        state.write_ok().case_insensitive = false;
+        let a = "//depot/a.txt".to_string();
+        let b = "//depot/b.txt".to_string();
+        let (la, lb) = (format!("{ws}/a.txt"), format!("{ws}/b.txt"));
+        std::fs::write(&la, b"a1\n").unwrap();
+        std::fs::write(&lb, b"b2\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                a.clone(),
+                move_history_record("text", &[(1, 1, "add", b"a1\n".to_vec())]),
+            );
+            st.files.insert(
+                b.clone(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"b1\n".to_vec()),
+                        (2, 2, "edit", b"b2\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, description, time) in [(1, "first", 1_700_000_001i64), (2, "second", 1_700_000_002)] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time,
+                        description: description.into(),
+                        files: vec![a.clone(), b.clone()],
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            st.next_change = 3;
+            for (depot, local, rev) in [(&a, &la, 1u32), (&b, &lb, 2u32)] {
+                let key = have_key("wsa", depot);
+                st.have.insert(key.clone(), local.clone());
+                st.have_rev.insert(key.clone(), rev);
+                st.have_time.insert(key, 1_700_000_002);
+            }
+        }
+        let mut acks: Vec<Message> = (0..2)
+            .map(|_| {
+                let mut ack = Message::new();
+                ack.put("func", "dm-IntegFile");
+                ack
+            })
+            .collect();
+        let mut talk = vec![cwd_args("user-undo", &ws, &["//depot/...@=1"])];
+        talk.append(&mut acks);
+        let frames = run(&root, &state, &talk);
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{a}#1 - opened for delete"),
+                format!("{b}#1 - opened for delete"),
+            ]
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.func() == Some("client-DeleteFile"))
+                .count(),
+            2,
+            "undo asks the client to remove both open copies"
+        );
+        std::fs::remove_file(&la).unwrap();
+        std::fs::remove_file(&lb).unwrap();
+        {
+            let st = state.read_ok();
+            assert_eq!(st.opened.len(), 2);
+            assert!(st.opened.values().all(|open| open.action == "delete" && open.change == 0));
+            assert_eq!(st.have_rev.get(&have_key("wsa", &a)), Some(&1));
+            assert_eq!(st.have_rev.get(&have_key("wsa", &b)), Some(&1));
+            assert!(st.resolves.is_empty(), "undo first change left a resolve record");
+            assert!(st.credits.is_empty(), "undo first change left a credit record");
+        }
+        let mut talk = vec![cwd_args("user-submit", &ws, &["-d", "undo first change"])];
+        for local in [&la, &lb] {
+            let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+            answer.put("path", local.as_str()).put("status", "missing");
+            talk.push(answer);
+            let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+            sent.put("handle", "submit");
+            talk.push(sent);
+        }
+        talk.push(cwd_args("dm-CommitSubmit", &ws, &[]));
+        let frames = run(&root, &state, &talk);
+        let said = rendered_messages(&frames);
+        assert!(said.contains("delete //depot/a.txt#2"), "{said}");
+        assert!(said.contains("delete //depot/b.txt#3"), "{said}");
+        assert!(said.contains("Change 3 submitted."), "{said}");
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                (st.files[&a].head_rev, st.files[&a].head_action.as_str()),
+                (2, "delete")
+            );
+            assert_eq!(
+                (st.files[&b].head_rev, st.files[&b].head_action.as_str()),
+                (3, "delete")
+            );
+            assert!(st.opened.is_empty(), "submit left open state");
+            assert!(st.resolves.is_empty(), "submit left resolve state");
+            assert!(st.credits.is_empty(), "submit left credit state");
+            assert!(st.have.is_empty() && st.have_rev.is_empty(), "submit left have state");
+            assert!(!st.changes.contains_key(&4), "a pending change was left behind");
+            assert_eq!(st.changes[&3].description, "undo first change");
+        }
+        let changes = rendered_messages(&run(&root, &state, &[cwd_args("user-changes", &ws, &[])]));
+        assert!(changes.contains("Change 3 on "), "{changes}");
+        assert!(changes.contains("'undo first change'"), "{changes}");
+        assert!(!changes.contains("pending"), "{changes}");
+        let resolve = rendered_messages(&run(&root, &state, &[cwd_args("user-resolve", &ws, &["-n"])]));
+        assert!(resolve.contains("file(s) to resolve."), "{resolve}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_first_revision_keeps_integration_history_without_dangling_state() {
+        let (root, state, ws) = case_workspace("undo-first-credit");
+        state.write_ok().case_insensitive = false;
+        let src = "//depot/src.txt".to_string();
+        let dst = "//depot/dst.txt".to_string();
+        let local = format!("{ws}/dst.txt");
+        std::fs::write(&local, b"s\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                src.clone(),
+                move_history_record("text", &[(1, 1, "add", b"s\n".to_vec())]),
+            );
+            st.files.insert(
+                dst.clone(),
+                move_history_record("text", &[(1, 1, "branch", b"s\n".to_vec())]),
+            );
+            integrate::record(
+                &mut st,
+                &dst,
+                1,
+                integrate::Credit {
+                    how: "branch".into(),
+                    file: src.clone(),
+                    file_start: 1,
+                    file_end: 1,
+                    ..Default::default()
+                },
+            );
+            st.changes.insert(
+                1,
+                ChangeRecord {
+                    number: 1,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 1_700_000_001,
+                    description: "seed".into(),
+                    files: vec![src.clone(), dst.clone()],
+                    status: "submitted".into(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.next_change = 2;
+            let key = have_key("wsa", &dst);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key.clone(), 1);
+            st.have_time.insert(key, 1_700_000_001);
+        }
+        let before = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-integrated", &ws, &["//depot/dst.txt"])],
+        ));
+        assert!(
+            before.contains("//depot/dst.txt#1 - branch from //depot/src.txt#1"),
+            "{before}"
+        );
+        let mut taken = Message::new();
+        taken.put("func", "dm-IntegFile");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-undo", &ws, &["//depot/dst.txt#1"]), taken],
+        );
+        assert_eq!(message_lines(&frames), [format!("{dst}#1 - opened for delete")]);
+        std::fs::remove_file(&local).unwrap();
+        {
+            let st = state.read_ok();
+            assert!(st.opened.values().all(|open| open.depot_file == dst && open.action == "delete"));
+            assert_eq!(st.opened.len(), 1);
+            assert!(st.resolves.is_empty(), "undo created a resolve record");
+            assert_eq!(st.credits.len(), 2, "undo added or removed integration credits");
+        }
+        let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+        answer.put("path", local.as_str()).put("status", "missing");
+        let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+        sent.put("handle", "submit");
+        let commit = cwd_args("dm-CommitSubmit", &ws, &[]);
+        let submit = cwd_args("user-submit", &ws, &["-d", "undo branch"]);
+        let frames = run(&root, &state, &[submit, answer, sent, commit]);
+        assert!(rendered_messages(&frames).contains("delete //depot/dst.txt#2"));
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                (st.files[&dst].head_rev, st.files[&dst].head_action.as_str()),
+                (2, "delete")
+            );
+            assert!(st.opened.is_empty(), "submit left open state");
+            assert!(st.resolves.is_empty(), "submit left resolve state");
+            assert!(st.have.is_empty() && st.have_rev.is_empty(), "submit left have state");
+            assert_eq!(st.credits.len(), 2, "submit changed the integration history");
+            let dst_credits = &st.credits[&dst];
+            assert_eq!(dst_credits.len(), 1);
+            assert_eq!(
+                (dst_credits[0].how.as_str(), dst_credits[0].file.as_str()),
+                ("branch", src.as_str())
+            );
+        }
+        let after = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-integrated", &ws, &["//depot/dst.txt"])],
+        ));
+        assert!(
+            after.contains("//depot/dst.txt#1 - branch from //depot/src.txt#1"),
+            "{after}"
+        );
+        assert!(!after.contains("undid"), "{after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_resolve_and_resolved_fields() {
+        let (root, state, ws) = case_workspace("tagged-resolve");
+        let depot = "//depot/x.txt".to_string();
+        let local = format!("{ws}/x.txt");
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.resolves.insert(
+                resolve_key("wsa", &depot),
+                ResolveRecord {
+                    depot: depot.clone(),
+                    client: "wsa".into(),
+                    local: local.clone(),
+                    action: "sync".into(),
+                    source_depot: depot.clone(),
+                    source_rev: 2,
+                    base_rev: 1,
+                    created: unix_now(),
+                    ..Default::default()
+                },
+            );
+        }
+        let frames = run(&root, &state, &[tagged_args("user-resolve", &ws, &["-n"])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            [
+                "clientFile", "fromFile", "startFromRev", "endFromRev",
+                "resolveType", "resolveFlag", "contentResolveType"
+            ]
+        );
+        assert_eq!(record.get_str("clientFile"), Some(local.as_str()));
+        assert_eq!(record.get_str("startFromRev"), Some("1"));
+        assert_eq!(record.get_str("endFromRev"), Some("2"));
+        assert_eq!(record.get_str("resolveFlag"), Some("c"));
+        assert_eq!(record.get_str("contentResolveType"), Some("3waytext"));
+
+        state.write_ok().resolves.get_mut(&resolve_key("wsa", &depot)).unwrap().resolved = true;
+        state.write_ok().resolves.get_mut(&resolve_key("wsa", &depot)).unwrap().accepted = "target".into();
+        let frames = run(&root, &state, &[tagged_args("user-resolved", &ws, &[])]);
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            [
+                "path", "toFile", "fromFile", "startToRev", "endToRev",
+                "startFromRev", "endFromRev", "how", "resolveType"
+            ]
+        );
+        assert_eq!(record.get_str("toFile"), Some("//wsa/x.txt"));
+        assert_eq!(record.get_str("startFromRev"), Some("#1"));
+        assert_eq!(record.get_str("endFromRev"), Some("#2"));
+        assert_eq!(record.get_str("how"), Some("ignored"));
+        assert_eq!(record.get_str("resolveType"), Some("content"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_resolve_take_modes_report_two_way_raw_type() {
+        for (label, kind, first, second) in [
+            ("text", "text", &b"one\n"[..], &b"two\n"[..]),
+            ("binary", "binary", &b"a\0b"[..], &b"a\0c"[..]),
+        ] {
+            for flag in ["-at", "-ay"] {
+                let (root, state, ws) =
+                    case_workspace(&format!("tagged-resolve-{label}-{}", flag.trim_start_matches('-')));
+                let depot = "//depot/x".to_string();
+                let local = format!("{ws}/x");
+                seed_source_file(&root, &state, &depot, first, "add");
+                let root_s = root.to_string_lossy().into_owned();
+                let content_id = write_blob(&root_s, second).unwrap();
+                {
+                    let mut st = state.write_ok();
+                    let file = st.files.get_mut(&depot).unwrap();
+                    file.head_type = kind.to_string();
+                    file.head_rev = 2;
+                    file.content = second.to_vec();
+                    file.content_id = content_id;
+                    file.content_size = second.len() as u64;
+                    file.content_digest = md5_hex(second);
+                }
+                state.write_ok().resolves.insert(
+                    resolve_key("wsa", &depot),
+                    ResolveRecord {
+                        depot: depot.clone(),
+                        client: "wsa".into(),
+                        local: local.clone(),
+                        action: "sync".into(),
+                        source_depot: depot.clone(),
+                        source_rev: 2,
+                        base_rev: 1,
+                        created: unix_now(),
+                        ..Default::default()
+                    },
+                );
+                let mut request = tagged_args("user-resolve", &ws, &[flag]);
+                request.put("prog", "p4");
+                let mut resolved = Message::new();
+                resolved.put("func", "dm-ResolvedFile");
+                let mut flush = cwd_args("flush2", &ws, &[]);
+                flush.put("fseq", "1");
+                let frames = run(&root, &state, &[request, resolved, flush]);
+                let record = frames
+                    .iter()
+                    .find(|frame| {
+                        frame.func() == Some("client-FstatInfo")
+                            && frame.get_str("contentResolveType").is_some()
+                    })
+                    .unwrap_or_else(|| panic!("{label} {flag}: {frames:?}"));
+                assert_eq!(record.get_str("contentResolveType"), Some("2wayraw"), "{label} {flag}: {frames:?}");
+                assert_eq!(record.get_str("resolveType"), Some("content"));
+                assert_eq!(record.get_str("resolveFlag"), Some("c"));
+                assert_eq!(record.get_str("startFromRev"), Some("1"));
+                assert_eq!(record.get_str("endFromRev"), Some("2"));
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    #[test]
+    fn structured_resolve_preview_keeps_text_and_binary_types() {
+        for (label, kind, expected) in [
+            ("text", "text", "3waytext"),
+            ("binary", "binary", "2wayraw"),
+        ] {
+            let (root, state, ws) = case_workspace(&format!("tagged-resolve-preview-{label}"));
+            let depot = "//depot/x".to_string();
+            seed_source_file(&root, &state, &depot, b"one\n", "add");
+            state.write_ok().files.get_mut(&depot).unwrap().head_type = kind.to_string();
+            state.write_ok().resolves.insert(
+                resolve_key("wsa", &depot),
+                ResolveRecord {
+                    depot: depot.clone(),
+                    client: "wsa".into(),
+                    local: format!("{ws}/x"),
+                    action: "sync".into(),
+                    source_depot: depot.clone(),
+                    source_rev: 2,
+                    base_rev: 1,
+                    created: unix_now(),
+                    ..Default::default()
+                },
+            );
+            let frames = run(&root, &state, &[tagged_args("user-resolve", &ws, &["-n"])]);
+            let record = frames
+                .iter()
+                .find(|frame| frame.func() == Some("client-FstatInfo"))
+                .unwrap_or_else(|| panic!("{frames:?}"));
+            assert_eq!(record.get_str("contentResolveType"), Some(expected), "{label}");
+            assert_eq!(record.get_str("resolveType"), Some("content"));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn structured_describe_answers_for_several_numbers() {
+        let (root, state, ws) = case_workspace("tagged-describe-many");
+        let depot = "//depot/x.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        for number in [1, 2] {
+            state.write_ok().changes.insert(
+                number,
+                ChangeRecord {
+                    number,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 5,
+                    description: format!("work {number}"),
+                    files: vec![depot.clone()],
+                    status: "submitted".into(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-describe", &ws, &["-s", "2", "1"])],
+        );
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(records.len(), 2, "{frames:?}");
+        assert_eq!(records[0].get_str("change"), Some("2"));
+        assert_eq!(records[1].get_str("change"), Some("1"));
+        assert_eq!(
+            &field_order(records[0])[..8],
+            [
+                "change", "user", "client", "time", "desc", "status",
+                "changeType", "path"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_protects_orders_flags_and_honors_filters() {
+        let (root, state, ws) = case_workspace("tagged-protects");
+        state.write_ok().protects = "write user * * //...\n\
+            list group devs * -//depot/secret/...\n\
+            read user alice * //depot/file.txt\n\
+            super user alice * //...\n"
+            .to_string();
+        let frames = run(&root, &state, &[tagged_args("user-protects", &ws, &["-a"])]);
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        let group = records
+            .iter()
+            .find(|record| record.get_str("user") == Some("devs"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(group),
+            ["isgroup", "unmap", "line", "perm", "user", "host", "depotFile"]
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-protects", &ws, &["//depot/file.txt"])],
+        );
+        let lines: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .filter_map(|frame| frame.get_str("line"))
+            .collect();
+        assert!(lines.contains(&"1") && lines.contains(&"3") && lines.contains(&"4"), "{lines:?}");
+        assert!(!lines.contains(&"2"), "{lines:?}");
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-protects", &ws, &["-m", "//depot/file.txt"])],
+        );
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(field_order(record), ["permMax"]);
+        assert_eq!(record.get_str("permMax"), Some("super"));
+        let frames = run(&root, &state, &[tagged_args("user-protect", &ws, &[])]);
+        let form = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(field_order(form).first().map(String::as_str), Some("Update"));
+        assert!(form.get_str("Update").is_some_and(|value| !value.is_empty()), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_types_drop_client_storage_markers() {
+        assert_eq!(reconcile_effective_type("ctext"), "text");
+        assert_eq!(reconcile_effective_type("text+Cx"), "text+x");
+        assert_eq!(reconcile_effective_type("binary+C"), "binary");
+        assert_eq!(reconcile_effective_type("binary+x"), "binary+x");
+        assert_eq!(reconcile_effective_type("symlink"), "symlink");
+        assert_eq!(reconcile_effective_type("not-a-type"), "text");
+    }
+
+    #[test]
+    fn replicated_have_rows_keep_and_remove_sync_time() {
+        let root = scratch("replicated-have-time");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        let key = have_key("wsa", "//depot/a.txt");
+        let mut incoming = default_state();
+        incoming.have.insert(key.clone(), format!("/ws/a.txt"));
+        incoming.have_rev.insert(key.clone(), 3);
+        incoming.have_time.insert(key.clone(), 1700000777);
+        install_replicated_state(&root_s, &state, incoming, None).unwrap();
+        let loaded = metadata::load(&root_s).expect("metadata after replication");
+        assert_eq!(loaded.have_time.get(&key), Some(&1700000777));
+        assert_eq!(loaded.have_rev.get(&key), Some(&3));
+        let incoming = default_state();
+        install_replicated_state(&root_s, &state, incoming, None).unwrap();
+        let loaded = metadata::load(&root_s).expect("metadata after removal");
+        assert!(!loaded.have.contains_key(&key));
+        assert!(!loaded.have_time.contains_key(&key));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -42898,11 +54061,539 @@ mod stream_creation_tests {
             let frames = run(&root, &state, &[cwd_args("user-change", &ws, &["-d", "7"])]);
             frames.iter().filter_map(|f| f.get_str("fmt0")).collect::<Vec<_>>().join(" ")
         };
-        assert!(delete().contains("still has a shelf"));
+        assert!(delete().contains("has shelved files associated with it"));
         assert_eq!(state.read_ok().changes[&7].shelved.len(), 1);
         state.write_ok().changes.get_mut(&7).unwrap().shelved.clear();
         assert!(delete().contains("deleted"));
         assert!(!state.read_ok().changes.contains_key(&7));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reopen_reports_default_change_and_reference_filetype() {
+        let (root, state, ws) = case_workspace("reopen-wording");
+        for name in ["x", "y"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}.txt"), b"one\n", "add");
+        }
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa", "description": "",
+            "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        state.write_ok().changes.insert(5, change);
+        let open_of = |depot: &str| {
+            state
+                .read_ok()
+                .opened
+                .values()
+                .find(|open| open.depot_file == depot)
+                .cloned()
+        };
+        run(&root, &state, &[cwd_args("user-edit", &ws, &["x.txt", "y.txt"])]);
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-c", "5", "//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("//depot/x.txt#1 - reopened; change 5"),
+            "{text}"
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-t", "text+x", "//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("//depot/x.txt#1 - reopened; type text+Cx"),
+            "{text}"
+        );
+        assert!(!text.contains("change 5"), "{text}");
+        assert_eq!(
+            open_of("//depot/x.txt").map(|open| open.file_type),
+            Some("text+Cx".to_string())
+        );
+
+        for same in ["text+x", "text+Cx"] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-reopen", &ws, &["-t", same, "//depot/x.txt"])],
+            );
+            assert!(
+                rendered_messages(&frames).contains("//depot/x.txt#1 - nothing changed"),
+                "{same}: {frames:?}"
+            );
+        }
+
+        // Partial modifiers merge onto the stored type and canonicalise order.
+        for (asked, wanted) in [("+w", "text+Cwx"), ("+k", "text+Ckwx")] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-reopen", &ws, &["-t", asked, "//depot/x.txt"])],
+            );
+            let text = rendered_messages(&frames);
+            assert!(
+                text.contains(&format!("//depot/x.txt#1 - reopened; type {wanted}")),
+                "{asked}: {text}"
+            );
+            assert_eq!(
+                open_of("//depot/x.txt").map(|open| open.file_type),
+                Some(wanted.to_string()),
+                "{asked}"
+            );
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-c", "default", "//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("//depot/x.txt#1 - reopened; default change"),
+            "{text}"
+        );
+        assert_eq!(
+            open_of("//depot/x.txt").map(|open| open.change),
+            Some(0)
+        );
+
+        // A combined move and type request reports type then change.
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-reopen",
+                &ws,
+                &["-c", "5", "-t", "text+xw", "//depot/y.txt"],
+            )],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains(
+                "//depot/y.txt#1 - reopened; type text+Cwx; change 5"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            open_of("//depot/y.txt").map(|open| (open.file_type, open.change)),
+            Some(("text+Cwx".to_string(), 5))
+        );
+        for (asked, wanted) in [
+            ("text+lx", "text+Clx"),
+            ("text+S2kwlx", "text+CklS2wx"),
+            ("text+xF", "text+Fx"),
+        ] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-reopen", &ws, &["-t", asked, "//depot/y.txt"])],
+            );
+            let text = rendered_messages(&frames);
+            assert!(
+                text.contains(&format!("//depot/y.txt#1 - reopened; type {wanted}")),
+                "{asked}: {text}"
+            );
+            assert_eq!(
+                open_of("//depot/y.txt").map(|open| open.file_type),
+                Some(wanted.to_string()),
+                "{asked}"
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-t", "text+Fx", "//depot/y.txt"])],
+        );
+        assert!(
+            rendered_messages(&frames).contains("//depot/y.txt#1 - nothing changed"),
+            "{frames:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opened_with_a_selection_names_the_owner_and_client() {
+        let (root, state, ws) = case_workspace("opened-selection");
+        for name in ["a", "b"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}.txt"), b"one\n", "add");
+        }
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa", "description": "",
+            "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(5, change);
+            for (name, change) in [("a", 5), ("b", 0)] {
+                st.opened.open(OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: format!("//depot/{name}.txt"),
+                    action: "edit".to_string(),
+                    local_file: format!("{ws}/{name}.txt"),
+                    change,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+        }
+
+        let plain = rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &[])]));
+        assert!(
+            plain.contains("//depot/a.txt#1 - edit change 5 (text)"),
+            "{plain}"
+        );
+        assert!(!plain.contains("by alice@wsa"), "{plain}");
+
+        let selected =
+            rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-c", "5"])]));
+        assert!(
+            selected.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{selected}"
+        );
+        assert!(!selected.contains("//depot/b.txt"), "{selected}");
+
+        let default_selection = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &ws, &["-c", "default"])],
+        ));
+        assert!(
+            default_selection.contains("//depot/b.txt#1 - edit default change (text)"),
+            "{default_selection}"
+        );
+        assert!(!default_selection.contains("by alice@wsa"), "{default_selection}");
+
+        let all = rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-a"])]));
+        assert!(
+            all.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{all}"
+        );
+        assert!(
+            all.contains("//depot/b.txt#1 - edit default change (text) by alice@wsa"),
+            "{all}"
+        );
+
+        let limited =
+            rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-m", "1"])]));
+        assert!(
+            limited.contains("//depot/a.txt#1 - edit change 5 (text)"),
+            "{limited}"
+        );
+        assert!(!limited.contains("//depot/b.txt"), "{limited}");
+        assert!(!limited.contains("by alice@wsa"), "{limited}");
+
+        let by_user = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &ws, &["-u", "alice"])],
+        ));
+        assert!(
+            by_user.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{by_user}"
+        );
+        assert!(
+            by_user.contains("//depot/b.txt#1 - edit default change (text) by alice@wsa"),
+            "{by_user}"
+        );
+
+        let by_client = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &ws, &["-C", "wsa"])],
+        ));
+        assert!(
+            by_client.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{by_client}"
+        );
+        assert!(
+            by_client.contains("//depot/b.txt#1 - edit default change (text) by alice@wsa"),
+            "{by_client}"
+        );
+        let key = open_key("wsa", &format!("{ws}/a.txt"));
+        state.write_ok().opened.get_mut(&key).unwrap().locked = true;
+        let locked =
+            rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-c", "5"])]));
+        assert!(
+            locked.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa *locked*"),
+            "{locked}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_pending_marks_the_change_and_lists_open_files() {
+        let (root, state, ws) = case_workspace("describe-pending");
+        for name in ["a", "d"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}.txt"), b"one\n", "add");
+        }
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa",
+            "description": "numbered\n", "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(5, change);
+            st.files.get_mut(&"//depot/a.txt".to_string()).unwrap().head_rev = 2;
+            st.have_rev.insert(have_key("wsa", "//depot/a.txt"), 1);
+            for (name, action) in [("a", "edit"), ("d", "edit"), ("new", "add")] {
+                st.opened.open(OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: format!("//depot/{name}.txt"),
+                    action: action.to_string(),
+                    local_file: format!("{ws}/{name}.txt"),
+                    change: 5,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "5"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Change 5 by alice@wsa on "), "{text}");
+        assert!(text.contains(" *pending*"), "{text}");
+        assert!(text.contains("Affected files ..."), "{text}");
+        let a = text.find("//depot/a.txt#1 edit").expect("a listed");
+        let d = text.find("//depot/d.txt#1 edit").expect("d listed");
+        let new = text.find("//depot/new.txt#1 add").expect("add listed");
+        assert!(a < d && d < new, "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_pending_respects_the_file_limit() {
+        let (root, state, ws) = case_workspace("describe-pending-limit");
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 7, "user": "alice", "client": "wsa",
+            "description": "limited\n", "time": 0,
+            "files": ["//depot/a.txt"], "status": "pending"
+        }))
+        .unwrap();
+        {
+            let mut st = state.write_ok();
+            for name in ["a", "b"] {
+                let depot = format!("//depot/{name}.txt");
+                let digest = md5_hex(b"one\n");
+                st.files.insert(
+                    depot.clone(),
+                    FileRecord {
+                        head_rev: 2,
+                        head_action: "edit".to_string(),
+                        head_type: "text".to_string(),
+                        head_time: 1,
+                        head_change: 2,
+                        head_mod_time: 1,
+                        content: b"one\n".to_vec(),
+                        content_size: 4,
+                        content_digest: digest.clone(),
+                        revisions: vec![Revision {
+                            rev: 2,
+                            action: "edit".to_string(),
+                            change: 2,
+                            time: 1,
+                            content: b"one\n".to_vec(),
+                            content_size: 4,
+                            content_digest: digest,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                st.have_rev.insert(have_key("wsa", &depot), 2);
+                st.opened.open(OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: depot,
+                    action: "edit".to_string(),
+                    local_file: format!("{ws}/{name}.txt"),
+                    change: 7,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+            st.changes.insert(7, change);
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "-m", "1", "7"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("//depot/a.txt#2 edit"), "{text}");
+        assert!(!text.contains("//depot/b.txt"), "{text}");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "-m", "2", "7"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("//depot/a.txt#2 edit"), "{text}");
+        assert!(text.contains("//depot/b.txt#2 edit"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changelist_submit_and_delete_errors_match_the_reference() {
+        let (root, state, ws) = case_workspace("change-errors");
+        let insert = |number: u32, status: &str| {
+            let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+                "number": number, "user": "alice", "client": "wsa", "description": "",
+                "time": 0, "files": [], "status": status
+            }))
+            .unwrap();
+            state.write_ok().changes.insert(number, change);
+        };
+        insert(5, "pending");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-submit", &ws, &["-c", "5"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Submitting change 5."), "{text}");
+        assert!(text.contains("No files to submit."), "{text}");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-change", &ws, &["-d", "5"])],
+        );
+        assert!(
+            rendered_messages(&frames).contains("Change 5 deleted."),
+            "{frames:?}"
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-change", &ws, &["-d", "5"])],
+        );
+        assert_eq!(
+            has_fmt(&frames, "Change %change% unknown."),
+            true,
+            "{frames:?}"
+        );
+        assert!(
+            rendered_messages(&frames).contains("Change 5 unknown."),
+            "{frames:?}"
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-submit", &ws, &["-c", "5"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Change 5 unknown."), "{text}");
+        assert!(!text.contains("Submitting change"), "{text}");
+
+        insert(6, "submitted");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-submit", &ws, &["-c", "6"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Change 6 is already committed."), "{text}");
+        assert!(!text.contains("No files to submit"), "{text}");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-change", &ws, &["-d", "6"])],
+        );
+        assert!(
+            rendered_messages(&frames).contains("Change 6 is already committed."),
+            "{frames:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn form_descriptions_keep_their_last_line_end_in_short_listings() {
+        let (root, state, ws) = case_workspace("change-desc-end");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateChangeSpec",
+                "Change:\tnew\nDescription:\n\tnumbered\n",
+            )],
+        );
+        assert!(rendered_messages(&frames).contains("created"), "{frames:?}");
+        let first = state.read_ok().next_change - 1;
+        assert_eq!(state.read_ok().changes[&first].description, "numbered\n");
+
+        let long = format!("{}ä{}", "A".repeat(29), "B".repeat(10));
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateChangeSpec",
+                &format!("Change:\tnew\nDescription:\n\t{long}\n"),
+            )],
+        );
+        assert!(rendered_messages(&frames).contains("created"), "{frames:?}");
+        let second = state.read_ok().next_change - 1;
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-changes", &ws, &["-s", "pending"])],
+        );
+        let rendered = rendered_messages(&frames);
+        assert!(
+            rendered.contains(&format!("Change {first} on ")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("*pending* 'numbered '"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("'{}ä'", "A".repeat(29))),
+            "{rendered}"
+        );
+        assert_eq!(state.read_ok().changes[&second].description, format!("{long}\n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_short_description_uses_the_31_byte_limit() {
+        let (root, state, ws) = case_workspace("filelog-desc-limit");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        let long = "a very long description that exceeds thirty one bytes";
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 1, "user": "alice", "client": "wsa",
+            "description": long, "time": 0,
+            "files": ["//depot/x.txt"], "status": "submitted"
+        }))
+        .unwrap();
+        state.write_ok().changes.insert(1, change);
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &["//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("'a very long description that ex'"),
+            "{text}"
+        );
+        assert!(!text.contains(long), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -43045,8 +54736,8 @@ mod stream_creation_tests {
 
         // The open file is not sent; the client keeps its own copy of the last.
         let (yes, no) = (answer("dm-UnshelveFile"), answer("dm-UnshelveFileFailed"));
-        let frames = run(&root, &state, &[ask(&[]), yes.clone(), yes.clone(), no]);
-        let paths: Vec<_> = ["a", "new", "m2"].iter().map(|name| (format!("{ws}/{name}"), true)).collect();
+        let frames = run(&root, &state, &[ask(&[]), yes.clone(), no, yes.clone()]);
+        let paths: Vec<_> = ["a", "m2", "new"].iter().map(|name| (format!("{ws}/{name}"), true)).collect();
         assert_eq!(sent(&frames), paths, "{frames:?}");
         assert_eq!(released(&frames), 1);
         {
@@ -43126,13 +54817,1280 @@ mod stream_creation_tests {
         let asks = |frames: &[Message]| frames.iter().any(|f| f.func() == Some("client-SendFile"));
 
         let frames = submit();
-        let told = |f: &Message| f.get_str("message").is_some_and(|t| t.contains("still has a shelf"));
+        let told = |f: &Message| {
+            f.get_str("message")
+                .is_some_and(|t| t.contains("has shelved files --  cannot submit"))
+        };
         assert!(frames.iter().any(told) && !asks(&frames), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("Submitting change %change%.")
+                && f.get_str("change") == Some("9")
+        }), "{frames:?}");
         assert_eq!(state.read_ok().changes[&9].shelf_specs.len(), 1);
         assert_eq!(state.read_ok().opened.len(), 1);
 
         state.write_ok().changes.get_mut(&9).unwrap().shelf_specs.clear();
         assert!(asks(&submit()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn shelved_entry(
+        depot: &str,
+        action: &str,
+        content: &[u8],
+        base_rev: u32,
+        kind: &str,
+    ) -> ShelvedFile {
+        ShelvedFile {
+            depot_file: depot.to_string(),
+            action: action.to_string(),
+            content: content.to_vec(),
+            content_id: String::new(),
+            content_size: content.len() as u64,
+            content_digest: md5_hex(content),
+            base_rev,
+            file_type: kind.to_string(),
+            moved: String::new(),
+        }
+    }
+
+    #[test]
+    fn shelve_refuses_second_shelf_without_force_and_preserves_it() {
+        let (root, state, ws) = case_workspace("shelf-force");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![depot.clone()],
+                    status: "shelved".to_string(),
+                    shelved: vec![shelved_entry(&depot, "edit", b"old shelf\n", 1, "text")],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.clone(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/a.txt"),
+                change: 7,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(&root, &state, &[cwd_args("user-shelve", &ws, &["-c", "7"])]);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("Shelving files for change %change%.")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile% - already shelved, use -f to update.")
+                && f.get_str("depotFile") == Some("//depot/a.txt")
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.func() == Some("client-SendFile")), "{frames:?}");
+        assert!(!frames.iter().any(|f| {
+            f.get_str("fmt0").is_some_and(|text| text.contains("files shelved"))
+        }), "{frames:?}");
+        assert_eq!(
+            state.read_ok().changes[&7].shelved[0].content_digest,
+            md5_hex(b"old shelf\n")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_and_print_resolve_shelf_text_binary_add_and_delete() {
+        let (root, state, ws) = case_workspace("shelf-read");
+        for depot in ["//depot/a.txt", "//depot/bin.dat", "//depot/gone.txt"] {
+            seed_source_file(&root, &state, depot, b"head\n", "add");
+        }
+        let bin_depot = "//depot/bin.dat".to_string();
+        state.write_ok().files.get_mut(&bin_depot).unwrap().head_type =
+            "binary".to_string();
+        let binary = b"\x00\xffbinary-shelf".to_vec();
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![
+                        "//depot/a.txt".to_string(),
+                        "//depot/bin.dat".to_string(),
+                        "//depot/gone.txt".to_string(),
+                        "//depot/new.txt".to_string(),
+                    ],
+                    status: "shelved".to_string(),
+                    shelved: vec![
+                        shelved_entry("//depot/a.txt", "edit", b"shelved a\n", 1, "text"),
+                        shelved_entry("//depot/bin.dat", "edit", &binary, 1, "binary"),
+                        shelved_entry("//depot/gone.txt", "delete", b"head\n", 1, "text"),
+                        shelved_entry("//depot/new.txt", "add", b"shelved new\n", 0, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let frames = run(&root, &state, &[cwd_args("user-files", &ws, &["@=7"])]);
+        let mut rows: Vec<(String, String, String, String, String)> = frames
+            .iter()
+            .filter(|f| {
+                f.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+            })
+            .map(|f| {
+                (
+                    f.get_str("depotFile").unwrap().to_string(),
+                    f.get_str("depotRev").unwrap().to_string(),
+                    f.get_str("action").unwrap().to_string(),
+                    f.get_str("change").unwrap().to_string(),
+                    f.get_str("type").unwrap().to_string(),
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "//depot/a.txt".to_string(),
+                    "#1".to_string(),
+                    "edit".to_string(),
+                    "change 7".to_string(),
+                    "text".to_string(),
+                ),
+                (
+                    "//depot/bin.dat".to_string(),
+                    "#1".to_string(),
+                    "edit".to_string(),
+                    "change 7".to_string(),
+                    "binary".to_string(),
+                ),
+                (
+                    "//depot/gone.txt".to_string(),
+                    "#1".to_string(),
+                    "delete".to_string(),
+                    "change 7".to_string(),
+                    "text".to_string(),
+                ),
+                (
+                    "//depot/new.txt".to_string(),
+                    "#none".to_string(),
+                    "add".to_string(),
+                    "change 7".to_string(),
+                    "text".to_string(),
+                ),
+            ]
+        );
+
+        let print = |pattern: &str| run(&root, &state, &[cwd_args("user-print", &ws, &[pattern])]);
+        let frames = print("//depot/a.txt@=7");
+        let header = frames
+            .iter()
+            .find(|f| f.get_str("fmt0").is_some_and(|text| text.starts_with("%depotFile%%depotRev%")))
+            .expect("print header");
+        assert_eq!(header.get_str("depotFile"), Some("//depot/a.txt"));
+        assert_eq!(header.get_str("depotRev"), Some("#1"));
+        assert_eq!(header.get_str("action"), Some("edit"));
+        assert_eq!(header.get_str("change"), Some("change 7"));
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelved a\n");
+
+        let frames = print("//depot/bin.dat@=7");
+        let header = frames
+            .iter()
+            .find(|f| f.get_str("fmt0").is_some_and(|text| text.starts_with("%depotFile%%depotRev%")))
+            .expect("binary header");
+        assert_eq!(header.get_str("type"), Some("binary"));
+        let mut body = Vec::new();
+        for frame in &frames {
+            if frame.func() == Some("client-OutputBinary") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(&data);
+                }
+            }
+        }
+        assert_eq!(body, binary);
+
+        let frames = print("//depot/new.txt@=7");
+        let header = frames
+            .iter()
+            .find(|f| f.get_str("fmt0").is_some_and(|text| text.starts_with("%depotFile%%depotRev%")))
+            .expect("add header");
+        assert_eq!(header.get_str("depotRev"), Some("#none"));
+        assert_eq!(header.get_str("action"), Some("add"));
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelved new\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_shelf_shows_pending_header_and_shelved_actions() {
+        let (root, state, ws) = case_workspace("shelf-describe");
+        for depot in ["//depot/a.txt", "//depot/gone.txt"] {
+            seed_source_file(&root, &state, depot, b"head\n", "add");
+        }
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 5,
+                    description: "shelf".to_string(),
+                    files: Vec::new(),
+                    status: "shelved".to_string(),
+                    shelved: vec![
+                        shelved_entry("//depot/new.txt", "add", b"new\n", 0, "text"),
+                        shelved_entry("//depot/gone.txt", "delete", b"head\n", 1, "text"),
+                        shelved_entry("//depot/a.txt", "edit", b"edit\n", 1, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "-S", "7"])],
+        );
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert!(text.contains("*pending*"), "{text}");
+        assert!(text.contains("Shelved files ..."), "{text}");
+        assert!(!text.contains("Affected files ..."), "{text}");
+        let mut rows: Vec<(String, String, String)> = frames
+            .iter()
+            .filter(|f| f.get_str("fmt0") == Some("%depotFile%%depotRev% %action%"))
+            .map(|f| {
+                (
+                    f.get_str("depotFile").unwrap().to_string(),
+                    f.get_str("depotRev").unwrap().to_string(),
+                    f.get_str("action").unwrap().to_string(),
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("//depot/a.txt".to_string(), "#1".to_string(), "edit".to_string()),
+                ("//depot/gone.txt".to_string(), "#1".to_string(), "delete".to_string()),
+                ("//depot/new.txt".to_string(), "#1".to_string(), "add".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unshelve_reports_failed_add_with_none_revision_and_sorted_entries() {
+        let (root, state, ws) = case_workspace("shelf-unshelve-lines");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"head\n", "add");
+        state.write_ok().changes.insert(
+            9,
+            ChangeRecord {
+                number: 9,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "shelf".to_string(),
+                files: vec![depot.clone(), "//depot/new.txt".to_string()],
+                status: "shelved".to_string(),
+                shelved: vec![
+                    shelved_entry("//depot/new.txt", "add", b"shelf new\n", 0, "text"),
+                    shelved_entry(&depot, "edit", b"shelf a\n", 1, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let answer = |func: &str| {
+            let mut answer = cwd_args(func, &ws, &[]);
+            answer.put("user", "alice").put("client", "wsa");
+            answer
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-unshelve", &ws, &["-s", "9", "-c", "9"]),
+                answer("dm-UnshelveFile"),
+                answer("dm-UnshelveFileFailed"),
+            ],
+        );
+        let told: Vec<String> = frames
+            .iter()
+            .filter(|f| f.get_str("fmt0") == Some("%message%"))
+            .filter_map(|f| f.get_str("message").map(str::to_string))
+            .collect();
+        assert_eq!(
+            told,
+            vec![
+                "//depot/a.txt#1 - unshelved, opened for edit".to_string(),
+                "//depot/new.txt#none - unshelved, opened for add".to_string(),
+            ],
+            "{frames:?}"
+        );
+        let st = state.read_ok();
+        assert!(st.opened.contains_key(&open_key("wsa", &format!("{ws}/a.txt"))));
+        assert!(!st.opened.contains_key(&open_key("wsa", &format!("{ws}/new.txt"))));
+        assert_eq!(st.changes[&9].shelved.len(), 2);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelve_delete_reports_reference_text_and_keeps_shelf_on_refusal() {
+        let (root, state, ws) = case_workspace("shelf-delete");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        seed_source_file(&root, &state, "//depot/b.txt", b"head b\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![],
+                    status: "pending".to_string(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let say = |args: &[&str]| {
+            run(&root, &state, &[cwd_args("user-shelve", &ws, args)])
+                .into_iter()
+                .filter(|f| f.func() == Some("client-Message"))
+                .map(|f| {
+                    (
+                        f.get_str("fmt0").unwrap_or_default().to_string(),
+                        f.get_str("depotFile").unwrap_or_default().to_string(),
+                        f.get_str("change").unwrap_or_default().to_string(),
+                        f.get_str("left").unwrap_or_default().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let frames = say(&["-d", "-c", "7"]);
+        assert!(frames.iter().any(|(fmt, _, _, _)| {
+            fmt == "No shelved files in changelist to delete."
+        }), "{frames:?}");
+        {
+            let mut st = state.write_ok();
+            let rec = st.changes.get_mut(&7).unwrap();
+            rec.shelved
+                .push(shelved_entry(&depot, "edit", b"shelf\n", 1, "text"));
+            rec.status = "shelved".to_string();
+            rec.global = true;
+        }
+        let frames = say(&["-d", "-c", "7", "//depot/nope.txt"]);
+        assert!(frames.iter().any(|(fmt, path, _, _)| {
+            fmt == "%depotFile% - file(s) not opened in that changelist."
+                && path == "//depot/nope.txt"
+        }), "{frames:?}");
+        assert!(frames.iter().any(|(fmt, _, _, _)| {
+            fmt == "No shelved files in changelist to delete."
+        }), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&7].shelved.len(), 1);
+
+        // A mixed operand list deletes what matches and only warns about the miss.
+        {
+            let mut st = state.write_ok();
+            let rec = st.changes.get_mut(&7).unwrap();
+            rec.shelved.push(shelved_entry(
+                "//depot/b.txt",
+                "edit",
+                b"shelf b\n",
+                1,
+                "text",
+            ));
+            rec.status = "shelved".to_string();
+            rec.global = true;
+        }
+        let frames = say(&["-d", "-c", "7", "//depot/a.txt", "//depot/nope.txt"]);
+        assert!(frames.iter().any(|(fmt, path, _, _)| {
+            fmt == "%depotFile% - file(s) not opened in that changelist."
+                && path == "//depot/nope.txt"
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|(_, path, _, _)| path == "//depot/a.txt"), "{frames:?}");
+        assert!(frames.iter().any(|(fmt, _, change, left)| {
+            fmt == "Shelved change %change% partially deleted, still contains %left% file(s)."
+                && change == "7"
+                && left == "1"
+        }), "{frames:?}");
+        {
+            let st = state.read_ok();
+            assert_eq!(st.changes[&7].shelved.len(), 1);
+            assert_eq!(st.changes[&7].shelved[0].depot_file, "//depot/b.txt");
+            assert_eq!(st.changes[&7].status, "shelved");
+            assert!(st.changes[&7].global);
+        }
+
+        // A miss with an existing shelf keeps the shelf intact.
+        let frames = say(&["-d", "-c", "7", "//depot/nope.txt"]);
+        assert!(frames.iter().any(|(fmt, path, _, _)| {
+            fmt == "%depotFile% - file(s) not opened in that changelist."
+                && path == "//depot/nope.txt"
+        }), "{frames:?}");
+        assert!(frames.iter().any(|(fmt, _, _, _)| {
+            fmt == "No shelved files in changelist to delete."
+        }), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&7].shelved.len(), 1);
+
+        // Deleting the last entry clears the shelf, status and global flag.
+        let frames = say(&["-d", "-c", "7"]);
+        assert!(frames.iter().any(|(fmt, _, change, _)| {
+            fmt == "Shelved change %change% deleted." && change == "7"
+        }), "{frames:?}");
+        let st = state.read_ok();
+        assert!(st.changes[&7].shelved.is_empty());
+        assert_eq!(st.changes[&7].status, "pending");
+        assert!(!st.changes[&7].global);
+        drop(st);
+        let frames = say(&["-d", "-c", "99"]);
+        assert!(frames.iter().any(|(fmt, _, change, _)| {
+            fmt == "Change %change% unknown." && change == "99"
+        }), "{frames:?}");
+        state.write_ok().changes.insert(
+            8,
+            ChangeRecord {
+                number: 8,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "done".to_string(),
+                files: Vec::new(),
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let frames = say(&["-d", "-c", "8"]);
+        assert!(frames.iter().any(|(fmt, _, change, _)| {
+            fmt == "%change% is already committed." && change == "Change 8"
+        }), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn submit_and_delete_refusals_keep_the_shelf() {
+        let (root, state, ws) = case_workspace("shelf-refusals");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let local = format!("{ws}/a.txt");
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                9,
+                ChangeRecord {
+                    number: 9,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![depot.clone()],
+                    status: "shelved".to_string(),
+                    shelved: vec![shelved_entry(&depot, "edit", b"shelf\n", 1, "text")],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.clone(),
+                action: "edit".to_string(),
+                local_file: local,
+                change: 9,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(&root, &state, &[cwd_args("user-submit", &ws, &["-c", "9"])]);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("Submitting change %change%.")
+                && f.get_str("change") == Some("9")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("message") == Some("Change 9 has shelved files --  cannot submit.")
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.func() == Some("client-SendFile")), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&9].shelved.len(), 1);
+        assert_eq!(state.read_ok().opened.len(), 1);
+        let frames = run(&root, &state, &[cwd_args("user-change", &ws, &["-d", "9"])]);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0")
+                == Some("Change %change% has shelved files associated with it and can't be deleted.")
+                && f.get_str("change") == Some("9")
+        }), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&9].shelved.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn file_rows(frames: &[Message]) -> Vec<(String, String, String, String, String)> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+            })
+            .map(|frame| {
+                (
+                    frame.get_str("depotFile").unwrap().to_string(),
+                    frame.get_str("depotRev").unwrap().to_string(),
+                    frame.get_str("action").unwrap().to_string(),
+                    frame.get_str("change").unwrap().to_string(),
+                    frame.get_str("type").unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shelf_files_and_print_resolve_paths_wildcards_view_mixed_and_limits() {
+        let (root, state, ws) = case_workspace("shelf-view-mixed");
+        std::fs::create_dir_all(root.join("workspace/ws/deep")).unwrap();
+        {
+            let mut st = state.write_ok();
+            let spec = st.clients.get_mut(&"wsa".to_string()).unwrap();
+            spec.push_str("\t-//depot/ws/deep/... //wsa/ws/deep/...\n");
+        }
+        seed_source_file(&root, &state, "//depot/ws/a.txt", b"one\ntwo\n", "add");
+        seed_source_file(&root, &state, "//depot/ws/b.txt", b"head b\n", "add");
+        seed_source_file(&root, &state, "//depot/ws/deep/c.txt", b"deep\n", "add");
+        seed_source_file(&root, &state, "//depot/other/o.txt", b"other\n", "add");
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "shelf".to_string(),
+                files: Vec::new(),
+                status: "shelved".to_string(),
+                shelved: vec![
+                    shelved_entry("//depot/ws/new.txt", "add", b"shelf new\n", 0, "text"),
+                    shelved_entry("//depot/ws/b.txt", "edit", b"shelf b\n", 1, "text"),
+                    shelved_entry("//depot/other/o.txt", "delete", b"other\n", 1, "text"),
+                    shelved_entry("//depot/ws/deep/c.txt", "edit", b"shelf deep\n", 1, "text"),
+                    shelved_entry("//depot/ws/a.txt", "edit", b"shelf a\n", 1, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global: true,
+                unsubmitted: false,
+            },
+        );
+        let files = |cwd: &str, args: &[&str]| {
+            run(&root, &state, &[cwd_args("user-files", cwd, args)])
+        };
+        let all = vec![
+            (
+                "//depot/other/o.txt".to_string(),
+                "#1".to_string(),
+                "delete".to_string(),
+                "change 7".to_string(),
+                "text".to_string(),
+            ),
+            (
+                "//depot/ws/a.txt".to_string(),
+                "#1".to_string(),
+                "edit".to_string(),
+                "change 7".to_string(),
+                "text".to_string(),
+            ),
+            (
+                "//depot/ws/b.txt".to_string(),
+                "#1".to_string(),
+                "edit".to_string(),
+                "change 7".to_string(),
+                "text".to_string(),
+            ),
+            (
+                "//depot/ws/deep/c.txt".to_string(),
+                "#1".to_string(),
+                "edit".to_string(),
+                "change 7".to_string(),
+                "text".to_string(),
+            ),
+            (
+                "//depot/ws/new.txt".to_string(),
+                "#none".to_string(),
+                "add".to_string(),
+                "change 7".to_string(),
+                "text".to_string(),
+            ),
+        ];
+        let visible_locally = vec![all[1].clone(), all[2].clone(), all[4].clone()];
+        assert_eq!(file_rows(&files(&ws, &["@=7"])), all);
+        assert_eq!(file_rows(&files(&ws, &["ws/a.txt@=7"])), vec![all[1].clone()]);
+        assert_eq!(file_rows(&files(&ws, &["//wsa/ws/a.txt@=7"])), vec![all[1].clone()]);
+        let frames = files(&ws, &["//wsa/ws/deep/c.txt@=7"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("//wsa/ws/deep/c.txt@=7")
+        }), "{frames:?}");
+        let frames = files(&ws, &["a.txt@=7"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - no such file(s).")
+                && f.get_str("pattern") == Some("a.txt@=7")
+        }), "{frames:?}");
+        let subdir = format!("{ws}/ws");
+        assert_eq!(file_rows(&files(&subdir, &["a.txt@=7"])), vec![all[1].clone()]);
+        let frames = files(&subdir, &["ws/a.txt@=7"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - no such file(s).")
+                && f.get_str("pattern") == Some("ws/a.txt@=7")
+        }), "{frames:?}");
+        assert_eq!(file_rows(&files(&ws, &["ws/...@=7"])), visible_locally);
+        assert_eq!(file_rows(&files(&ws, &["ws/*.txt@=7"])), visible_locally);
+        assert_eq!(file_rows(&files(&ws, &["//depot/ws/...@=7"])), all[1..].to_vec());
+        assert_eq!(
+            file_rows(&files(&ws, &["//depot/ws/deep/c.txt@=7"])),
+            vec![all[3].clone()]
+        );
+        let frames = files(&ws, &["ws/deep/c.txt@=7"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("ws/deep/c.txt@=7")
+        }), "{frames:?}");
+
+        let normal_b = (
+            "//depot/ws/b.txt".to_string(),
+            "#1".to_string(),
+            "add".to_string(),
+            "change 1".to_string(),
+            "text".to_string(),
+        );
+        assert_eq!(
+            file_rows(&files(&ws, &["@=7", "//depot/ws/b.txt"])),
+            all.iter().cloned().chain([normal_b.clone()]).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            file_rows(&files(&ws, &["//depot/ws/b.txt", "@=7"])),
+            std::iter::once(normal_b.clone()).chain(all.iter().cloned()).collect::<Vec<_>>()
+        );
+        assert_eq!(file_rows(&files(&ws, &["ws/a.txt@=7", "ws/b.txt"])), vec![all[1].clone(), normal_b.clone()]);
+
+        let print_frames = |cwd: &str, args: &[&str], foreign: bool| {
+            let mut message = cwd_args("user-print", cwd, args);
+            if foreign {
+                message.put("prog", "p4");
+            }
+            run(&root, &state, &[message])
+        };
+        let headers = |frames: &[Message]| {
+            frames
+                .iter()
+                .filter(|frame| {
+                    frame.get_str("fmt0")
+                        == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+                })
+                .map(|frame| {
+                    (
+                        frame.get_str("depotFile").unwrap().to_string(),
+                        frame.get_str("depotRev").unwrap().to_string(),
+                        frame.get_str("action").unwrap().to_string(),
+                        frame.get_str("change").unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let frames = print_frames(&ws, &["@=7", "//depot/ws/b.txt"], true);
+        assert_eq!(
+            headers(&frames),
+            vec![
+                ("//depot/other/o.txt".to_string(), "#1".to_string(), "delete".to_string(), "change 7".to_string()),
+                ("//depot/ws/a.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string()),
+                ("//depot/ws/b.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string()),
+                ("//depot/ws/deep/c.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string()),
+                ("//depot/ws/new.txt".to_string(), "#none".to_string(), "add".to_string(), "change 7".to_string()),
+                ("//depot/ws/b.txt".to_string(), "#1".to_string(), "add".to_string(), "change 1".to_string()),
+            ],
+            "{frames:?}"
+        );
+        let mut message = cwd_args("user-print", &ws, &["//depot/ws/b.txt", "@=7"]);
+        message.put("prog", "p4");
+        let frames = run(&root, &state, &[message]);
+        assert_eq!(
+            headers(&frames),
+            vec![
+                ("//depot/ws/b.txt".to_string(), "#1".to_string(), "add".to_string(), "change 1".to_string()),
+                ("//depot/other/o.txt".to_string(), "#1".to_string(), "delete".to_string(), "change 7".to_string()),
+                ("//depot/ws/a.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string()),
+                ("//depot/ws/b.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string()),
+                ("//depot/ws/deep/c.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string()),
+                ("//depot/ws/new.txt".to_string(), "#none".to_string(), "add".to_string(), "change 7".to_string()),
+            ],
+            "{frames:?}"
+        );
+        let frames = print_frames(&ws, &["//depot/ws/deep/c.txt@=7"], true);
+        assert_eq!(
+            headers(&frames),
+            vec![("//depot/ws/deep/c.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string())]
+        );
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelf deep\n");
+        let frames = print_frames(&ws, &["ws/deep/c.txt@=7"], true);
+        assert!(headers(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("ws/deep/c.txt@=7")
+        }), "{frames:?}");
+
+        assert_eq!(file_rows(&files(&ws, &["-m", "1", "@=7"])), vec![all[0].clone()]);
+        assert_eq!(file_rows(&files(&ws, &["-m", "2", "@=7"])), all[..2].to_vec());
+        assert_eq!(
+            file_rows(&files(&ws, &["-m", "1", "@=7", "//depot/ws/b.txt"])),
+            vec![all[0].clone(), normal_b.clone()]
+        );
+        let frames = print_frames(&ws, &["-m", "1", "ws/...@=7"], true);
+        assert_eq!(
+            headers(&frames),
+            vec![("//depot/ws/a.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string())]
+        );
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelf a\n");
+
+        let frames = print_frames(&ws, &["-o", "out.txt", "ws/...@=7"], true);
+        assert_eq!(
+            headers(&frames),
+            vec![("//depot/ws/a.txt".to_string(), "#1".to_string(), "edit".to_string(), "change 7".to_string())]
+        );
+        let open = frames
+            .iter()
+            .find(|f| f.func() == Some("client-OpenFile"))
+            .expect("print -o opens the target");
+        assert_eq!(open.get_str("path"), Some("out.txt"));
+        let mut written = Vec::new();
+        for frame in &frames {
+            if frame.func() == Some("client-WriteFile") {
+                if let Some(data) = frame.get(b"data") {
+                    written.extend_from_slice(&data);
+                }
+            }
+        }
+        assert_eq!(written, b"shelf a\n");
+
+        let frames = print_frames(&ws, &["-T", "foo", "ws/a.txt@=7"], true);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile%%depotRev% - no such attribute '%trait%' found.")
+                && f.get_str("depotFile") == Some("//depot/ws/a.txt")
+                && f.get_str("depotRev") == Some("#1")
+                && f.get_str("trait") == Some("foo")
+        }), "{frames:?}");
+        assert!(headers(&frames).is_empty(), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_depot_paths_ignore_view_but_local_paths_use_it() {
+        let (root, state, ws) = case_workspace("shelf-view-depot");
+        std::fs::create_dir_all(root.join("workspace/ws/deep")).unwrap();
+        {
+            let mut st = state.write_ok();
+            let spec = st.clients.get_mut(&"wsa".to_string()).unwrap();
+            spec.push_str("\t-//depot/ws/deep/... //wsa/ws/deep/...\n");
+        }
+        seed_source_file(&root, &state, "//depot/ws/deep/e.txt", b"head e\n", "add");
+        state.write_ok().changes.insert(
+            6,
+            ChangeRecord {
+                number: 6,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "shelf".to_string(),
+                files: Vec::new(),
+                status: "shelved".to_string(),
+                shelved: vec![shelved_entry(
+                    "//depot/ws/deep/e.txt",
+                    "edit",
+                    b"shelf e\n",
+                    1,
+                    "text",
+                )],
+                shelf_specs: Vec::new(),
+                global: true,
+                unsubmitted: false,
+            },
+        );
+        let row = (
+            "//depot/ws/deep/e.txt".to_string(),
+            "#1".to_string(),
+            "edit".to_string(),
+            "change 6".to_string(),
+            "text".to_string(),
+        );
+        let files = |args: &[&str]| run(&root, &state, &[cwd_args("user-files", &ws, args)]);
+        let print = |args: &[&str]| {
+            let mut message = cwd_args("user-print", &ws, args);
+            message.put("prog", "p4");
+            run(&root, &state, &[message])
+        };
+        assert_eq!(file_rows(&files(&["@=6"])), vec![row.clone()]);
+        assert_eq!(
+            file_rows(&files(&["//depot/ws/deep/e.txt@=6"])),
+            vec![row.clone()]
+        );
+        assert_eq!(file_rows(&files(&["//depot/ws/...@=6"])), vec![row.clone()]);
+        let frames = files(&["ws/deep/e.txt@=6"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("ws/deep/e.txt@=6")
+        }), "{frames:?}");
+        let frames = files(&["//wsa/ws/deep/e.txt@=6"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("//wsa/ws/deep/e.txt@=6")
+        }), "{frames:?}");
+        let frames = files(&["//nope/ws/deep/e.txt@=6"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0")
+                == Some("%path% - must refer to client '%client%' or a depot.")
+                && f.get_str("path") == Some("//nope/ws/deep/e.txt")
+                && f.get_str("client") == Some("wsa")
+        }), "{frames:?}");
+        let frames = print(&["ws/deep/e.txt@=6"]);
+        assert!(!frames.iter().any(|f| {
+            f.get_str("fmt0")
+                == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("ws/deep/e.txt@=6")
+        }), "{frames:?}");
+        for frames in [files(&["ws/...@=6"]), print(&["ws/...@=6"])] {
+            assert!(file_rows(&frames).is_empty(), "{frames:?}");
+            assert!(frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%pattern% - no such file(s).")
+                    && f.get_str("pattern") == Some("ws/...@=6")
+            }), "{frames:?}");
+        }
+        for frames in [print(&["@=6"]), print(&["//depot/ws/deep/e.txt@=6"])] {
+            assert!(frames.iter().any(|f| {
+                f.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+                    && f.get_str("depotFile") == Some("//depot/ws/deep/e.txt")
+            }), "{frames:?}");
+            let text: String = frames
+                .iter()
+                .filter(|f| f.func() == Some("client-OutputText"))
+                .filter_map(|f| f.get_str("data"))
+                .collect();
+            assert_eq!(text, "shelf e\n");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_files_and_print_apply_per_file_permissions() {
+        let (root, state, ws) = case_workspace("shelf-permissions");
+        seed_source_file(&root, &state, "//depot/ws/a.txt", b"head a\n", "add");
+        seed_source_file(&root, &state, "//depot/ws/secret.txt", b"head secret\n", "add");
+        state.write_ok().protects =
+            "write alice * * //...\nread alice * * -//depot/ws/secret.txt\n".to_string();
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "shelf".to_string(),
+                files: Vec::new(),
+                status: "shelved".to_string(),
+                shelved: vec![
+                    shelved_entry("//depot/ws/a.txt", "edit", b"shelf a\n", 1, "text"),
+                    shelved_entry("//depot/ws/secret.txt", "edit", b"shelf secret\n", 1, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let frames = run(&root, &state, &[cwd_args("user-files", &ws, &["@=7"])]);
+        let rows = file_rows(&frames);
+        assert_eq!(rows.len(), 1, "{frames:?}");
+        assert_eq!(rows[0].0, "//depot/ws/a.txt");
+        for pattern in ["//depot/ws/secret.txt@=7", "ws/secret.txt@=7"] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-files", &ws, &[pattern])],
+            );
+            assert!(file_rows(&frames).is_empty(), "{frames:?}");
+            assert!(frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%pattern% - protected namespace - access denied.")
+                    && f.get_str("pattern") == Some(pattern)
+            }), "{frames:?}");
+        }
+        let frames = run(&root, &state, &[cwd_args("user-files", &ws, &["ws/...@=7"])]);
+        assert_eq!(file_rows(&frames).len(), 1, "{frames:?}");
+        assert!(!frames.iter().any(|f| {
+            f.get_str("fmt0")
+                == Some("%pattern% - protected namespace - access denied.")
+        }), "{frames:?}");
+
+        let frames = run(&root, &state, &[cwd_args("user-print", &ws, &["@=7"])]);
+        let headers: Vec<_> = frames
+            .iter()
+            .filter(|f| {
+                f.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+            })
+            .filter_map(|f| f.get_str("depotFile").map(str::to_string))
+            .collect();
+        assert_eq!(headers, vec!["//depot/ws/a.txt".to_string()], "{frames:?}");
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelf a\n");
+        assert!(!text.contains("secret"));
+        for pattern in ["//depot/ws/secret.txt@=7", "ws/secret.txt@=7"] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-print", &ws, &[pattern])],
+            );
+            assert!(frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%pattern% - protected namespace - access denied.")
+                    && f.get_str("pattern") == Some(pattern)
+            }), "{frames:?}");
+            assert!(!frames.iter().any(|f| {
+                f.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+            }), "{frames:?}");
+            assert!(!frames.iter().any(|f| f.func() == Some("client-OutputText")), "{frames:?}");
+        }
+
+        // List visible but read denied: rows stay, print refuses explicitly.
+        state.write_ok().protects =
+            "list alice * * //...\nread alice * * //depot/ws/a.txt\n".to_string();
+        let frames = run(&root, &state, &[cwd_args("user-files", &ws, &["@=7"])]);
+        assert_eq!(file_rows(&frames).len(), 2, "{frames:?}");
+        assert_eq!(
+            file_rows(&frames)[1].0,
+            "//depot/ws/secret.txt"
+        );
+        let frames = run(&root, &state, &[cwd_args("user-files", &ws, &["ws/secret.txt@=7"])]);
+        assert_eq!(file_rows(&frames).len(), 1, "{frames:?}");
+        let frames = run(&root, &state, &[cwd_args("user-print", &ws, &["@=7"])]);
+        let headers: Vec<_> = frames
+            .iter()
+            .filter(|f| {
+                f.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+            })
+            .filter_map(|f| f.get_str("depotFile").map(str::to_string))
+            .collect();
+        assert_eq!(headers, vec!["//depot/ws/a.txt".to_string()], "{frames:?}");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-print", &ws, &["ws/secret.txt@=7"])],
+        );
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("[%argc% - no|No] permission for operation on file(s).")
+                && f.get_str("argc") == Some("ws/secret.txt@=7")
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.func() == Some("client-OutputText")), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_print_charset_refusal_sends_one_release() {
+        let (root, state, ws) = case_workspace("shelf-charset");
+        let snow = "snow \u{2603}\n".as_bytes();
+        seed_source_file(&root, &state, "//depot/snow.txt", b"head\n", "add");
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "shelf".to_string(),
+                files: Vec::new(),
+                status: "shelved".to_string(),
+                shelved: vec![shelved_entry(
+                    "//depot/snow.txt",
+                    "edit",
+                    snow,
+                    1,
+                    "text",
+                )],
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let mut message = cwd_args("user-print", &ws, &["//depot/snow.txt@=7"]);
+        message.put("charset", "2");
+        let frames = run(&root, &state, &[message]);
+        assert_eq!(
+            frames.iter().filter(|f| f.func() == Some("release")).count(),
+            1,
+            "{frames:?}"
+        );
+        assert!(frames.iter().any(|f| {
+            f.func() == Some("client-Message")
+                && f.get_str("message")
+                    .is_some_and(|text| text.contains("cannot convert text body to iso8859-1"))
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.func() == Some("client-OutputText")), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_shelf_handles_submitted_change_and_diff_modes() {
+        let (root, state, ws) = case_workspace("shelf-describe-diff");
+        for depot in ["//depot/ws/a.txt", "//depot/ws/gone.txt", "//depot/bin.dat"] {
+            seed_source_file(&root, &state, depot, b"one\ntwo\n", "add");
+        }
+        let bin_depot = "//depot/bin.dat".to_string();
+        state.write_ok().files.get_mut(&bin_depot).unwrap().head_type =
+            "binary".to_string();
+        state.write_ok().changes.insert(
+            1,
+            ChangeRecord {
+                number: 1,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "seed".to_string(),
+                files: vec!["//depot/ws/a.txt".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 5,
+                description: "shelf".to_string(),
+                files: Vec::new(),
+                status: "shelved".to_string(),
+                shelved: vec![
+                    shelved_entry("//depot/ws/a.txt", "edit", b"shelf a\n", 1, "text"),
+                    shelved_entry("//depot/bin.dat", "edit", b"\x00binary\n", 1, "binary"),
+                    shelved_entry("//depot/ws/gone.txt", "delete", b"one\ntwo\n", 1, "text"),
+                    shelved_entry("//depot/ws/new.txt", "add", b"new\n", 0, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let all_text = |frames: &[Message]| -> String {
+            frames
+                .iter()
+                .filter_map(|f| f.get_str("data").or_else(|| f.get_str("fmt0")))
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        let describe = |args: &[&str]| run(&root, &state, &[cwd_args("user-describe", &ws, args)]);
+
+        let frames = describe(&["-s", "-S", "1"]);
+        let text = all_text(&frames);
+        assert!(text.contains("Affected files ..."), "{text}");
+        assert!(!text.contains("Shelved files ..."), "{text}");
+        assert!(!text.contains("*pending*"), "{text}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile%%depotRev% %action%")
+                && f.get_str("depotFile") == Some("//depot/ws/a.txt")
+                && f.get_str("action") == Some("add")
+        }), "{frames:?}");
+
+        let frames = describe(&["-S", "7"]);
+        let text = all_text(&frames);
+        assert!(text.contains("Shelved files ..."), "{text}");
+        assert!(text.contains("Differences ..."), "{text}");
+        assert!(text.contains("==== //depot/bin.dat#1 (binary) ===="), "{text}");
+        assert!(text.contains("==== //depot/ws/a.txt#1 (text) ===="), "{text}");
+        assert!(
+            text.contains("1,2c1\n< one\n< two\n---\n> shelf a\n"),
+            "{text}"
+        );
+        assert!(!text.contains("//depot/ws/gone.txt"), "{text}");
+        assert!(!text.contains("//depot/ws/new.txt"), "{text}");
+        assert!(!text.contains("Binary file - no diff."), "{text}");
+        assert!(!text.contains("@@"), "{text}");
+
+        let frames = describe(&["-ds", "-S", "7"]);
+        let text = all_text(&frames);
+        assert_eq!(text.matches("add 0 chunks").count(), 1, "{text}");
+        assert!(text.contains("changed 1 chunks 2 / 1 lines"), "{text}");
+
+        let frames = describe(&["-du", "-S", "7"]);
+        let text = all_text(&frames);
+        assert!(text.contains("@@ -1,2 +1,1 @@"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_subset_shelve_warns_unmatched_and_shelves_matched() {
+        let (root, state, ws) = case_workspace("shelf-subset-warn");
+        seed_source_file(&root, &state, "//depot/b.txt", b"head b\n", "add");
+        seed_source_file(&root, &state, "//depot/a.txt", b"head a\n", "add");
+        for (change, depot, name) in [(11u32, "//depot/b.txt", "b.txt"), (12u32, "//depot/a.txt", "a.txt")] {
+            state.write_ok().changes.insert(
+                change,
+                ChangeRecord {
+                    number: change,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "warn".to_string(),
+                    files: Vec::new(),
+                    status: "pending".to_string(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            state.write_ok().opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "delete".to_string(),
+                local_file: format!("{ws}/{name}"),
+                change,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let done = || {
+            let mut done = Message::new();
+            done.put("func", "dm-SubmitFile").put("handle", "shelve");
+            done
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args(
+                    "user-shelve",
+                    &ws,
+                    &["-c", "11", "//depot/b.txt", "//depot/nope.txt"],
+                ),
+                done(),
+            ],
+        );
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile% - file(s) not opened in that changelist.")
+                && f.get_str("depotFile") == Some("//depot/nope.txt")
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile% - file(s) not opened in that changelist.")
+                && f.get_str("depotFile") == Some("//depot/b.txt")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%change% files shelved.")
+                && f.get_str("change") == Some("Change 11")
+        }), "{frames:?}");
+        {
+            let st = state.read_ok();
+            assert_eq!(st.changes[&11].status, "shelved");
+            assert_eq!(st.changes[&11].shelved.len(), 1);
+            assert_eq!(st.changes[&11].shelved[0].depot_file, "//depot/b.txt");
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args(
+                    "user-shelve",
+                    &ws,
+                    &["-c", "12", "//depot/nope.txt", "//depot/a.txt"],
+                ),
+                done(),
+            ],
+        );
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile% - file(s) not opened in that changelist.")
+                && f.get_str("depotFile") == Some("//depot/nope.txt")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%change% files shelved.")
+                && f.get_str("change") == Some("Change 12")
+        }), "{frames:?}");
+        {
+            let st = state.read_ok();
+            assert_eq!(st.changes[&12].status, "shelved");
+            assert_eq!(st.changes[&12].shelved.len(), 1);
+            assert_eq!(st.changes[&12].shelved[0].depot_file, "//depot/a.txt");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -43766,7 +56724,7 @@ mod stream_creation_tests {
             .values()
             .map(|open| (open.depot_file.as_str(), open.file_type.as_str()))
             .collect();
-        assert!(types.contains(&("//proj/dev/a.txt", "text+Cl")), "{types:?}");
+        assert!(types.contains(&("//proj/dev/a.txt", "text+l")), "{types:?}");
         assert!(types.contains(&("//proj/dev/a.bin", "binary+l")), "{types:?}");
         drop(st);
         let frames = run(
@@ -43775,7 +56733,7 @@ mod stream_creation_tests {
             &[cwd_args("user-opened", &workspace_s, &[])],
         );
         assert!(has_fmt(&frames, "*exclusive*"), "{frames:#?}");
-        assert!(has_field(&frames, "type", "text+Cl"), "{frames:#?}");
+        assert!(has_field(&frames, "type", "text+l"), "{frames:#?}");
         assert!(has_field(&frames, "type", "binary+l"), "{frames:#?}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -43870,7 +56828,7 @@ mod stream_creation_tests {
             let mut st = state.write_ok();
             metadata::save(&root_s, &mut st).unwrap();
         }
-        let loaded = load_state(&root_s);
+        let loaded = load_state(&root_s).unwrap();
         let record = loaded.files.get("//depot/keep.txt").unwrap();
         assert_eq!(record.head_type, "text+S");
         assert_eq!(record.head_rev, 2);
@@ -44199,7 +57157,7 @@ mod stream_creation_tests {
                 .find(|opened| opened.depot_file == "//depot/New.TXT")
                 .map(|opened| opened.file_type.clone())
         };
-        assert_eq!(add_type.as_deref(), Some("text+CSw"));
+        assert_eq!(add_type.as_deref(), Some("text+Sw"));
 
         run(
             &root,
@@ -44662,7 +57620,7 @@ mod stream_creation_tests {
             let mut st = state.write_ok();
             metadata::save(&root_s, &mut st).unwrap();
         }
-        let loaded = load_state(&root_s);
+        let loaded = load_state(&root_s).unwrap();
         assert!(loaded.case_insensitive, "the mode was not persisted");
 
         let state = Arc::new(RwLock::new(loaded));
@@ -44926,7 +57884,7 @@ mod stream_creation_tests {
 
     #[test]
     fn diff2_compares_two_revisions_and_refuses_what_it_does_not_know() {
-        let (root, state, _) = case_workspace("diff2");
+        let (root, state, ws) = case_workspace("diff2");
         seed_source_file(&root, &state, "//depot/a", b"1\n2\n3\n", "add");
         seed_source_file(&root, &state, "//depot/b", b"1\n3\n4", "add");
         seed_source_file(&root, &state, "//depot/same", b"1\n2\n3\n", "add");
@@ -44949,12 +57907,137 @@ mod stream_creation_tests {
         for (args, said) in [
             (&["-dw", "//depot/a", "//depot/b"][..], "is not supported"),
             (&["//depot/a"], "exactly two"),
-            (&["//depot/a#9", "//depot/b"], "at that revision"),
-            (&["//depot/a", "//depot/none"], "no such file"),
+            (&["//depot/a@2,3", "//depot/b"], "A revision range cannot be used here."),
+            (&["//depot/a#=2", "//depot/b"], "A revision range cannot be used here."),
         ] {
             let frames = ask(args);
             assert!(has_fmt(&frames, said) && !has_fmt(&frames, "===="), "{args:?} {frames:#?}");
         }
+        let bad_rev = ask(&["//depot/a#x", "//depot/b"]);
+        assert!(has_field(&bad_rev, "rev", "x"), "{bad_rev:#?}");
+        assert!(
+            bad_rev.iter().any(|frame| frame.get_str("code0") == Some("822155281")),
+            "{bad_rev:#?}"
+        );
+        let none_side = ask(&["//depot/a#99", "//depot/b"]);
+        assert!(
+            none_side.iter().any(|frame| {
+                frame.get_str("code0") == Some("301996253")
+                    && frame.get_str("depotFile") == Some("//depot/b")
+                    && frame.get_str("depotRev") == Some("#1")
+            }),
+            "{none_side:#?}"
+        );
+        let right_missing = ask(&["//depot/a", "//depot/none"]);
+        assert!(
+            right_missing.iter().any(|frame| {
+                frame.get_str("code0") == Some("301996252")
+                    && frame.get_str("depotFile") == Some("//depot/a")
+                    && frame.get_str("depotRev") == Some("#1")
+            }),
+            "{right_missing:#?}"
+        );
+        let left_missing = ask(&["//depot/none", "//depot/a#1"]);
+        assert!(
+            left_missing.iter().any(|frame| {
+                frame.get_str("code0") == Some("301996253")
+                    && frame.get_str("depotFile") == Some("//depot/a")
+                    && frame.get_str("depotRev") == Some("#1")
+            }),
+            "{left_missing:#?}"
+        );
+        let missing_both = ask(&["//depot/none", "//depot/none2"]);
+        assert!(
+            missing_both.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768759")
+                    && frame.get_str("argc") == Some("//depot/none")
+            }),
+            "{missing_both:#?}"
+        );
+        let left_missing_right_none = ask(&["//depot/none", "//depot/a#0"]);
+        assert!(
+            left_missing_right_none.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768759")
+                    && frame.get_str("argc") == Some("//depot/none")
+            }),
+            "{left_missing_right_none:#?}"
+        );
+        let left_none_right_missing = ask(&["//depot/a#0", "//depot/none"]);
+        assert!(
+            left_none_right_missing.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768782")
+                    && frame.get_str("argc") == Some("//depot/a#0")
+            }),
+            "{left_none_right_missing:#?}"
+        );
+        let none_both = ask(&["//depot/a#0", "//depot/a#0"]);
+        assert!(
+            none_both.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768782")
+                    && frame.get_str("argc") == Some("//depot/a#0")
+            }),
+            "{none_both:#?}"
+        );
+        let empty = ask(&["", "//depot/a"]);
+        assert!(
+            empty.iter().any(|frame| {
+                frame.get_str("code0") == Some("805378144")
+                    && frame.get_str("fmt0") == Some("An empty string is not allowed as a file name.")
+            }),
+            "{empty:#?}"
+        );
+        let tagged_left_missing = run(
+            &root,
+            &state,
+            &[tagged_args(
+                "user-diff2",
+                &ws,
+                &["//depot/none", "//depot/a#1"],
+            )],
+        );
+        let record = tagged_left_missing
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{tagged_left_missing:#?}"));
+        assert_eq!(
+            field_order(record),
+            ["status", "depotFile2", "rev2", "type2"],
+            "{tagged_left_missing:#?}"
+        );
+        assert_eq!(record.get_str("status"), Some("right only"));
+        assert_eq!(record.get_str("depotFile2"), Some("//depot/a"));
+        assert_eq!(record.get_str("rev2"), Some("1"));
+        assert_eq!(record.get_str("type2"), Some("text"));
+        assert!(!tagged_left_missing.iter().any(|frame| {
+            frame.func() == Some("client-Message")
+                && frame.get_str("code0") == Some("301996253")
+        }));
+        let tagged_right_missing = run(
+            &root,
+            &state,
+            &[tagged_args(
+                "user-diff2",
+                &ws,
+                &["//depot/a#1", "//depot/none"],
+            )],
+        );
+        let record = tagged_right_missing
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{tagged_right_missing:#?}"));
+        assert_eq!(
+            field_order(record),
+            ["status", "depotFile", "rev", "type"],
+            "{tagged_right_missing:#?}"
+        );
+        assert_eq!(record.get_str("status"), Some("left only"));
+        assert_eq!(record.get_str("depotFile"), Some("//depot/a"));
+        assert_eq!(record.get_str("rev"), Some("1"));
+        assert_eq!(record.get_str("type"), Some("text"));
+        assert!(!tagged_right_missing.iter().any(|frame| {
+            frame.func() == Some("client-Message")
+                && frame.get_str("code0") == Some("301996252")
+        }));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -45202,6 +58285,976 @@ mod stream_creation_tests {
             parse_blob_gc_interval(Some("not-a-number")),
             Some(Duration::from_secs(3600))
         );
+    }
+
+    fn move_history_record(kind: &str, revs: &[(u32, u32, &str, Vec<u8>)]) -> FileRecord {
+        let revisions: Vec<Revision> = revs
+            .iter()
+            .map(|(rev, change, action, body)| {
+                let digest = md5_hex(body);
+                Revision {
+                    rev: *rev,
+                    change: *change,
+                    action: (*action).into(),
+                    time: 1_700_000_000 + *rev as i64,
+                    content: body.clone(),
+                    content_size: body.len() as u64,
+                    content_digest: digest,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let head = revisions.last().expect("at least one revision").clone();
+        FileRecord {
+            head_rev: head.rev,
+            head_action: head.action,
+            head_change: head.change,
+            head_type: kind.into(),
+            head_time: head.time,
+            head_mod_time: head.time,
+            content: head.content,
+            content_size: head.content_size,
+            content_digest: head.content_digest,
+            revisions,
+            ..Default::default()
+        }
+    }
+
+    fn message_lines(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let fmt = frame.get_str("fmt0")?;
+                let mut line = fmt.to_string();
+                while let Some(start) = line.find("%'") {
+                    let Some(end) = line[start + 2..].find("'%") else { break };
+                    let word = line[start + 2..start + 2 + end].to_string();
+                    line.replace_range(start..start + 2 + end + 2, &word);
+                }
+                while let Some(start) = line.find('[') {
+                    let Some(end) = line[start..].find(']') else { break };
+                    line.replace_range(start..start + end + 1, "");
+                }
+                for (key, value) in &frame.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    line = line.replace(&format!("%{key}%"), &value);
+                }
+                Some(line.trim().to_string())
+            })
+            .collect()
+    }
+
+    fn filelog_events(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let code = frame.get_str("code0")?;
+                match code {
+                    "285219047" => Some(format!("head {}", frame.get_str("depotFile")?)),
+                    "402725097" => Some(format!(
+                        "rev {} {} {}",
+                        frame.get_str("depotRev")?,
+                        frame.get_str("change")?,
+                        frame.get_str("action")?
+                    )),
+                    "318904554" => Some(format!(
+                        "credit {} {}{}",
+                        frame.get_str("how")?,
+                        frame.get_str("fromFile")?,
+                        frame.get_str("fromRev")?
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn open_move_pair(
+        st: &mut State,
+        client: &str,
+        ws: &str,
+        old: &str,
+        new: &str,
+        kind: &str,
+    ) -> String {
+        let source_local = format!("{ws}/{}", old.trim_start_matches("//depot/"));
+        let key = open_key(client, &source_local);
+        st.opened.insert(
+            key.clone(),
+            OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: old.to_string(),
+                action: "edit".to_string(),
+                local_file: source_local.clone(),
+                change: 0,
+                locked: false,
+                client: client.to_string(),
+                file_type: kind.to_string(),
+            },
+        );
+        let target = OpenedFile {
+            moved: String::new(),
+            epoch: 0,
+            depot_file: new.to_string(),
+            action: "move/add".to_string(),
+            local_file: format!("{ws}/{}", new.trim_start_matches("//depot/")),
+            change: 0,
+            locked: false,
+            client: client.to_string(),
+            file_type: kind.to_string(),
+        };
+        open_move(st, &key, target, false);
+        source_local
+    }
+
+    #[test]
+    fn move_fstat_reports_both_halves_for_text_binary_executable_and_empty_files() {
+        for (label, kind, body) in [
+            ("text", "text", b"one\ntwo\n".as_slice()),
+            ("binary", "binary", b"\0\xffbinary".as_slice()),
+            ("executable", "text+x", b"#!/bin/sh\necho ok\n".as_slice()),
+            ("empty", "text", b"".as_slice()),
+        ] {
+            let (root, state, ws) = case_workspace(&format!("fstat-move-{label}"));
+            let old = "//depot/wm/a.txt";
+            let new = "//depot/wm/renamed/a2.dat";
+            {
+                let mut st = state.write_ok();
+                st.files.insert(
+                    old.into(),
+                    move_history_record(
+                        kind,
+                        &[
+                            (1, 1, "add", body.to_vec()),
+                            (2, 2, "edit", body.to_vec()),
+                        ],
+                    ),
+                );
+                st.have.insert(have_key("wsa", old), format!("{ws}/wm/a.txt"));
+                st.have_rev.insert(have_key("wsa", old), 2);
+                open_move_pair(&mut st, "wsa", &ws, old, new, kind);
+            }
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args(
+                    "user-fstat",
+                    &ws,
+                    &[
+                        "-T",
+                        "depotFile,movedFile,movedRev,haveRev,headRev,action,headAction,workRev,resolved",
+                        "//depot/wm/...",
+                    ],
+                )],
+            );
+            let names = |frame: &Message| -> Vec<String> {
+                frame
+                    .fields
+                    .iter()
+                    .filter_map(|(name, _)| {
+                        let name = String::from_utf8_lossy(name);
+                        (!name.is_empty() && name != "func").then(|| name.into_owned())
+                    })
+                    .collect()
+            };
+            let source = frames
+                .iter()
+                .find(|frame| frame.get_str("depotFile") == Some(old))
+                .unwrap_or_else(|| panic!("{label}: source fstat missing: {frames:?}"));
+            assert_eq!(
+                names(source),
+                [
+                    "depotFile",
+                    "movedFile",
+                    "headAction",
+                    "headRev",
+                    "haveRev",
+                    "action",
+                    "workRev",
+                ],
+                "{label}"
+            );
+            assert_eq!(source.get_str("movedFile"), Some(new), "{label}");
+            assert_eq!(source.get_str("headRev"), Some("2"), "{label}");
+            assert_eq!(source.get_str("haveRev"), Some("2"), "{label}");
+            assert_eq!(source.get_str("action"), Some("move/delete"), "{label}");
+            assert_eq!(source.get_str("workRev"), Some("2"), "{label}");
+            assert!(source.get(b"resolved").is_none(), "{label}");
+            let target = frames
+                .iter()
+                .find(|frame| frame.get_str("depotFile") == Some(new))
+                .unwrap_or_else(|| panic!("{label}: target fstat missing: {frames:?}"));
+            assert_eq!(
+                names(target),
+                [
+                    "depotFile",
+                    "movedFile",
+                    "movedRev",
+                    "haveRev",
+                    "action",
+                    "workRev",
+                    "resolved",
+                ],
+                "{label}"
+            );
+            assert_eq!(target.get_str("movedFile"), Some(old), "{label}");
+            assert_eq!(target.get_str("movedRev"), Some("2"), "{label}");
+            assert_eq!(target.get_str("haveRev"), Some("2"), "{label}");
+            assert_eq!(target.get_str("action"), Some("move/add"), "{label}");
+            assert_eq!(target.get_str("workRev"), Some("1"), "{label}");
+            assert_eq!(target.get_str("resolved"), Some(""), "{label}");
+
+            let mut revert = cwd_args("user-revert", &ws, &[new]);
+            revert.put("prog", "p4/LINUX26X86_64/2026.2");
+            let mut answer = Message::new();
+            answer
+                .put("path", format!("{ws}/wm/a.txt"))
+                .put("status", "same")
+                .put("func", "server-ReleaseFile");
+            let frames = run(&root, &state, &[revert, answer]);
+            assert_eq!(
+                message_lines(&frames),
+                [
+                    format!("{old}#2 - was move/delete, reverted"),
+                    format!("{new}#none - was move/add, deleted"),
+                ],
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn filelog_follows_old_names_limits_chains_and_legacy_records() {
+        for legacy in [false, true] {
+            let (root, state, ws) = case_workspace(&format!("filelog-move-{legacy}"));
+            {
+                let mut st = state.write_ok();
+                st.files.insert(
+                    "//depot/wm/b.txt".into(),
+                    move_history_record(
+                        "text",
+                        &[
+                            (1, 1, "add", b"one\ntwo\n".to_vec()),
+                            (2, 2, "edit", b"one\nTWO\n".to_vec()),
+                            (3, 3, "move/delete", Vec::new()),
+                        ],
+                    ),
+                );
+                st.files.insert(
+                    "//depot/wm/b2.txt".into(),
+                    move_history_record(
+                        "text",
+                        &[
+                            (1, 3, "move/add", b"one\nTWO\n".to_vec()),
+                            (2, 4, "edit", b"one\nTWO\nthree\n".to_vec()),
+                        ],
+                    ),
+                );
+                if !legacy {
+                    integrate::record_move(&mut st, "//depot/wm/b.txt", "//depot/wm/b2.txt", 1, 3);
+                }
+            }
+            let events = |args: &[&str]| {
+                let frames = run(&root, &state, &[cwd_args("user-filelog", &ws, args)]);
+                filelog_events(&frames)
+            };
+            let full = events(&["//depot/wm/b2.txt"]);
+            assert_eq!(
+                full,
+                [
+                    "head //depot/wm/b2.txt",
+                    "rev #2 change 4 edit",
+                    "rev #1 change 3 move/add",
+                    "credit moved from //depot/wm/b.txt#1,#2",
+                    "head //depot/wm/b.txt",
+                    "rev #2 change 2 edit",
+                    "credit moved into //depot/wm/b2.txt#1",
+                    "rev #1 change 1 add",
+                ],
+                "legacy={legacy}"
+            );
+            assert_eq!(
+                events(&["-m", "2", "//depot/wm/b2.txt"]),
+                [
+                    "head //depot/wm/b2.txt",
+                    "rev #2 change 4 edit",
+                    "rev #1 change 3 move/add",
+                    "credit moved from //depot/wm/b.txt#1,#2",
+                ],
+                "limit stops before the old name, legacy={legacy}"
+            );
+            assert_eq!(
+                events(&["-m", "3", "//depot/wm/b2.txt"]),
+                full,
+                "limit above the new file's revisions follows the old name, legacy={legacy}"
+            );
+            assert_eq!(
+                events(&["//depot/wm/b.txt"]),
+                [
+                    "head //depot/wm/b.txt",
+                    "rev #3 change 3 move/delete",
+                    "rev #2 change 2 edit",
+                    "credit moved into //depot/wm/b2.txt#1",
+                    "rev #1 change 1 add",
+                ],
+                "old name keeps its own history, legacy={legacy}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        let (root, state, ws) = case_workspace("filelog-move-chain");
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/wm/b.txt".into(),
+                move_history_record("text", &[(1, 1, "add", b"one\n".to_vec())]),
+            );
+            st.files.insert(
+                "//depot/wm/b2.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 2, "move/add", b"one\n".to_vec()),
+                        (2, 3, "move/delete", Vec::new()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/wm/b3.txt".into(),
+                move_history_record("text", &[(1, 3, "move/add", b"one\n".to_vec())]),
+            );
+            integrate::record_move(&mut st, "//depot/wm/b.txt", "//depot/wm/b2.txt", 1, 2);
+            integrate::record_move(&mut st, "//depot/wm/b2.txt", "//depot/wm/b3.txt", 1, 3);
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &["//depot/wm/b3.txt"])],
+        );
+        let heads: Vec<String> = filelog_events(&frames)
+            .into_iter()
+            .filter(|event| event.starts_with("head "))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "head //depot/wm/b3.txt",
+                "head //depot/wm/b2.txt",
+                "head //depot/wm/b.txt",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_tagged_move_history_emits_each_section_record() {
+        let (root, state, ws) = case_workspace("filelog-move-tagged");
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/wm/old.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "move/delete", Vec::new()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/wm/new.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 2, "move/add", b"one\n".to_vec()),
+                        (2, 3, "edit", b"one\ntwo\n".to_vec()),
+                    ],
+                ),
+            );
+            integrate::record_move(&mut st, "//depot/wm/old.txt", "//depot/wm/new.txt", 1, 2);
+        }
+        let mut msg = cwd_args("user-filelog", &ws, &["//depot/wm/new.txt"]);
+        msg.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+        let frames = run(&root, &state, &[msg]);
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(records.len(), 2, "{records:#?}");
+        assert_eq!(records[0].get_str("depotFile"), Some("//depot/wm/new.txt"));
+        assert_eq!(records[0].get_str("rev0"), Some("2"));
+        assert_eq!(records[0].get_str("action0"), Some("edit"));
+        assert_eq!(records[0].get_str("rev1"), Some("1"));
+        assert_eq!(records[0].get_str("action1"), Some("move/add"));
+        assert_eq!(records[0].get_str("how1,0"), Some("moved from"));
+        assert_eq!(records[0].get_str("file1,0"), Some("//depot/wm/old.txt"));
+        assert_eq!(records[0].get_str("erev1,0"), Some("#1"));
+        assert_eq!(records[1].get_str("depotFile"), Some("//depot/wm/old.txt"));
+        assert_eq!(records[1].get_str("rev0"), Some("1"));
+        assert_eq!(records[1].get_str("action0"), Some("add"));
+        assert_eq!(records[1].get_str("how0,0"), Some("moved into"));
+        assert_eq!(records[1].get_str("file0,0"), Some("//depot/wm/new.txt"));
+        assert_eq!(records[1].get_str("erev0,0"), Some("#1"));
+        assert!(records[1].get_str("rev1").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_move_history_covers_binary_executable_empty_and_renamed_paths() {
+        for (label, kind, body) in [
+            ("binary", "binary", b"\0\xffbinary".as_slice()),
+            ("executable", "text+x", b"#!/bin/sh\necho ok\n".as_slice()),
+            ("empty", "text", b"".as_slice()),
+        ] {
+            let (root, state, ws) = case_workspace(&format!("filelog-move-kind-{label}"));
+            let old = "//depot/wm/source.dat";
+            let new = "//depot/wm/renamed/out.dat";
+            {
+                let mut st = state.write_ok();
+                st.files.insert(
+                    old.into(),
+                    move_history_record(
+                        kind,
+                        &[
+                            (1, 1, "add", body.to_vec()),
+                            (2, 2, "edit", body.to_vec()),
+                            (3, 3, "move/delete", Vec::new()),
+                        ],
+                    ),
+                );
+                st.files.insert(
+                    new.into(),
+                    move_history_record(kind, &[(1, 3, "move/add", body.to_vec())]),
+                );
+            }
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-filelog", &ws, &[new])],
+            );
+            assert_eq!(
+                filelog_events(&frames),
+                [
+                    format!("head {new}"),
+                    "rev #1 change 3 move/add".to_string(),
+                    format!("credit moved from {old}#1,#2"),
+                    format!("head {old}"),
+                    "rev #2 change 2 edit".to_string(),
+                    format!("credit moved into {new}#1"),
+                    "rev #1 change 1 add".to_string(),
+                ],
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn filelog_legacy_move_works_from_the_deferred_store() {
+        let _env = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        struct FlagGuard(Option<String>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                    None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+                }
+            }
+        }
+        let _guard = FlagGuard(previous);
+        let root = scratch("store-legacy-move");
+        let root_s = root.to_string_lossy().into_owned();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let old = "//depot/wm/b.txt";
+        let new = "//depot/wm/b2.txt";
+        let mut initial = default_state();
+        initial.clients.insert(
+            "wsa".to_string(),
+            format!("Client:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t//depot/... //wsa/...\n"),
+        );
+        initial.files.insert(
+            old.into(),
+            move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"one\ntwo\n".to_vec()),
+                    (2, 2, "edit", b"one\nTWO\n".to_vec()),
+                    (3, 3, "move/delete", Vec::new()),
+                ],
+            ),
+        );
+        initial.files.insert(
+            new.into(),
+            move_history_record(
+                "text",
+                &[
+                    (1, 3, "move/add", b"one\nTWO\n".to_vec()),
+                    (2, 4, "edit", b"one\nTWO\nthree\n".to_vec()),
+                ],
+            ),
+        );
+        assert!(initial.credits.is_empty(), "fixture is a legacy move");
+        metadata::save(&root_s, &mut initial).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty() && !loaded.files_loaded);
+        assert!(loaded.credits.is_empty());
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &[new])],
+        );
+        assert_eq!(
+            filelog_events(&frames),
+            [
+                format!("head {new}"),
+                "rev #2 change 4 edit".to_string(),
+                "rev #1 change 3 move/add".to_string(),
+                format!("credit moved from {old}#1,#2"),
+                format!("head {old}"),
+                "rev #2 change 2 edit".to_string(),
+                format!("credit moved into {new}#1"),
+                "rev #1 change 1 add".to_string(),
+            ]
+        );
+        let old_frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &[old])],
+        );
+        assert_eq!(
+            filelog_events(&old_frames),
+            [
+                format!("head {old}"),
+                "rev #3 change 3 move/delete".to_string(),
+                "rev #2 change 2 edit".to_string(),
+                format!("credit moved into {new}#1"),
+                "rev #1 change 1 add".to_string(),
+            ]
+        );
+        assert!(
+            state.read_ok().files.is_empty() && !state.read_ok().files_loaded,
+            "legacy filelog inference must not materialize the whole store"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fstat_keeps_moved_rev_for_a_pending_move_after_store_restart() {
+        let _env = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        struct FlagGuard(Option<String>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                    None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+                }
+            }
+        }
+        let _guard = FlagGuard(previous);
+        let root = scratch("store-pending-move-fstat");
+        let root_s = root.to_string_lossy().into_owned();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let old = "//depot/wm/a.txt";
+        let new = "//depot/wm/renamed/a2.dat";
+        let mut initial = default_state();
+        initial.clients.insert(
+            "wsa".to_string(),
+            format!("Client:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t//depot/... //wsa/...\n"),
+        );
+        initial.files.insert(
+            old.into(),
+            move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"one\n".to_vec()),
+                    (2, 2, "edit", b"two\n".to_vec()),
+                ],
+            ),
+        );
+        initial
+            .have
+            .insert(have_key("wsa", old), format!("{ws}/wm/a.txt"));
+        initial.have_rev.insert(have_key("wsa", old), 1);
+        open_move_pair(&mut initial, "wsa", &ws, old, new, "text");
+        metadata::save(&root_s, &mut initial).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty() && !loaded.files_loaded);
+        assert_eq!(
+            loaded.opened.values().filter(|open| open.moved.len() > 0).count(),
+            2,
+            "the pending move pair survives the restart"
+        );
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-fstat",
+                &ws,
+                &[
+                    "-T",
+                    "depotFile,action,movedFile,movedRev,haveRev,headRev,workRev,resolved",
+                    "//depot/wm/...",
+                ],
+            )],
+        );
+        let source = frames
+            .iter()
+            .find(|frame| frame.get_str("depotFile") == Some(old))
+            .unwrap_or_else(|| panic!("source fstat missing: {frames:?}"));
+        assert_eq!(source.get_str("movedFile"), Some(new));
+        assert_eq!(source.get_str("headRev"), Some("2"));
+        assert_eq!(source.get_str("haveRev"), Some("1"));
+        assert_eq!(source.get_str("action"), Some("move/delete"));
+        assert_eq!(source.get_str("workRev"), Some("1"));
+        let target = frames
+            .iter()
+            .find(|frame| frame.get_str("depotFile") == Some(new))
+            .unwrap_or_else(|| panic!("target fstat missing: {frames:?}"));
+        assert_eq!(target.get_str("movedFile"), Some(old));
+        assert_eq!(target.get_str("movedRev"), Some("2"));
+        assert_eq!(target.get_str("haveRev"), Some("1"));
+        assert_eq!(target.get_str("action"), Some("move/add"));
+        assert_eq!(target.get_str("workRev"), Some("1"));
+        assert_eq!(target.get_str("resolved"), Some(""));
+        assert!(
+            state.read_ok().files.is_empty() && !state.read_ok().files_loaded,
+            "fstat must resolve the move source from the store without materializing the map"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_orders_move_delete_before_move_add_and_keeps_a_lone_source_open() {
+        let (root, state, ws) = case_workspace("revert-move-order");
+        let old = "//depot/wm/z.txt";
+        let new = "//depot/wm/a3.txt";
+        let other = "//depot/wm/m.txt";
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                old.into(),
+                move_history_record("text", &[(1, 1, "add", b"z\n".to_vec())]),
+            );
+            st.files.insert(
+                new.into(),
+                move_history_record("text", &[(1, 2, "move/add", b"z\n".to_vec())]),
+            );
+            st.files.insert(
+                other.into(),
+                move_history_record("text", &[(1, 1, "add", b"m\n".to_vec())]),
+            );
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+            st.opened.insert(
+                open_key("wsa", &format!("{ws}/wm/m.txt")),
+                OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: other.into(),
+                    action: "edit".into(),
+                    local_file: format!("{ws}/wm/m.txt"),
+                    change: 0,
+                    locked: false,
+                    client: "wsa".into(),
+                    file_type: "text".into(),
+                },
+            );
+        }
+        let revert = |args: &[&str]| {
+            let mut msg = cwd_args("user-revert", &ws, args);
+            msg.put("prog", "p4/LINUX26X86_64/2026.2");
+            msg
+        };
+        let answer = |name: &str| {
+            let mut msg = Message::new();
+            msg.put("path", format!("{ws}/wm/{name}"))
+                .put("status", "same")
+                .put("func", "server-ReleaseFile");
+            msg
+        };
+
+        let frames = run(&root, &state, &[revert(&[old])]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#1 - has been moved, not reverted")]
+        );
+        assert_eq!(state.read_ok().opened.len(), 3, "source alone stays open");
+
+        let frames = run(&root, &state, &[revert(&[new]), answer("z.txt")]);
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{old}#1 - was move/delete, reverted"),
+                format!("{new}#none - was move/add, deleted"),
+            ]
+        );
+        let left: Vec<String> = state
+            .read_ok()
+            .opened
+            .values()
+            .map(|open| open.depot_file.clone())
+            .collect();
+        assert_eq!(left, [other.to_string()]);
+
+        {
+            let mut st = state.write_ok();
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[revert(&["//depot/wm/..."]), answer("z.txt"), answer("m.txt")],
+        );
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{old}#1 - was move/delete, reverted"),
+                format!("{new}#none - was move/add, deleted"),
+                format!("{other}#1 - was edit, reverted"),
+            ]
+        );
+
+        {
+            let mut st = state.write_ok();
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[revert(&[new, old]), answer("z.txt")],
+        );
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{old}#1 - has been moved, not reverted"),
+                format!("{old}#1 - was move/delete, reverted"),
+                format!("{new}#none - was move/add, deleted"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_source_only_uses_the_workspace_revision_not_the_depot_head() {
+        let (root, state, ws) = case_workspace("revert-source-rev");
+        let old = "//depot/wm/b.txt";
+        let new = "//depot/wm/b2.txt";
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                old.into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                    ],
+                ),
+            );
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+            st.have.insert(have_key("wsa", old), format!("{ws}/wm/b.txt"));
+            st.have_rev.insert(have_key("wsa", old), 1);
+        }
+        let mut revert = cwd_args("user-revert", &ws, &[old]);
+        revert.put("prog", "p4/LINUX26X86_64/2026.2");
+        let frames = run(&root, &state, &[revert.clone()]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#1 - has been moved, not reverted")],
+            "workspace has #1 while depot head is #2"
+        );
+
+        state.write_ok().have_rev.remove(&have_key("wsa", old));
+        let frames = run(&root, &state, &[revert.clone()]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#2 - has been moved, not reverted")],
+            "legacy have entry falls back to the head revision"
+        );
+
+        state.write_ok().have.remove(&have_key("wsa", old));
+        let frames = run(&root, &state, &[revert]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#2 - has been moved, not reverted")],
+            "no workspace record falls back to the head revision"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn integrate_enforces_move_halves_and_reverted_undo_stays_visible() {
+        let (root, state, ws) = case_workspace("integrate-move-rules");
+        let old = "//depot/wm/b.txt";
+        let new = "//depot/wm/b2.txt";
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                old.into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "move/delete", Vec::new()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                new.into(),
+                move_history_record("text", &[(1, 2, "move/add", b"one\n".to_vec())]),
+            );
+            integrate::record_move(&mut st, old, new, 1, 2);
+            for (number, description, files) in [
+                (1, "seed", vec![old]),
+                (2, "move b", vec![old, new]),
+            ] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + number as i64,
+                        description: description.into(),
+                        files: files.into_iter().map(str::to_string).collect(),
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        unsubmitted: false,
+                        shelf_specs: Vec::new(),
+                        global: false,
+                    },
+                );
+            }
+        }
+        let lines = |args: &[&str]| {
+            message_lines(&run(
+                &root,
+                &state,
+                &[cwd_args("user-integrate", &ws, args)],
+            ))
+        };
+
+        assert_eq!(
+            lines(&["-n", old, "//depot/wm/c.txt"]),
+            [format!(
+                "{old} - move/delete(s) must be integrated along with matching move/add(s)."
+            )]
+        );
+        assert_eq!(
+            lines(&["-n", new, old]),
+            [format!("{old}#2 - sync/delete from {new}#1")]
+        );
+        assert_eq!(
+            lines(&["-n", "-f", new, old]),
+            [format!("{old}#2 - branch/sync from {new}#1")]
+        );
+        let copy = message_lines(&run(
+            &root,
+            &state,
+            &[cwd_args("user-copy", &ws, &["-n", old, "//depot/wm/c.txt"])],
+        ));
+        assert_eq!(copy, ["File(s) up-to-date."]);
+        let merge = message_lines(&run(
+            &root,
+            &state,
+            &[cwd_args("user-merge", &ws, &["-n", new, old])],
+        ));
+        assert_eq!(
+            merge,
+            [
+                format!("{old}#2 - sync/delete from {new}#1"),
+                format!("must resolve branch from {new}#1"),
+            ]
+        );
+
+        // An undo of the move, reverted, must leave the moved-away source as
+        // a move error rather than reporting it already integrated.
+        let mut taken = Message::new();
+        taken.put("func", "dm-IntegFile");
+        let undo = run(
+            &root,
+            &state,
+            &[cwd_args("user-undo", &ws, &["//depot/wm/...@=2"]), taken],
+        );
+        assert!(
+            !message_lines(&undo).is_empty(),
+            "undo opens the reverse move"
+        );
+        assert_eq!(
+            state.read_ok().opened.len(),
+            2,
+            "undo opens both halves: {:?}",
+            message_lines(&undo)
+        );
+        let mut revert = cwd_args("user-revert", &ws, &["//depot/wm/..."]);
+        revert.put("prog", "p4/LINUX26X86_64/2026.2");
+        let mut answer = Message::new();
+        answer
+            .put("path", format!("{ws}/wm/b2.txt"))
+            .put("status", "same")
+            .put("func", "server-ReleaseFile");
+        let reverted = run(&root, &state, &[revert, answer]);
+        assert_eq!(
+            message_lines(&reverted),
+            [
+                format!("{new}#1 - was move/delete, reverted"),
+                format!("{old}#none - was move/add, deleted"),
+            ]
+        );
+        assert!(
+            state.read_ok().opened.is_empty(),
+            "the reverted undo is back to the submitted move"
+        );
+        let after = lines(&["-n", old, "//depot/wm/c.txt"]);
+        assert_eq!(
+            after,
+            [format!(
+                "{old} - move/delete(s) must be integrated along with matching move/add(s)."
+            )]
+        );
+        assert!(!after
+            .iter()
+            .any(|line| line.contains("already integrated") || line.contains("up-to-date")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -46970,25 +61023,56 @@ mod filetype_semantics_tests {
 
     #[test]
     fn keyword_expansion_covers_the_documented_set() {
-        let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
-        let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
-        let text = String::from_utf8(expanded.clone()).unwrap();
-        assert!(text.contains("$Id: //depot/a.txt#3 $"));
-        assert!(text.contains("$Header: //depot/a.txt#3 $"));
-        assert!(text.contains("$Author: alice $"));
-        assert!(text.contains("$Date: 2023/11/14 $"));
-        assert!(text.contains("$DateUTC: 2023/11/14 $"));
-        assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
-        assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
-        assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 $"));
-        assert!(text.contains("$Change: 42 $"));
-        assert!(text.contains("$File: //depot/a.txt $"));
-        assert!(text.contains("$Revision: #3 $"));
-        // A second run over the already expanded body is byte-identical.
+        crate::datetime::with_timezone("UTC", || {
+            let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
+            let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
+            let text = String::from_utf8(expanded.clone()).unwrap();
+            assert!(text.contains("$Id: //depot/a.txt#3 $"));
+            assert!(text.contains("$Header: //depot/a.txt#3 $"));
+            assert!(text.contains("$Author: alice $"));
+            assert!(text.contains("$Date: 2023/11/14 $"));
+            assert!(text.contains("$DateUTC: 2023/11/14 $"));
+            assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
+            assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
+            assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 UTC $"));
+            assert!(text.contains("$Change: 42 $"));
+            assert!(text.contains("$File: //depot/a.txt $"));
+            assert!(text.contains("$Revision: #3 $"));
+            // A second run over the already expanded body is byte-identical.
+            assert_eq!(
+                expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
+                expanded
+            );
+        });
+    }
+
+    #[test]
+    fn keyword_expansion_follows_the_server_timezone() {
+        let body = b"$Date$ $DateTime$ $DateUTC$ $DateTimeUTC$ $DateTimeTZ$\n";
+        let expand = |tz: &str| {
+            crate::datetime::with_timezone(tz, || {
+                expand_keywords(body, "text+k", "//depot/a.txt", 2, 2, "alice", 1_798_827_203)
+            })
+        };
+        let utc = String::from_utf8(expand("UTC")).unwrap();
         assert_eq!(
-            expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
-            expanded
+            utc.trim_end(),
+            "$Date: 2027/01/01 $ $DateTime: 2027/01/01 18:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/01 18:13:23 +0000 UTC $"
         );
+        if std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            let ny = String::from_utf8(expand("America/New_York")).unwrap();
+            assert_eq!(
+                ny.trim_end(),
+                "$Date: 2027/01/01 $ $DateTime: 2027/01/01 13:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/01 13:13:23 -0500 EST $"
+            );
+        }
+        if std::path::Path::new("/usr/share/zoneinfo/Australia/Sydney").is_file() {
+            let sydney = String::from_utf8(expand("Australia/Sydney")).unwrap();
+            assert_eq!(
+                sydney.trim_end(),
+                "$Date: 2027/01/02 $ $DateTime: 2027/01/02 05:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/02 05:13:23 +1100 AEDT $"
+            );
+        }
     }
 
     #[test]
@@ -47103,19 +61187,22 @@ mod typemap_tests {
     }
 
     #[test]
-    fn typemap_text_types_gain_the_display_marker_on_add() {
-        // A bare text-storage row is stored unchanged but applied with the
-        // historical +C display marker. No body is compressed.
+    fn typemap_types_keep_requested_storage_modifiers() {
+        // A bare text-storage row stays bare; historical aliases expand, +C
+        // is kept when written, and +D is not applied to a file.
         for (mapped, effective) in [
-            ("text", "text+C"),
-            ("unicode", "unicode+C"),
-            ("utf8", "utf8+C"),
-            ("utf16", "utf16+C"),
-            ("symlink", "symlink+C"),
+            ("text", "text"),
+            ("unicode", "unicode"),
+            ("utf8", "utf8"),
+            ("utf16", "utf16"),
+            ("symlink", "symlink"),
             ("text+C", "text+C"),
-            ("text+l", "text+Cl"),
-            ("text+Sw", "text+CSw"),
-            ("text+ko", "text+Cko"),
+            ("text+l", "text+l"),
+            ("text+Sw", "text+Sw"),
+            ("text+ko", "text+ko"),
+            ("ctext", "text+C"),
+            ("cxtext", "text+Cx"),
+            ("xtext", "text+x"),
             // A legacy +D row is never applied to a file and never selects
             // delta encoding; +F is the exact full-blob form.
             ("text+D", "text"),
@@ -49874,6 +63961,73 @@ mod security_tests {
     use super::*;
 
     #[test]
+    fn protection_form_field_keeps_comment_trailing_space() {
+        let spec = "Protections:\n\tsuper user root * //...\n\t## trailing   \n";
+        assert_eq!(
+            spec_field(spec, "Protections").as_deref(),
+            Some("super user root * //...\n## trailing   ")
+        );
+    }
+
+    #[test]
+    fn sizes_warns_for_hidden_and_missing_and_stays_quiet_for_summary() {
+        let mut st = default_state();
+        st.protects = "super user root * //...\n\
+write user plain * //...\n\
+list user plain * -//depot/hidden/...\n"
+            .to_string();
+        let record = || FileRecord {
+            head_rev: 1,
+            head_action: "add".into(),
+            head_change: 1,
+            content: b"abc".to_vec(),
+            content_size: 3,
+            ..Default::default()
+        };
+        st.files.insert("//depot/hidden/h.txt".into(), record());
+        st.files.insert("//depot/public/p.txt".into(), record());
+        let root = std::env::temp_dir().join(format!("fc-sizes-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(st));
+        let run = |args: &[&str]| -> String {
+            let mut msg = Message::new();
+            for arg in args {
+                msg.put("", *arg);
+            }
+            let mut out = Vec::new();
+            send_sizes_at(&mut out, &state, &root_s, &msg, "plain", false, "", "").unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let hidden = run(&["//depot/hidden/h.txt"]);
+        assert!(hidden.contains("554768754") && hidden.contains("//depot/hidden/h.txt"), "{hidden}");
+        let summary = run(&["-s", "//depot/hidden/h.txt"]);
+        assert!(summary.contains("335550910") && summary.contains("//depot/hidden/h.txt"), "{summary}");
+        assert!(!summary.contains("554768754"), "{summary}");
+        let missing = run(&["//depot/missing/x.txt"]);
+        assert!(missing.contains("554768759") && missing.contains("//depot/missing/x.txt"), "{missing}");
+        let missing_summary = run(&["-s", "//depot/missing/x.txt"]);
+        assert!(missing_summary.contains("335550910") && !missing_summary.contains("554768759"), "{missing_summary}");
+        let hidden_wild = run(&["//depot/hidden/..."]);
+        assert!(hidden_wild.contains("554768754") && hidden_wild.contains("//depot/hidden/..."), "{hidden_wild}");
+        let mixed = run(&["//depot/..."]);
+        assert!(mixed.contains("//depot/public/p.txt"), "{mixed}");
+        assert!(!mixed.contains("554768754") && !mixed.contains("//depot/hidden/h.txt"), "{mixed}");
+        for args in [&[][..], &["-s"][..]] {
+            let usage = run(args);
+            assert!(
+                usage.contains("805372935")
+                    && usage.contains("805379413")
+                    && usage.contains("Missing/wrong number of arguments.")
+                    && usage.contains("Usage: %'sizes"),
+                "{args:?}: {usage}"
+            );
+            assert!(!usage.contains("335550910") && !usage.contains("335550918"), "{usage}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn workspace_paths_cannot_escape_the_client_root() {
         let root = std::env::temp_dir().join(format!("fc-path-{}", random_hex(6).unwrap()));
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -50052,6 +64206,103 @@ mod security_tests {
     }
 
     #[test]
+    fn right_denials_keep_other_capabilities_and_follow_order() {
+        let read_denied = protected(
+            "write user bob * //...\n=read user bob * -//depot/public.txt\n",
+        );
+        assert_eq!(protection_for(&read_denied, "bob", "//depot/public.txt"), Some("write"));
+        assert!(!has_read_access(&read_denied, "bob", "//depot/public.txt"));
+        assert!(has_open_access(&read_denied, "bob", "//depot/public.txt"));
+        assert!(has_write_access(&read_denied, "bob", "//depot/public.txt"));
+        assert!(right_denied(&read_denied, "bob", "//depot/public.txt", "read"));
+        assert!(has_read_access(&read_denied, "bob", "//depot/other.txt"));
+
+        let restored = protected(
+            "=read user bob * -//depot/public.txt\nwrite user bob * //depot/public.txt\n",
+        );
+        assert!(has_read_access(&restored, "bob", "//depot/public.txt"));
+
+        let open_denied = protected(
+            "write user bob * //...\n=open user bob * -//depot/public.txt\n",
+        );
+        assert_eq!(protection_for(&open_denied, "bob", "//depot/public.txt"), Some("write"));
+        assert!(has_read_access(&open_denied, "bob", "//depot/public.txt"));
+        assert!(!has_open_access(&open_denied, "bob", "//depot/public.txt"));
+        assert!(has_write_access(&open_denied, "bob", "//depot/public.txt"));
+        assert!(right_denied(&open_denied, "bob", "//depot/public.txt", "open"));
+    }
+
+    #[test]
+    fn hidden_path_helpers_distinguish_hidden_and_visible_paths() {
+        let mut st = protected(
+            "write user * * //...\nlist user bob * -//depot/hidden.txt\nsuper user root * //...\n",
+        );
+        st.files.insert("//depot/hidden.txt".to_string(), FileRecord::default());
+        st.files.insert("//depot/vis.txt".to_string(), FileRecord::default());
+        assert!(hidden_path(&st, "bob", "//depot/hidden.txt"));
+        assert!(!hidden_path(&st, "bob", "//depot/vis.txt"));
+        assert!(!hidden_path(&st, "bob", "//depot/missing.txt"));
+        assert!(!hidden_path(&st, "bob", "//depot/hidden*"));
+        assert!(!hidden_path(&st, "root", "//depot/hidden.txt"));
+        assert_eq!(
+            hidden_exact_key(&st, "bob", "//depot/hidden.txt").as_deref(),
+            Some("//depot/hidden.txt")
+        );
+        assert_eq!(
+            hidden_exact_key(&st, "bob", "hidden.txt").as_deref(),
+            Some("//depot/hidden.txt")
+        );
+        assert!(hidden_exact_key(&st, "bob", "//depot/hidden*").is_none());
+        let (code, text, values) = hidden_refusal("//depot/hidden.txt");
+        assert_eq!(code, "554768754");
+        assert_eq!(text, "%argc% - protected namespace - access denied.");
+        assert_eq!(values, vec![("argc", "//depot/hidden.txt".to_string())]);
+    }
+
+    #[test]
+    fn command_level_gates_follow_levels_and_rights() {
+        let list_only = protected("list user bob * //...\n");
+        assert!(!read_access_somewhere(&list_only, "bob"));
+        assert!(!raw_level_somewhere(&list_only, "bob", 3));
+
+        let read_only = protected("read user bob * //...\n");
+        assert!(read_access_somewhere(&read_only, "bob"));
+        assert!(!raw_level_somewhere(&read_only, "bob", 3));
+
+        let read_denied = protected(
+            "write user bob * //depot/a\n=read user bob * -//depot/a\n",
+        );
+        assert!(!read_access_somewhere(&read_denied, "bob"));
+        assert!(raw_level_somewhere(&read_denied, "bob", 2));
+
+        let open_denied = protected(
+            "read user bob * //depot/a\nopen user bob * //depot/a\n=open user bob * -//depot/a\n",
+        );
+        assert!(raw_level_somewhere(&open_denied, "bob", 3));
+    }
+
+    #[test]
+    fn protections_ignore_another_users_workspace_name() {
+        let mut st = default_state();
+        st.protects = "super user root * //...\nwrite user bob * //...\n".to_string();
+        st.clients.insert(
+            "alice-ws".to_string(),
+            "Client:\talice-ws\nOwner:\talice\n".to_string(),
+        );
+        assert_eq!(
+            client_owner_conflict(&st, "alice-ws", "bob", "user-files"),
+            Some(("alice".to_string(), false))
+        );
+        assert!(client_owner_conflict(&st, "alice-ws", "bob", "user-protects").is_none());
+        assert!(client_owner_conflict(&st, "alice-ws", "bob", "user-protect").is_none());
+        assert_eq!(
+            client_owner_conflict(&st, "alice-ws", "root", "user-files"),
+            Some(("alice".to_string(), true))
+        );
+        assert!(client_owner_conflict(&st, "alice-ws", "", "user-files").is_none());
+    }
+
+    #[test]
     fn host_rules_match_ips_and_cidr() {
         assert!(host_matches("*", "127.0.0.1"));
         assert!(host_matches("127.0.0.1", "127.0.0.1"));
@@ -50059,16 +64310,50 @@ mod security_tests {
         assert!(host_matches("127.0.0.0/8", "127.0.0.1"));
         assert!(!host_matches("10.0.0.0/8", "127.0.0.1"));
         assert!(host_matches("10.0.0.1,127.0.0.1", "127.0.0.1"));
-        assert!(host_matches("proxy-127.0.0.1", "127.0.0.1"));
         assert!(host_matches("::1", "::1"));
         assert!(host_matches("::1/128", "::1"));
-        for rule in ["127.*", "127.0.*", "*.0.0.1", "127...", "...", "10.0.0.1,127.0.0.*", "127.0.0.1/33"] {
+        assert!(!host_matches("proxy-127.0.0.1", "127.0.0.1"));
+        assert!(host_matches("proxy-127.0.0.1", "proxy-127.0.0.1"));
+        assert!(host_matches("proxy-*", "proxy-127.0.0.1"));
+        assert!(!host_matches("proxy-*", "127.0.0.1"));
+        assert!(host_matches("*.0.0.1", "proxy-127.0.0.1"));
+        assert!(host_matches("127.0.0.0/8", "127.0.0.1"));
+        assert!(!host_matches("127.0.0.0/8", "proxy-127.0.0.1"));
+        assert!(host_matches("proxy-127.0.0.0/8", "proxy-127.0.0.1"));
+        assert!(host_matches("proxy-127.*", "proxy-127.0.0.1"));
+        for rule in ["127.*", "127.0.*", "*.0.0.1", "127...", "...", "10.0.0.1,127.0.0.1", "127.0.0.1/33"] {
             assert!(host_matches(rule, "127.0.0.1"), "{rule}");
         }
-        for rule in ["127.1.*", "10.*", "127.0", "127.0.0.0/255.0.0.0"] {
+        for rule in ["127.1.*", "10.*", "127.0.0.0/255.0.0.0", "127.0.0.1-127.0.0.5"] {
             assert!(!host_matches(rule, "127.0.0.1"), "{rule}");
         }
+        for rule in ["127.*", "127.0.0.1", "*.0.0.1", "127.*,10.0.0.1"] {
+            assert!(!host_matches(rule, "10.0.0.5"), "{rule}");
+        }
+        assert!(host_matches("10.0.0.0/8,127.0.0.1", "127.0.0.1"));
+        assert!(host_matches("10.0.0.0/8,127.*", "10.0.0.5"));
+        assert!(host_matches("127.*,10.0.0.1", "10.0.0.1"));
+        assert!(host_matches("127.0.0/24", "127.0.0.1"));
+        assert!(host_matches("127.0/24", "127.0.0.1"));
+        assert!(!host_matches("127/24", "127.0.0.1"));
+        assert!(host_matches("127.0.0", "127.0.0.0"));
+        assert!(!host_matches("127.0.0", "127.0.0.1"));
+        assert!(host_matches("127.0.0.1/33", "11.0.0.1"));
+        assert!(!host_matches("127.0.0.1/33", "192.168.1.1"));
+        assert!(host_matches("10.0.0.0/40", "10.1.1.1"));
+        assert!(!host_matches("10.0.0.0/40", "11.0.0.1"));
+        assert!(host_matches("127.0.0.1/255.255.255.0", "127.0.0.1"));
+        assert!(!host_matches("127.0.0.1/255.255.255.0", "127.0.0.2"));
+        assert!(!host_matches("127.0.0.1/129", "127.0.0.2"));
+        assert!(host_matches("::/0", "127.0.0.1"));
+        assert!(host_matches("[::]/0", "10.0.0.5"));
+        assert!(host_matches("::1/64", "127.0.0.1"));
+        assert!(!host_matches("[::1]/127", "127.0.0.1"));
         assert!(!host_matches("::1/128", "::2"));
+        assert!(host_matches("[::1]/128", "::1"));
+        assert!(host_matches("proxy-::1", "proxy-::1"));
+        assert!(host_matches("[::1],127.0.0.1", "127.0.0.1"));
+        assert!(!host_matches("0.0.0.0/0", "::1"));
     }
 
     #[test]
@@ -53250,6 +67535,7 @@ mod parity_tests {
                 })
                 .collect(),
             excludes: excludes.iter().map(|value| value.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -53465,6 +67751,477 @@ mod parity_tests {
         assert!(!report.our_lock);
         assert_eq!(report.other_open, 0);
     }
+}
+
+#[cfg(test)]
+mod server_2026_surface_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-2026-surface-{tag}-{}",
+            random_hex(8).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message.put("func", func).put("user", user).put("client", client);
+        message
+    }
+
+    fn with_args(func: &str, args: &[&str]) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn run(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            None,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn text_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-OutputText"))
+            .filter_map(|frame| frame.get_str("data"))
+            .collect()
+    }
+
+    fn spec_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OutputData"))
+            .and_then(|frame| frame.get_str("data"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn rendered_messages(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-Message"))
+            .filter_map(|frame| {
+                let mut text = frame.get_str("fmt0")?.to_string();
+                for (key, value) in &frame.fields {
+                    if key.is_empty() || key.starts_with(b"+") {
+                        continue;
+                    }
+                    let name = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    text = text.replace(&format!("%{name}%"), &value);
+                }
+                Some(text)
+            })
+            .collect()
+    }
+
+    fn seed_file(state: &Arc<RwLock<State>>, depot: &str, body: &[u8], revs: u32) {
+        let now = unix_now();
+        let revisions = (1..=revs)
+            .map(|rev| Revision {
+                rev,
+                action: if rev == 1 { "add" } else { "edit" }.to_string(),
+                change: rev,
+                time: now,
+                content: body.to_vec(),
+                content_id: String::new(),
+                content_size: body.len() as u64,
+                content_digest: md5_hex(body),
+            })
+            .collect();
+        state.write_ok().files.insert(
+            depot.to_string(),
+            FileRecord {
+                head_rev: revs,
+                head_action: if revs == 1 { "add" } else { "edit" }.to_string(),
+                head_type: "text".to_string(),
+                head_time: now,
+                head_change: revs,
+                head_mod_time: now,
+                client_file: String::new(),
+                content: body.to_vec(),
+                content_id: String::new(),
+                content_size: body.len() as u64,
+                content_digest: md5_hex(body),
+                revisions,
+                history_lazy: false,
+            },
+        );
+    }
+
+    fn add_change(state: &Arc<RwLock<State>>, number: u32, time: i64) {
+        state.write_ok().changes.insert(
+            number,
+            ChangeRecord {
+                number,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time,
+                description: format!("change {number}"),
+                files: vec!["//depot/a.txt".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+    }
+
+    #[test]
+    fn counters_emit_the_2026_records_in_reference_order() {
+        let root = scratch("counters");
+        let state = Arc::new(RwLock::new(default_state()));
+        seed_file(&state, "//depot/a.txt", b"one\n", 2);
+        seed_file(&state, "//depot/b.txt", b"two\n", 1);
+        add_change(&state, 1, 1700000000);
+        add_change(&state, 2, 1700000001);
+        {
+            let mut st = state.write_ok();
+            st.counters.insert("change".to_string(), "2".to_string());
+            st.counters.insert("maxCommitChange".to_string(), "2".to_string());
+            st.users.insert("alice".to_string(), "alice@example.invalid".to_string());
+        }
+
+        let frames = run(&root, &state, &[with_args("user-counters", &[])]);
+        let lines = rendered_messages(&frames);
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line.split(" = ").next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "change",
+                "depotStats",
+                "graphDepotRefcountState",
+                "maxCommitChange",
+                "security",
+                "upgrade",
+            ],
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|line| line == "security = 0"), "{lines:#?}");
+        assert!(lines.iter().any(|line| line == "upgrade = 61"), "{lines:#?}");
+        let stats = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("depotStats = "))
+            .unwrap_or_else(|| panic!("no depotStats line: {lines:#?}"));
+        assert!(stats.starts_with("revs(3R/2F/12B/"), "{stats}");
+        assert!(stats.contains("; changes(2T/2C/"), "{stats}");
+        assert!(stats.contains("; users(1); lastCalculated("), "{stats}");
+        assert!(stats.contains(";#"), "digest record missing: {stats}");
+        assert!(!stats.contains("alice@example.invalid"), "{stats}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configure_show_emits_the_2026_keys_in_reference_layout() {
+        let root = scratch("configure");
+        let mut initial = default_state();
+        initial.dataset_id = new_dataset_id().unwrap();
+        let state = Arc::new(RwLock::new(initial));
+
+        let frames = run(&root, &state, &[with_args("user-configure", &["show"])]);
+        let output = text_output(&frames);
+        let lines: Vec<&str> = output.lines().collect();
+
+        assert_eq!(lines.len() >= 7, true, "{output}");
+        assert!(lines[0].starts_with("P4ROOT=") && lines[0].ends_with(" (-r)"), "{output}");
+        assert!(lines[1].starts_with("P4PORT=") && lines[1].ends_with(" (-p)"), "{output}");
+        assert!(lines[2].starts_with("P4JOURNAL=") && lines[2].ends_with(" (-J)"), "{output}");
+        assert!(lines[3].starts_with("P4LOG=") && lines[3].ends_with(" (-L)"), "{output}");
+
+        let position = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| *line == needle)
+                .unwrap_or_else(|| panic!("missing {needle:?}: {output}"))
+        };
+        let security = position("security=0 (configure)");
+        let dataset_index = lines
+            .iter()
+            .position(|line| line.starts_with("dataset.id=") && line.ends_with(" (configure)"))
+            .unwrap_or_else(|| panic!("missing dataset.id: {output}"));
+        let dataset = lines[dataset_index]
+            .strip_prefix("dataset.id=")
+            .and_then(|rest| rest.strip_suffix(" (configure)"))
+            .unwrap();
+        assert_eq!(dataset.len(), 36, "{dataset}");
+        assert!(dataset.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "{dataset}");
+        assert_eq!(dataset.matches('-').count(), 4, "{dataset}");
+        let debug = position("server: 1 (P4DEBUG)");
+        let noautocreate = position("dm.user.noautocreate: 0 (configure)");
+        assert!(
+            security < dataset_index && dataset_index < debug && debug < noautocreate,
+            "{output}"
+        );
+
+        // The identifier is stable for the state and survives a reload.
+        let again = text_output(&run(&root, &state, &[with_args("user-configure", &["show"])]));
+        assert!(again.contains(&format!("dataset.id={dataset} (configure)")), "{again}");
+        let root_s = root.to_string_lossy().into_owned();
+        {
+            let mut st = state.write_ok();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let loaded = load_state(&root_s).unwrap();
+        assert_eq!(loaded.dataset_id, dataset);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dataset_id_survives_a_restart_without_a_saved_state_row() {
+        let root = scratch("dataset-id");
+        let root_s = root.to_string_lossy().into_owned();
+        let first = load_state(&root_s).unwrap();
+        let second = load_state(&root_s).unwrap();
+        assert!(!first.dataset_id.is_empty());
+        assert_eq!(first.dataset_id, second.dataset_id);
+        assert_eq!(
+            metadata::load_dataset_id(&root_s).unwrap().as_deref(),
+            Some(first.dataset_id.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_spec_includes_the_2026_limit_fields_before_timeout() {
+        let root = scratch("group");
+        let state = Arc::new(RwLock::new(default_state()));
+        let frames = run(&root, &state, &[with_args("user-group", &["-o", "parity-group"])]);
+        let spec = spec_output(&frames);
+        assert!(
+            spec.contains(
+                "MaxMemory:\tunset\n\nMaxCost:\tunset\n\nCostThreshold:\tunset\n\nMaxCommands:\tunset\n\nTimeout:\t43200\n"
+            ),
+            "{spec}"
+        );
+        let cost = spec.find("MaxCost:\tunset").unwrap();
+        let threshold = spec.find("CostThreshold:\tunset").unwrap();
+        let commands = spec.find("MaxCommands:\tunset").unwrap();
+        let timeout = spec.find("Timeout:\t43200").unwrap();
+        assert!(cost < threshold && threshold < commands && commands < timeout, "{spec}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn file_with_revisions(specs: &[(&str, u64)]) -> FileRecord {
+        let revisions: Vec<Revision> = specs
+            .iter()
+            .enumerate()
+            .map(|(index, (action, size))| Revision {
+                rev: index as u32 + 1,
+                action: action.to_string(),
+                change: index as u32 + 1,
+                time: 1_700_000_000 + index as i64,
+                content: vec![b'x'; *size as usize],
+                content_id: String::new(),
+                content_size: *size,
+                content_digest: String::new(),
+            })
+            .collect();
+        let head = revisions.last().cloned().unwrap_or_default();
+        FileRecord {
+            head_rev: revisions.len() as u32,
+            head_action: head.action,
+            head_type: "text".to_string(),
+            head_time: head.time,
+            head_change: head.change,
+            head_mod_time: head.time,
+            client_file: String::new(),
+            content: head.content,
+            content_id: String::new(),
+            content_size: head.content_size,
+            content_digest: String::new(),
+            revisions,
+            history_lazy: false,
+        }
+    }
+
+    #[test]
+    fn depot_stats_skip_deleted_revision_bytes() {
+        let root = scratch("stats-deleted");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut initial = default_state();
+        initial.dataset_id = new_dataset_id().unwrap();
+        let state = Arc::new(RwLock::new(initial));
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_revisions(&[("add", 4), ("edit", 9), ("delete", 9)]),
+            );
+            st.files.insert(
+                "//depot/b.txt".to_string(),
+                file_with_revisions(&[("move/delete", 5)]),
+            );
+        }
+        let stats = depot_stats_value(&state.read_ok(), &root_s);
+        assert!(stats.starts_with("revs(4R/2F/13B/2D/0C/0U);"), "{stats}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_backed_counters_use_store_aggregate() {
+        let root = scratch("stats-store");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut initial = default_state();
+        initial.dataset_id = new_dataset_id().unwrap();
+        let state = Arc::new(RwLock::new(initial));
+        seed_file(&state, "//depot/a.txt", b"four", 2);
+        {
+            let mut st = state.write_ok();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).unwrap();
+        assert!(!loaded.files_loaded);
+        let stats = depot_stats_value(&loaded, &root_s);
+        assert!(stats.starts_with("revs(2R/1F/8B/0D/0C/0U);"), "{stats}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_counter_and_filter_see_synthesized_counters() {
+        let root = scratch("stats-single");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut initial = default_state();
+        initial.dataset_id = new_dataset_id().unwrap();
+        let state = Arc::new(RwLock::new(initial));
+        let frames = run(&root, &state, &[with_args("user-counter", &["depotStats"])]);
+        let text = rendered_messages(&frames).join("");
+        assert!(text.contains("revs(0R/0F/0B/0D/0C/0U);"), "{text}");
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-counters", &["-e", "depotStats"])],
+        );
+        let lines = rendered_messages(&frames);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("depotStats = "), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dataset_id_meta_row_follows_saved_state() {
+        let root = scratch("dataset-meta");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut initial = default_state();
+        initial.dataset_id = new_dataset_id().unwrap();
+        let first = initial.dataset_id.clone();
+        let state = Arc::new(RwLock::new(initial));
+        {
+            let mut st = state.write_ok();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        assert_eq!(load_state(&root_s).unwrap().dataset_id, first);
+        let second = new_dataset_id().unwrap();
+        {
+            let mut st = state.write_ok();
+            st.dataset_id = second.clone();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        assert_eq!(load_state(&root_s).unwrap().dataset_id, second);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dataset_id_random_failure_is_refused() {
+        let root = scratch("dataset-random");
+        let root_s = root.to_string_lossy().into_owned();
+        let _guard = RandomFailureGuard::enable();
+        assert!(load_state(&root_s).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }
 
 #[cfg(test)]
@@ -53700,7 +68457,7 @@ mod metadata_read_tests {
         let mut log = Vec::new();
         let mut log_msg = Message::new();
         log_msg.put("", "//depot/a.txt");
-        send_filelog(&mut log, &state, &root_s, "//depot/a.txt", &log_msg, "alice").unwrap();
+        send_filelog(&mut log, &state, &root_s, "//depot/a.txt", &log_msg, "alice", "", "").unwrap();
         let log_text = String::from_utf8_lossy(&log);
         assert!(log_text.contains("//depot/a.txt"));
         assert!(log_text.contains("change 1"));
@@ -53833,9 +68590,14 @@ mod metadata_read_tests {
             let found = side(spec).ok().unwrap();
             assert_eq!((&*found.rev, found.text.as_deref()), (rev, Some(text)), "{spec}");
         }
-        for spec in ["//depot/a.txt#99", "//depot/a.txt#0", "//depot/a.txt#have", "//depot/none", ""] {
-            assert!(side(spec).is_err(), "{spec}");
+        for spec in ["//depot/a.txt#99", "//depot/a.txt#0", "//depot/a.txt#have", "//depot/a.txt#none"] {
+            let found = side(spec).ok().unwrap();
+            assert!(found.none, "{spec}");
         }
+        let missing = side("//depot/none").ok().unwrap();
+        assert!(missing.none && missing.missing_file, "missing file is an empty side");
+        let empty = side("").err().unwrap();
+        assert_eq!(empty.0, "805378144");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -53852,6 +68614,15 @@ mod metadata_read_tests {
             ("//depot/a*a", "//depot/a", false),
             ("//...a.t", "//depot/a.t", true),
             ("//depot/a", "//depot/ab", false),
+            ("//depot/*", "//depot/a.txt", true),
+            ("//depot/*", "//depot/dir/b.txt", false),
+            ("//depot/*/*.txt", "//depot/dir/b.txt", true),
+            ("//depot/*/*.txt", "//depot/dir/deep/c.txt", false),
+            ("//depot/.../*.txt", "//depot/a.txt", false),
+            ("//depot/.../*.txt", "//depot/dir/b.txt", true),
+            ("//depot/special/a%2Ab.txt", "//depot/special/a%2Ab.txt", true),
+            ("//depot/special/a%2Ab.txt", "//depot/special/axb.txt", false),
+            ("//depot/special/a*", "//depot/special/a%40b.txt", true),
         ] {
             assert_eq!(depot_matches_exact(pattern, path), matches, "{pattern} {path}");
         }
@@ -54029,10 +68800,19 @@ mod metadata_read_tests {
         use_store: bool,
     ) -> (Vec<FileListRow>, ListingStats) {
         let mut rows = Vec::new();
-        let stats = for_each_listing_row(state, root, user, patterns, max, use_store, |row| {
-            rows.push(row);
-            Ok(())
-        })
+        let stats = for_each_listing_row_filtered(
+            state,
+            root,
+            user,
+            patterns,
+            max,
+            use_store,
+            &|_| false,
+            |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
         .unwrap();
         (rows, stats)
     }
@@ -54098,6 +68878,12 @@ mod metadata_read_tests {
             "//depot/nested/a.txt".to_string(),
             record(3, 9, "edit", 1_700_000_009),
         );
+        // One-folder `*`: a root-level second file fills the -m window while
+        // the nested a.txt above stays outside `//depot/*.txt`.
+        state.files.insert(
+            "//depot/aa.txt".to_string(),
+            record(1, 10, "add", 1_700_000_010),
+        );
         let (root, root_s) = persisted("listing-wildcard", &mut state);
         let flags = metadata::Flags {
             lazy_revisions: false,
@@ -54139,9 +68925,10 @@ mod metadata_read_tests {
             );
         }
 
-        let patterns = vec!["//depot/*.txt".to_string()];
+        let patterns = vec!["//depot/a*.txt".to_string()];
         let (rows, stats) = collect_listing(&deferred, &root_s, "alice", &patterns, 2, true);
         assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.depot != "//depot/nested/a.txt"));
         assert_eq!(stats.selected, 2);
         assert_eq!(stats.scanned, 2, "the wildcard cursor should stop at -m");
 
@@ -54217,10 +69004,11 @@ mod metadata_read_tests {
         state.protects = "write alice * * //...\nread alice * * -//depot/hidden.txt\n".to_string();
         let (root, root_s) = persisted("listing-access", &mut state);
         let state = Arc::new(RwLock::new(state));
-        let cases: [&[&str]; 4] = [
+        let cases: [&[&str]; 5] = [
             &["//depot/..."],
             &["-e", "//depot/..."],
             &["-m", "2", "//depot/..."],
+            &["-e", "-m", "1", "//depot/..."],
             &["-e", "-m", "2", "//depot/..."],
         ];
 
@@ -54239,11 +69027,11 @@ mod metadata_read_tests {
         assert!(b < c, "depot order changed");
         assert!(!text.contains("a.deleted"));
 
-        // -m limits the selected rows before -e drops deleted entries.
+        // -e drops deleted entries before -m limits the selected live rows.
         let text = run_files(&state, &root_s, "alice", &["-e", "-m", "2", "//depot/..."]);
         assert!(!text.contains("a.deleted"));
         assert!(text.contains("//depot/b.txt"));
-        assert!(!text.contains("//depot/c.txt"));
+        assert!(text.contains("//depot/c.txt"));
         match previous {
             Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
@@ -56189,7 +70977,7 @@ mod lazy_write_tests {
             state.changes.insert(7, rec);
         });
         let mut shelve = message("user-shelve", "alice", "ws1", "/ws");
-        shelve.put("", "-c").put("", "7").put("", a);
+        shelve.put("", "-f").put("", "-c").put("", "7").put("", a);
         let mut open = Message::new();
         open.put("func", "dm-ShelveOpen")
             .put("path", "/ws/a.txt")
@@ -56296,6 +71084,7 @@ mod lazy_write_tests {
                     name: "//streams/dev".to_string(),
                     owner: "alice".to_string(),
                     time: 1,
+                    access: 1,
                     description: "dev spec".to_string(),
                     kind: "development".to_string(),
                     parent: "//streams/main".to_string(),
@@ -61128,12 +75917,13 @@ mod admin_surface_tests {
         let taken = save("Change:\tnew\n\nDescription:\n\tx\n\nFiles:\n\t//depot/b\n");
         assert!(taken.contains("can't be added"), "{taken}");
         assert_eq!(state.read_ok().next_change, number + 1);
-        assert_eq!(state.read_ok().changes[&number].description, "y");
+        assert_eq!(state.read_ok().changes[&number].description, "y\n");
         assert_eq!(holds(number), "b new old");
-        // All lines of a description come back as they were sent.
+        // All lines of a description come back as they were sent, ending the
+        // last line like a form does.
         let long = "one\n\n  two\n\tthree";
         save(&format!("Change:\t{number}\n\nDescription:\n\tone\n\n\t  two\n\t\tthree\n\n"));
-        assert_eq!(state.read_ok().changes[&number].description, long);
+        assert_eq!(state.read_ok().changes[&number].description, format!("{long}\n"));
         let read = [with_args("user-change", &["-o", &number.to_string()])];
         let read = format!("{:?}", text(&run(&root, &state, &read)));
         assert!(read.contains(r"\n\tone\n\t\n\t  two\n\t\tthree\n"), "{read}");
@@ -61181,6 +75971,274 @@ mod admin_surface_tests {
             "the manual refusal audit record is missing or duplicated: {funcs:?}"
         );
         clear_log_env();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_timezone_fixture(state: &Arc<RwLock<State>>, time: i64) {
+        let mut st = state.write_ok();
+        let mut file = file_record("alpha\nbeta\n");
+        file.head_rev = 1;
+        file.head_action = "add".to_string();
+        file.head_type = "text".to_string();
+        file.head_time = time;
+        file.head_change = 1;
+        file.head_mod_time = time;
+        if let Some(revision) = file.revisions.first_mut() {
+            revision.time = time;
+            revision.change = 1;
+        }
+        st.files.insert("//depot/file.txt".to_string(), file);
+        st.changes.insert(
+            1,
+            ChangeRecord {
+                number: 1,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time,
+                description: "first change".to_string(),
+                files: vec!["//depot/file.txt".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        st.label_specs.insert(
+            "testlabel".to_string(),
+            LabelRecord {
+                name: "testlabel".to_string(),
+                owner: "alice".to_string(),
+                time,
+                description: "test".to_string(),
+                options: "unlocked noautoreload".to_string(),
+                view: "//depot/...".to_string(),
+            },
+        );
+        st.jobs.insert(
+            "testjob".to_string(),
+            JobRecord {
+                name: "testjob".to_string(),
+                status: "open".to_string(),
+                user: "alice".to_string(),
+                time,
+                description: "test job".to_string(),
+            },
+        );
+        st.user_specs.insert(
+            "alice".to_string(),
+            UserRecord {
+                name: "alice".to_string(),
+                email: "alice@example.com".to_string(),
+                full_name: "Alice".to_string(),
+                update: time,
+                access: time,
+            },
+        );
+        st.depots.insert(
+            "testdepot".to_string(),
+            DepotRecord {
+                name: "testdepot".to_string(),
+                time,
+                description: "test".to_string(),
+                kind: "local".to_string(),
+                map: "testdepot/...".to_string(),
+                stream_depth: String::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn date_rendering_follows_the_server_timezone_in_commands_and_forms() {
+        let _env = env_guard();
+        let root = scratch("timezone-render");
+        clear_log_env();
+        let state = admin_state();
+        let time = 1_798_827_203;
+        seed_timezone_fixture(&state, time);
+
+        let cases: &[(&str, &str, &str, &str, &str, &str)] = &[
+            (
+                "UTC",
+                "2027/01/01",
+                "2027/01/01 18:13:23",
+                "+0000 UTC",
+                "2027-01-01 18:13:23.000000000 0000",
+                "2027/01/01 18:13:23",
+            ),
+            (
+                "America/New_York",
+                "2027/01/01",
+                "2027/01/01 13:13:23",
+                "-0500 EST",
+                "2027-01-01 18:13:23.000000000 -0500",
+                "2027/01/01 13:13:23",
+            ),
+            (
+                "Australia/Sydney",
+                "2027/01/02",
+                "2027/01/02 05:13:23",
+                "+1100 AEDT",
+                "2027-01-01 18:13:23.000000000 1100",
+                "2027/01/02 05:13:23",
+            ),
+        ];
+        for (tz, date, datetime, suffix, diff, wall) in cases {
+            if *tz != "UTC" && !std::path::Path::new("/usr/share/zoneinfo").join(tz).is_file() {
+                continue;
+            }
+            {
+                let mut st = state.write_ok();
+                st.clients.insert(
+                    "wsa".to_string(),
+                    format!(
+                        "Client:\twsa\n\nUpdate:\t{wall}\n\nAccess:\t{wall}\n\nOwner:\talice\n\nRoot:\t/ws/wsa\n\nDescription:\n\t\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //wsa/...\n"
+                    ),
+                );
+            }
+            crate::datetime::with_timezone(tz, || {
+                let output = |frames: &[Message]| {
+                    let mut rendered = String::new();
+                    for frame in frames {
+                        if let Some(data) = frame.get_str("data") {
+                            rendered.push_str(data);
+                        } else if let Some(fmt) = frame.get_str("fmt0") {
+                            let mut line = fmt.to_string();
+                            for (key, value) in &frame.fields {
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                line = line.replace(
+                                    &format!("%{}%", String::from_utf8_lossy(key)),
+                                    &String::from_utf8_lossy(value),
+                                );
+                            }
+                            rendered.push_str(&line);
+                            rendered.push('\n');
+                        }
+                    }
+                    rendered
+                };
+                let frames = run(&root, &state, &[with_args("user-changes", &[])]);
+                assert_eq!(
+                    output(&frames),
+                    format!("Change 1 on {date} by alice@wsa 'first change'\n"),
+                    "{tz} changes"
+                );
+                let frames = run(&root, &state, &[with_args("user-changes", &["-t"])]);
+                assert_eq!(
+                    output(&frames),
+                    format!("Change 1 on {datetime} by alice@wsa 'first change'\n"),
+                    "{tz} changes -t"
+                );
+                let frames = run(&root, &state, &[with_args("user-describe", &["-s", "1"])]);
+                let described = output(&frames);
+                assert!(
+                    described.starts_with(&format!(
+                        "Change 1 by alice@wsa on {datetime}\n\n\tfirst change\n\nAffected files ...\n\n"
+                    )) && described.contains("//depot/file.txt#1 add"),
+                    "{tz} describe: {described}"
+                );
+                let frames = run(&root, &state, &[with_args("user-filelog", &["//depot/file.txt"])]);
+                assert_eq!(
+                    output(&frames),
+                    format!(
+                        "//depot/file.txt\n#1 change 1 add on {date} by alice@wsa (text) 'first change'\n"
+                    ),
+                    "{tz} filelog"
+                );
+                let frames = run(&root, &state, &[with_args("user-annotate", &["-u", "//depot/file.txt"])]);
+                let annotated = output(&frames);
+                assert_eq!(
+                    annotated,
+                    format!(
+                        "//depot/file.txt#1 - add change 1 (text)\n1: alice {date} alpha\n1: alice {date} beta\n"
+                    ),
+                    "{tz} annotate"
+                );
+                let frames = run(&root, &state, &[with_args("user-label", &["-o", "testlabel"])]);
+                let spec = spec_output(&frames);
+                assert!(
+                    spec.contains(&format!("Update:\t{datetime}"))
+                        && spec.contains(&format!("Access:\t{datetime}")),
+                    "{tz} label form: {spec}"
+                );
+                let frames = run(&root, &state, &[with_args("user-job", &["-o", "testjob"])]);
+                assert!(
+                    spec_output(&frames).contains(&format!("Date:\t{datetime}")),
+                    "{tz} job form: {}",
+                    spec_output(&frames)
+                );
+                let frames = run(&root, &state, &[with_args("user-user", &["-o", "alice"])]);
+                let spec = spec_output(&frames);
+                assert!(
+                    spec.contains(&format!("Update:\t{datetime}"))
+                        && spec.contains(&format!("Access:\t{datetime}")),
+                    "{tz} user form: {spec}"
+                );
+                let frames = run(&root, &state, &[with_args("user-depot", &["-o", "testdepot"])]);
+                assert!(
+                    spec_output(&frames).contains(&format!("Date:\t{datetime}")),
+                    "{tz} depot form: {}",
+                    spec_output(&frames)
+                );
+                assert_eq!(fmt_diff_date(time), *diff, "{tz} diff header");
+
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz} info: {info}"
+                );
+                let mut tagged_info = with_args("user-info", &[]);
+                tagged_info.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+                let frames = run(&root, &state, &[tagged_info]);
+                let record = frames.iter().find(|frame| frame.func() == Some("client-FstatInfo")).expect("info record");
+                assert!(
+                    record.get_str("serverDate").is_some_and(|value| value.ends_with(suffix)),
+                    "{tz} tagged info: {record:?}"
+                );
+                let offset = crate::datetime::tz_offset_at(unix_now()).to_string();
+                assert_eq!(
+                    record.get_str("tzoffset"),
+                    Some(offset.as_str()),
+                    "{tz} tagged info offset: {record:?}"
+                );
+
+                let mut tagged_clients = with_args("user-clients", &[]);
+                tagged_clients.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+                let frames = run(&root, &state, &[tagged_clients]);
+                let client = frames
+                    .iter()
+                    .find(|frame| frame.get_str("client") == Some("wsa"))
+                    .expect("client record");
+                assert_eq!(client.get_str("Update"), Some("1798827203"), "{tz} client Update epoch");
+                assert_eq!(client.get_str("Access"), Some("1798827203"), "{tz} client Access epoch");
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn info_timezone_labels_match_reference_for_invalid_tz() {
+        let _env = env_guard();
+        let root = scratch("tz-invalid");
+        clear_log_env();
+        let state = admin_state();
+        for (tz, suffix) in [
+            ("garbage", "+0000 garbage"),
+            ("America/NoSuchZone", "+0000 America"),
+            ("/nonexistent/zone", "+0000 "),
+        ] {
+            crate::datetime::with_timezone(tz, || {
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz}: {info}"
+                );
+            });
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -62055,7 +77113,7 @@ mod hosted_service_wiring_tests {
     fn disabled_hosted_handlers_are_explicit_and_keep_local_fallback() {
         default_hosted_state(|| {
             let root = temp_root("disabled");
-            let state = Arc::new(RwLock::new(load_state(root.to_str().unwrap())));
+            let state = Arc::new(RwLock::new(load_state(root.to_str().unwrap()).unwrap()));
             let mut out = Vec::new();
             hosted_search_query(&mut out, &state, root.to_str().unwrap(), "alice", &message("user-search", &["needle"])).unwrap();
             let text = framed_text(&out);

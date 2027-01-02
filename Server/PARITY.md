@@ -7,21 +7,29 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-12-31** on Linux x86_64 with fork #140, #142 to #144 and #149, which added cases that
+Run on **2027-01-01** on Linux x86_64 with fork #140, #142 to #144 and #149, which added cases that
 write: adding, editing, deleting, moving, merging, folders, changelists, shelves,
-branches, labels and undo, comparing the files left on disk too.
+branches, labels and undo, comparing the files left on disk too. The run was
+`scripts/parity-server.sh --keep --timeout 20`; EV-010
+[1873](../docs/gui-parity/evidence/EV-010/1873-undo-verify-parity-run.txt)
+records the latest run (355 matched, 0 known). No active labels remain in
+[`scripts/parity-server.known`](../scripts/parity-server.known). Earlier
+#745 history before #746/#751 recorded 350/5; 1869 records the 354/1 run on
+#751 and 1866 records 354/1 on #746; 1859/1862, 1854, 1849, 1843 and 1838
+record the 349/6, 340/15, 331/24, 328/27 and 325/30 runs before #743/#747,
+#744, #742 and #740.
 
 | Item | Value |
 |---|---|
 | Reference server and client | version 2026.2, build 3151160 |
 | Compared cases | **355** |
-| Matched | **320** |
-| Known differences | **35**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Matched | **355** |
+| Known differences | **0**; [`scripts/parity-server.known`](../scripts/parity-server.known) has no active labels |
 | Script exit status | **0** |
 
 A known difference does not fail the run. A listed case that matches again does,
-until its line is removed, so the list cannot go stale. Most of
-them are wording, shelves and `undo` of a first revision.
+until its line is removed, so the list cannot go stale. There are no active
+known labels.
 
 A new 2026.2 database refuses users without a password. The script therefore
 starts it once, stops it, sets `security` and `dm.user.noautocreate` back, and
@@ -218,6 +226,7 @@ status.
 | `YYYY/MM/DD`, `YYYY-MM-DD` | `<DATE>` | Run timestamps. |
 | `HH:MM:SS(.fraction)`, including uptime | `<TIME>` | Run timestamps and uptime. |
 | trailing `+HHMM GMT` / `+HHMM UTC` | `<TZ>` | Local time-zone rendering. |
+| `depotStats` `changes(...)` epoch values | `<TIME>` | Sequential setups can cross a second boundary; change counts and flag suffixes are kept. |
 
 The server/peer/client address lines are normalized as whole values because
 one server reports `localhost`, another reports a loopback address, and the

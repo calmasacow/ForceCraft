@@ -60,3 +60,13 @@ unimplemented.
   server at the connection boundary; binary files are never converted, stored
   text stays UTF-8, unmappable characters fail explicitly and every other name
   is refused before connecting.
+- [0015 — A `*` wildcard stays in one folder (#46)](0015-listing-wildcards.md)
+  — depot file patterns are segment-aware like protections and the reference;
+  `...` stays recursive and no one-level option is added.
+- [0016 — Trusted workspace root for writes from a subfolder (#55)](0016-workspace-root-trust.md)
+  — a client may trust only the nearest `P4CONFIG` below home that sets
+  `P4CLIENT`; the server-reported root is not trusted and workspaces without
+  it keep the current-folder limit.
+- [0017 — Depot-name escaping for `@`, `#`, `%` and `*` (#146)](0017-depot-name-escaping.md)
+  — new depot names escape those four characters as `%40`, `%23`, `%25` and
+  `%2A`, workspace paths decode them, and raw legacy names stay reachable.
