@@ -1268,7 +1268,8 @@ fn run_one(
                 }
             }
         };
-        let result = session.run(func, &server_args);
+        let reach = config::workspace_above(Path::new(&cfg.cwd), &cfg.client, &cfg.addr);
+        let result = session.with_reach(reach).run(func, &server_args);
         match result {
             Ok(outcome) => outcome,
             Err(error) => return Err(command_timeout_error(error)),

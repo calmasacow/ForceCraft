@@ -477,6 +477,8 @@ pub struct Session<'a> {
     cfg: &'a Config,
     ui: &'a mut dyn Ui,
     conn: Conn,
+    /// Where files may change, if it is more than the current folder.
+    reach: Option<PathBuf>,
     ticket: Option<String>,
     spec: Option<String>,
     /// Connection path used only for a nested stream-spec lookup when a
@@ -642,6 +644,7 @@ impl<'a> Session<'a> {
         }
         let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
         Ok(Self {
+            reach: None,
             cfg,
             ui,
             conn: link.conn,
@@ -1593,7 +1596,15 @@ impl<'a> Session<'a> {
     }
 
     fn safe_workspace_path(&self, path: &str) -> Option<PathBuf> {
-        safe_local_in(Path::new(&self.cfg.cwd), path)
+        let folder = self.reach.as_deref().unwrap_or(Path::new(&self.cfg.cwd));
+        safe_local_in(folder, path)
+    }
+
+    /// Lets this session change files below `folder`, which holds the current one.
+    /// Only for a folder the user has named, see [`crate::config::workspace_above`].
+    pub fn with_reach(mut self, folder: Option<PathBuf>) -> Self {
+        self.reach = folder;
+        self
     }
 
     fn open_download(&mut self, msg: &Message) -> Result<(), String> {
@@ -1738,8 +1749,9 @@ impl<'a> Session<'a> {
             let mut message = format!("fcc: refusing unsafe download path '{path}'");
             if self.safe_workspace_path(&path).is_none() {
                 message.push_str(
-                    ": it is outside the current folder; if it belongs to this workspace, \
-                     run the command from the workspace root",
+                    ": it is outside the current folder and was not changed; if it belongs to \
+                     this workspace, run the command from the workspace root, or keep a \
+                     P4CONFIG file with P4CLIENT there",
                 );
             }
             self.report(&message, true);
@@ -4362,6 +4374,49 @@ mod tests {
             .unwrap();
         assert!(!outcome.error);
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever the server asks for, nothing outside the named folder changes.
+    #[test]
+    fn a_wider_folder_lets_no_server_write_outside_it() {
+        let dir = temp_dir("reach").canonicalize().unwrap();
+        for folder in ["ws/a", "ws/b", "ws2"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        fs::write(dir.join("ws2/theirs"), b"theirs").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("ws2"), dir.join("ws/link")).unwrap();
+        for (reach, written) in [(Some(dir.join("ws")), true), (None, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // `ws2` starts like the folder; the others leave it on the way.
+            let asked = ["ws/b/x", "ws2/theirs", "ws2/new", "ws/../ws2/up", "ws/link/new", "top"];
+            let paths = asked.map(|path| dir.join(path));
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                greeting(&mut stream, false);
+                for path in paths {
+                    let digest = md5_hex(b"new\n");
+                    send_message(&mut stream, &open_file_message(&path, 4, &digest, false));
+                    send_message(&mut stream, &write_file_message(b"new\n"));
+                    send_message(&mut stream, &close_file_message());
+                }
+                send_message(&mut stream, &release_message());
+                while let Ok(Some(_)) = decode(&mut stream) {}
+            });
+            let cfg = sync_config(port, &dir.join("ws/a"));
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap().with_reach(reach);
+            let outcome = session.run("user-sync", &["//...".to_string()]).unwrap();
+            server.join().unwrap();
+            assert!(outcome.error);
+            assert_eq!(dir.join("ws/b/x").exists(), written);
+            assert_eq!(fs::read(dir.join("ws2/theirs")).unwrap(), b"theirs");
+            assert_eq!(fs::read_dir(dir.join("ws2")).unwrap().count(), 1);
+            assert!(!dir.join("top").exists());
+            let _ = fs::remove_file(dir.join("ws/b/x"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
