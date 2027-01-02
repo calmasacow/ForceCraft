@@ -1,0 +1,37 @@
+Fork #185: shortcuts in the native window, and a list of them
+Date: 2027-01-02, Linux x86_64.
+
+1. Keys
+   As in egui: F1 help, F5 refresh, F2 rename, Ctrl+1 open files, Ctrl+2
+   submitted, Ctrl+4 labels, Ctrl+6 jobs, Ctrl+7 streams, Ctrl+G go to path,
+   Ctrl+F search, Ctrl+E check out, Ctrl+D differences, Ctrl+T history,
+   Ctrl+S submit, Ctrl+Shift+G get newest.
+   F1, or the button "Keys" in the status line, lists them all with the ones
+   there were before.
+   Kept from before, and not as in egui: Ctrl+R loads the depot path (egui
+   reverts), Ctrl+O lists the open files (egui opens a connection).
+   Revert has no key here.
+
+2. Safety
+   No key answers a question: submit, and the first change to a workspace folder,
+   still need the button. The list of keys takes the place of a plan on show, and
+   that plan then has to be asked for again. While a form is open the keys for
+   files do nothing but say so.
+   F5 loads the list that is there, not a path that is half typed.
+
+3. Seen in the real window
+   Scripted key presses and screenshots on Linux, on our server and the reference
+   server: list of keys, check out, own changes, history, submit without a
+   description (refused), labels, refresh. The same on both.
+
+4. Tests
+   One compares the list with the keys there are, in both directions. One presses
+   the file keys with nothing chosen, and then lists, refresh, check out and help
+   with a prepared server. The refusal while a form is open has no test.
+
+Not here: egui's keys for what this window cannot do, and changing keys.
+Windows and macOS were not looked at.
+
+Tests: native window 83 passed; server 1076, client and egui 924, 2 ignored.
+parity-server 355 of 355 matched, parity-client 69/69, parity-authz 70/70,
+parity 42/42.

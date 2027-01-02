@@ -5303,3 +5303,4 @@ production or important data.
 | [`1882-native-labels-jobs.txt`](1882-native-labels-jobs.txt) | fork #178 | Native window edits, makes, deletes labels and takes files out of them, edits all fields of a job and deletes jobs; scripted window runs on both servers; label forms with a slip are refused instead of saved. |
 | [`1883-native-themes.txt`](1883-native-themes.txt) | fork #180 | Native window in light, dark or the theme of the system: computed contrast of both palettes, the kept choice, scripted window runs in light. |
 | [`1884-subfolder-writes.txt`](1884-subfolder-writes.txt) | fork #55 | `fcc` in a subfolder changes files of the whole workspace when a settings file there names it (decision 0016); hostile-server test and runs on both servers. |
+| [`1885-native-keys.txt`](1885-native-keys.txt) | fork #185 | Native window with egui's shortcuts and a list of them on F1; what differs from egui, which keys ask, scripted window runs on both servers. |
