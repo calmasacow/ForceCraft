@@ -29,11 +29,11 @@ against version 2026.2; [Server parity](Server/PARITY.md) has that result.
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence | Last recorded |
 |---|---|---|---:|---:|---:|---|
-| Server, with writing | `p4d` `2026.2/3151160` | fork | 355 | **355** | **0 known** | 2027-01-01 |
+| Server, with writing | `p4d` `2026.2/3151160` | fork | 355 | **355** | **0 known** | 2027-01-02 |
 | Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-12-07 |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-12-07 |
 
-All suites exit `0`. The [fork run](docs/gui-parity/evidence/EV-010/1829-native-streams.txt) passed **1803 tests** (server 905, client 330, egui 568), with two ignored. These numbers are a measured status, not a claim of complete
+All suites exit `0`. The [fork run](docs/gui-parity/evidence/EV-010/1883-native-themes.txt) passed **1998 tests** (server 1076, client 353, egui 569), with two ignored. These numbers are a measured status, not a claim of complete
 parity. The server suite covers an 81-case read/write-command matrix after an
 identical two-revision write flow; the client suite covers 69 client-focused
 cases. Other harnesses cover commands, authorization, daemons, and topology (see
@@ -125,7 +125,7 @@ wording or unsupported tunables; all of them are now fixed.
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 1803 | Server 905, client 330, egui 568. Two ignored. GPUI adds 50 opt-in checks. |
+| `cargo test --workspace` | 1998 | Server 1076, client 353, egui 569. Two ignored. GPUI adds 81 opt-in checks. |
 
 All of the above pass at the recorded heads; the server suite is 81/81 on
 version 2025.2, the longer one matches all 355 on 2026.2, and the client suite
