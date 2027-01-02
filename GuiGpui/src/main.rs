@@ -15,12 +15,13 @@ mod preview;
 mod query;
 mod shell;
 mod streams;
+mod theme;
 mod tree;
 
 use forcecraft_client::net::{CancelToken, ProxyConfig, CANCELLED};
 use forcecraft_client::session::Config;
 use gpui::{
-    actions, div, prelude::*, px, rgb, size, uniform_list, App, Bounds, Context, Div, Entity,
+    actions, div, prelude::*, px, size, uniform_list, App, Bounds, Context, Div, Entity,
     FocusHandle, FontWeight, KeyBinding, Role, ScrollStrategy, SharedString, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
@@ -29,6 +30,10 @@ use query::{Kind, Listing, Row};
 use shell::{Connection, Fields};
 use std::ops::Range;
 use std::path::PathBuf;
+use theme::{
+    rgb, Theme, ACCENT, ADDED, BACKGROUND, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, STRIPE,
+    TEXT,
+};
 
 actions!(
     forcecraft_gpui,
@@ -45,18 +50,6 @@ actions!(
         Bottom
     ]
 );
-
-const BACKGROUND: u32 = 0x14171c;
-const PANEL: u32 = 0x1b1f26;
-const STRIPE: u32 = 0x181c22;
-const HOVER: u32 = 0x262c36;
-const BORDER: u32 = 0x2e3540;
-const TEXT: u32 = 0xe4e8ee;
-const MUTED: u32 = 0x9aa5b4;
-const ACCENT: u32 = 0x7cc4ff;
-const ADDED: u32 = 0x8fdc9a;
-const ERROR: u32 = 0xff9b8f;
-const SELECTION: u32 = 0x2f5578;
 
 const PATH_CHANGED: &str = "Path changed. Press Enter to load it.";
 const CONNECTION_CHANGED: &str = "Connection changed. Press Ctrl+R to load its files.";
@@ -95,6 +88,9 @@ struct Browser {
     remembered: Vec<Connection>,
     history: PathBuf,
     history_error: Option<SharedString>,
+    theme: Theme,
+    /// Where the theme is kept.
+    theme_file: PathBuf,
     /// Set while the history file is read or written; one change at a time.
     syncing: bool,
     /// The connection `listing` was requested from.
@@ -205,6 +201,8 @@ impl Browser {
             remembered: Vec::new(),
             history: PathBuf::new(),
             history_error: None,
+            theme: Theme::default(),
+            theme_file: PathBuf::new(),
             syncing: false,
             source: Connection::default(),
             path,
@@ -298,6 +296,15 @@ impl Browser {
                 changed.into()
             }
         };
+        cx.notify();
+    }
+
+    fn next_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = self.theme.next();
+        self.theme.apply(window.appearance(), cx);
+        if let Err(reason) = self.theme.save(&self.theme_file) {
+            self.refuse(format!("{reason}. The theme is not kept"), cx);
+        }
         cx.notify();
     }
 
@@ -924,17 +931,34 @@ impl Render for Browser {
             )
             .child(
                 div()
-                    .id("status")
-                    .role(Role::Status)
-                    .aria_label(self.status.clone())
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .px_4()
-                    .py_2()
+                    .py_1()
                     .bg(rgb(PANEL))
                     .border_t_1()
                     .border_color(rgb(BORDER))
-                    .text_sm()
-                    .text_color(rgb(if self.failed { ERROR } else { MUTED }))
-                    .child(self.status.clone()),
+                    .child(
+                        div()
+                            .id("status")
+                            .role(Role::Status)
+                            .aria_label(self.status.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(rgb(if self.failed { ERROR } else { MUTED }))
+                            .child(self.status.clone()),
+                    )
+                    .child(
+                        shell::button("theme", format!("Theme: {}", self.theme.word()), true)
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.next_theme(window, cx)),
+                            ),
+                    ),
             )
     }
 }
@@ -978,6 +1002,7 @@ fn main() {
         std::process::exit(2);
     });
     let history = forcecraft_client::net::home_file(".forcecraft_connections");
+    let theme_file = forcecraft_client::net::home_file(".forcecraft_gpui_theme");
     gpui_platform::application().run(move |cx| {
         bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -1000,6 +1025,13 @@ fn main() {
                 let mut browser = Browser::new(cfg, proxy, path, window, cx);
                 browser.history = history;
                 browser.sync_history(None, cx);
+                browser.theme = Theme::load(&theme_file);
+                browser.theme_file = theme_file;
+                browser.theme.apply(window.appearance(), cx);
+                cx.observe_window_appearance(window, |browser, window, cx| {
+                    browser.theme.apply(window.appearance(), cx);
+                })
+                .detach();
                 browser
             });
             let asked = browser.downgrade();
@@ -2988,7 +3020,10 @@ mod tests {
         });
         cx.simulate_accessibility_activation();
         let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
-            let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).center();
+            let at = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id}"))
+                .center();
             cx.simulate_click(at, Modifiers::default());
             cx.run_until_parked();
         };
@@ -6201,6 +6236,31 @@ mod tests {
         });
         assert!(cx.debug_bounds("integrate-here").is_none());
         server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn the_theme_is_changed_and_kept(cx: &mut TestAppContext) {
+        let dir = history::tests::Dir::new("theme-button");
+        let file = dir.file();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut browser = Browser::new(test_config(1), None, "//...".into(), window, cx);
+            browser.theme_file = file.clone();
+            browser
+        });
+        for theme in [Theme::Light, Theme::System, Theme::Dark] {
+            let at = cx.debug_bounds("theme").unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+            view.read_with(cx, |this, _| assert!(this.theme == theme && !this.failed));
+            assert_eq!(Theme::load(&file), theme);
+        }
+        // Not kept, but still followed, and said.
+        view.update(cx, |this, _| this.theme_file = PathBuf::new());
+        let at = cx.debug_bounds("theme").unwrap().center();
+        cx.simulate_click(at, Modifiers::default());
+        view.read_with(cx, |this, _| {
+            assert!(this.theme == Theme::Light && this.status.contains("not kept"));
+        });
     }
 
     #[gpui::test]

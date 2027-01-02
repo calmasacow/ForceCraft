@@ -6,12 +6,12 @@
 
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::shell::{button, labelled, Connection};
-use crate::{Browser, BORDER, MUTED, PANEL};
+use crate::{rgb, Browser, BORDER, MUTED, PANEL};
 use forcecraft_client::net::{CancelToken, ProxyConfig};
 use forcecraft_client::query::display;
 use forcecraft_client::session::{Config, Outcome, RunFailure, Session};
 use forcecraft_client::ui::Ui;
-use gpui::{div, prelude::*, rgb, App, Context, Div, Entity, Role, Stateful, Window};
+use gpui::{div, prelude::*, App, Context, Div, Entity, Role, Stateful, Window};
 use std::ops::Range;
 
 const MAX_FORM: usize = 64 * 1024;

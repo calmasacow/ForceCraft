@@ -1,9 +1,9 @@
 //! The depot folders, read one level at a time when they are opened.
 
-use crate::{Browser, ACCENT, HOVER, MUTED, PANEL, SELECTION, TEXT};
+use crate::{rgb, Browser, ACCENT, HOVER, MUTED, PANEL, SELECTION, TEXT};
 use forcecraft_client::query::{self, Folders};
 use gpui::{
-    actions, div, prelude::*, px, rgb, uniform_list, App, Context, FocusHandle, KeyBinding, Role,
+    actions, div, prelude::*, px, uniform_list, App, Context, FocusHandle, KeyBinding, Role,
     ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window,
 };
 use std::ops::Range;

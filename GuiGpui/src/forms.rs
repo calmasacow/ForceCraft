@@ -4,9 +4,9 @@
 use crate::act::{Ask, Target, Task};
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::shell::{button, Connection};
-use crate::{Browser, BORDER, MUTED, PANEL};
+use crate::{rgb, Browser, BORDER, MUTED, PANEL};
 use forcecraft_client::workspace::{self, Form, Sheet};
-use gpui::{div, prelude::*, rgb, Context, Div, Entity, Role, Stateful, Window};
+use gpui::{div, prelude::*, Context, Div, Entity, Role, Stateful, Window};
 
 pub struct Editor {
     /// The connection the form came from; saving writes to no other.

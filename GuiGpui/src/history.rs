@@ -55,11 +55,18 @@ pub fn sync(
         .map(|c| [&c.server, &c.user, &c.workspace])
         .collect();
     let data = serde_json::to_vec(&rows).map_err(|e| e.to_string())?;
+    replace(path, &data)?;
+    Ok(items)
+}
+
+/// Puts a file with this content in place of the old one, whole or not at all.
+pub fn replace(path: &Path, data: &[u8]) -> Result<(), String> {
+    let failed = |e| format!("Cannot write {}: {e}", path.display());
     // Only clean up a file this write created.
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = private().create_new(true).open(&temp).map_err(failed)?;
     let write = || {
-        file.write_all(&data)?;
+        file.write_all(data)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)
@@ -67,8 +74,7 @@ pub fn sync(
     write().map_err(|e| {
         let _ = fs::remove_file(&temp);
         failed(e)
-    })?;
-    Ok(items)
+    })
 }
 
 fn private() -> OpenOptions {

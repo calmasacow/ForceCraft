@@ -7,14 +7,14 @@ use crate::preview::text_of;
 use crate::query::{self, Kind, Listing, Row};
 use crate::shell::{button, labelled, Connection};
 use crate::streams;
-use crate::{Browser, BORDER, PANEL};
+use crate::{rgb, Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
 use forcecraft_client::session::Config;
 use forcecraft_client::workspace::{
     self, Action, Edit, Form, Integrated, JobEdit, Resolve, Sheet, Shelf, Submission,
 };
 use gpui::{
-    actions, div, prelude::*, rgb, App, Context, Div, Entity, KeyBinding, PathPromptOptions, Window,
+    actions, div, prelude::*, App, Context, Div, Entity, KeyBinding, PathPromptOptions, Window,
 };
 use std::future::Future;
 use std::path::PathBuf;

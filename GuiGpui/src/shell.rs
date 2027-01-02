@@ -2,11 +2,11 @@
 //! edit and switch them.
 
 use crate::path_input::PathInput;
-use crate::{tree, Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, TEXT};
+use crate::{rgb, tree, Browser, ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECTION, TEXT};
 use forcecraft_client::net::ServerAddr;
 use forcecraft_client::session::Config;
 use gpui::{
-    div, prelude::*, px, relative, rgb, App, Context, Div, Entity, FontWeight, Role, SharedString,
+    div, prelude::*, px, relative, App, Context, Div, Entity, FontWeight, Role, SharedString,
     Stateful, Window,
 };
 use std::net::IpAddr;

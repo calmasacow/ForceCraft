@@ -3,12 +3,13 @@
 use crate::query::{self, Kind, Listing, Row};
 use crate::shell::button;
 use crate::{
-    Bottom, Browser, PageDown, PageUp, Top, ACCENT, ADDED, BORDER, ERROR, MUTED, PANEL, SELECTION,
+    rgb, Bottom, Browser, PageDown, PageUp, Top, ACCENT, ADDED, BORDER, ERROR, MUTED, PANEL,
+    SELECTION,
 };
 use forcecraft_client::net::CancelToken;
 use forcecraft_client::query::Body;
 use gpui::{
-    actions, div, prelude::*, px, rgb, uniform_list, App, Context, Div, FocusHandle, KeyBinding,
+    actions, div, prelude::*, px, uniform_list, App, Context, Div, FocusHandle, KeyBinding,
     ListHorizontalSizingBehavior, Role, ScrollStrategy, SharedString, Stateful,
     UniformListScrollHandle, Window,
 };
