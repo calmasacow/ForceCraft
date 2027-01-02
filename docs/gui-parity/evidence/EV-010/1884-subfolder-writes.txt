@@ -1,0 +1,39 @@
+Fork #55: revert and sync from a subfolder, as decision 0016 says
+Date: 2027-01-02, Linux x86_64.
+Reference server 2026.2, build 3151160, observed from outside only.
+
+1. Rule
+   fcc changes files only below the current folder. Now it may also change files
+   below the folder of the nearest settings file (P4CONFIG), if that file
+   - names the workspace in use with P4CLIENT,
+   - names the same server and the same use of TLS, if it has a P4PORT line, and
+   - lies below the home folder, not in it, and holds the current folder.
+   Nothing a server says is used for this. Links that leave the folder are
+   refused as before. The same limit holds for what a server may have read,
+   sent or deleted, since one check decides all of it.
+
+2. Run with fcc in folder "a" on files of folder "b", on both servers
+   settings file             revert //depot/b/y     sync -f //depot/b/z
+   none                      refused, as before     refused, as before
+   names another workspace   refused                refused
+   names this workspace      text is back           file is back
+   the same, "b" is a link   -                      refused, nothing written
+     out of the workspace
+   The output was the same on our server and on the reference server. The
+   refusal now says that the file was not changed and how to allow it.
+
+3. Tests
+   The rule in 12 cases. A prepared server that asks for a file in the
+   workspace, a folder whose name starts the same, "..", a link and the folder
+   above: only the first is written, and none of them without the settings file.
+
+Known limits:
+- without such a settings file "revert" still closes the file on the server
+  and leaves the changed text, and says so;
+- if the settings file lies above the workspace root, files between the two may
+  be changed as well: the root itself is known only from the server;
+- both windows name the workspace folder in their own way and are unchanged.
+
+Tests: server 1076 passed, client and egui 924, native window 81; 2 ignored.
+parity-server 355 of 355 matched, parity-client 69/69, parity-authz 70/70,
+parity 42/42.

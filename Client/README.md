@@ -229,6 +229,13 @@ P4CLIENT=alice-ws
 Precedence is command line, then environment, then `P4CONFIG`, then
 `P4ENVIRO`, then built-in defaults.
 
+`fcc` changes only files below the current folder, whatever the server asks for.
+To work on a whole workspace from any folder in it, keep a settings file with
+`P4CLIENT` in the workspace root. Files anywhere below the folder of that file may
+then be changed, as long as it names the workspace in use, and the server if it has
+a `P4PORT` line. Only the nearest settings file counts, and only one below the home
+folder.
+
 ## TLS and trust
 
 TLS uses trust-on-first-use, like the reference client. The server certificate

@@ -10,6 +10,7 @@
 //! (`P4USER` / `FCCUSER`, `P4PORT` / `FCCPORT`, ...). The `FCC` form wins when
 //! both are set; the reference-prefixed form remains a fallback for interoperability.
 
+use crate::net::{home_file, ServerAddr};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -123,6 +124,29 @@ fn config_path(cwd: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+}
+
+/// The folder a command may change files in although it runs in a folder below:
+/// the one whose settings file names this workspace, and this server if it names
+/// one. Only the nearest file counts, and only below the home folder, so nothing
+/// a server says and no stray file further up can widen it (decision 0016).
+pub fn workspace_above(cwd: &Path, client: &str, server: &ServerAddr) -> Option<PathBuf> {
+    let file = config_path(cwd)?;
+    let mut named = BTreeMap::new();
+    read_settings(&file, &mut named);
+    let named = |name| resolve_with(name, &named, |_| None);
+    if named("P4CLIENT")? != client {
+        return None;
+    }
+    if let Some(port) = named("P4PORT") {
+        if ServerAddr::parse(&port).ok()? != *server {
+            return None;
+        }
+    }
+    let home = home_file("x").parent()?.canonicalize().ok()?;
+    let folder = file.parent()?.canonicalize().ok()?;
+    let inside = cwd.canonicalize().ok()?.starts_with(&folder);
+    (inside && folder != home && folder.starts_with(&home)).then_some(folder)
 }
 
 fn read_settings(path: &Path, values: &mut BTreeMap<String, String>) {
@@ -530,5 +554,48 @@ pub(crate) mod tests {
         // An explicit empty FCC entry masks the legacy file value.
         dir.write(".p4config", "FCCPORT=\nP4PORT=fallback.example:1666\n");
         assert_eq!(resolve_in(dir.path(), "P4PORT"), None);
+    }
+
+    #[test]
+    fn only_a_settings_file_of_this_workspace_below_home_widens_the_folder() {
+        let scope = EnvScope::new();
+        let server = ServerAddr::parse("one:1666").unwrap();
+        let above = |cwd: &Path| workspace_above(cwd, "ws", &server);
+        let home = scope.home().canonicalize().unwrap();
+        let (root, deep) = (home.join("dev/ws"), home.join("dev/ws/a/b"));
+        fs::create_dir_all(&deep).unwrap();
+        let write = |folder: &Path, text: &str| fs::write(folder.join(".p4config"), text).unwrap();
+
+        assert_eq!(above(&deep), None);
+        // The home folder itself never counts.
+        write(&home, "P4CLIENT=ws\n");
+        assert_eq!(above(&deep), None);
+        for (text, counts) in [
+            ("P4CLIENT=ws\n", true),
+            ("P4CLIENT=ws\nP4PORT=one:1666\n", true),
+            ("FCCCLIENT=ws\nP4CLIENT=other\n", true),
+            ("P4CLIENT=ws\nP4PORT=two:1666\n", false),
+            ("P4CLIENT=ws\nP4PORT=ssl:one:1666\n", false),
+            ("P4CLIENT=other\n", false),
+            ("P4CLIENT=\n", false),
+            ("P4PORT=one:1666\n", false),
+        ] {
+            write(&root, text);
+            assert_eq!(above(&deep), counts.then(|| root.clone()), "{text}");
+        }
+        write(&root, "P4CLIENT=ws\n");
+        // A nearer file that says nothing of it hides the one above.
+        write(&root.join("a"), "P4USER=ann\n");
+        assert_eq!(above(&deep), None);
+        assert_eq!(above(&root), Some(root.clone()));
+        fs::remove_file(root.join("a/.p4config")).unwrap();
+        // One file by name, for a folder that is not below it.
+        scope.set("P4CONFIG", root.join(".p4config"));
+        assert_eq!(above(&deep), Some(root.clone()));
+        assert_eq!(above(&home.join("dev")), None);
+        scope.unset("P4CONFIG");
+        // Outside the home folder.
+        scope.set("HOME", root.join("a"));
+        assert_eq!(above(&deep), None);
     }
 }

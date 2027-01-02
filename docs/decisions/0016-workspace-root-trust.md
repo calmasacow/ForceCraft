@@ -71,3 +71,6 @@ working. It remains the fallback when no trusted root is available.
   workspace.
 - Until then `revert` and `sync` from a subfolder keep the documented refusal
   rather than silently writing outside the current folder.
+- Done in `fcc` on 2027-01-02 with those tests. The folder of the settings file is
+  the limit, since the workspace root itself is known only from the server. A
+  `P4PORT` line in that file has to name the server in use.
