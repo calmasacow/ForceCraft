@@ -431,12 +431,13 @@ impl Ui for Tagged {
     }
 }
 
-/// Puts `files` into a label, which is made if there is none: one file with its
+/// Puts `files` into a label, or takes them out of it. Going in, the label is made if there is none: one file with its
 /// revision, such as `//depot/a#3`, or the newest of a folder that ends in `/...`.
 pub fn tag(
     cfg: &Config,
     label: &str,
     files: &str,
+    out: bool,
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
@@ -449,14 +450,18 @@ pub fn tag(
         return Err("This name cannot be requested safely; use fcc".into());
     }
     let mut ui = Tagged::default();
-    let args = ["-l", label, files].map(String::from);
+    let args: &[&str] = match out {
+        true => &["-d", "-l", label, files],
+        false => &["-l", label, files],
+    };
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     let outcome =
         Session::open_with_proxy_and_cancel_report(cfg, &mut ui, Some(cancel.clone()), proxy)
             .map_err(RunFailure::message)?
             .run_cancellable("user-tag", &args)
             .map_err(|error| {
                 format!(
-                    "{}. Some files may be in the label now; look at it",
+                    "{}. The label may have changed already; look at it",
                     error.message()
                 )
             })?;
@@ -469,9 +474,133 @@ pub fn tag(
         0 => Err(ui
             .said
             .unwrap_or_else(|| "the server gave no answer".into())),
-        1 => Ok(format!("1 file put into label {label}")),
-        n => Ok(format!("{n} files put into label {label}")),
+        n => {
+            let count = if n == 1 { "1 file".into() } else { format!("{n} files") };
+            let done = if out { "taken out of" } else { "put into" };
+            Ok(format!("{count} {done} label {label}"))
+        }
     }
+}
+
+/// What is edited as the text of its form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Label,
+    Job,
+}
+
+/// The form of one label or job, as it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sheet {
+    pub form: Form,
+    pub name: String,
+    pub text: String,
+    /// False for the template of a label that is not stored yet.
+    pub exists: bool,
+}
+
+impl Form {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Label => "label",
+            Self::Job => "job",
+        }
+    }
+
+    /// The command, if it can only mean this one.
+    fn func(self, name: &str) -> Result<&'static str, String> {
+        match self {
+            Self::Label if name.is_empty() => Err("Enter a name first".into()),
+            Self::Label => label_mark(name).map(|_| "user-label"),
+            Self::Job => job_name(name).map(|_| "user-job"),
+        }
+    }
+}
+
+impl Sheet {
+    /// What the server stamps by itself is no change.
+    fn version(&self) -> (bool, String) {
+        let text = replace(&self.text, "Access", &[], false);
+        (self.exists, replace(&text, "Update", &[], false))
+    }
+}
+
+/// Reads the form of a label or a stored job.
+pub fn read_form(
+    cfg: &Config,
+    form: Form,
+    name: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Sheet, String> {
+    let func = form.func(name)?;
+    let (text, exists) = match form {
+        Form::Job => (job_form(cfg, name, cancel, proxy)?, true),
+        Form::Label => {
+            let (outcome, _) = run(cfg, func, &["-o", name], false, cancel, proxy)?;
+            let text = without_help(&outcome.spec.ok_or("the server sent no label form")?);
+            if values(&text, "Label") != [name] {
+                return Err(format!("The server sent the form of another label, not {name}"));
+            }
+            let exists = !values(&text, "Update").is_empty();
+            (text, exists)
+        }
+    };
+    let name = name.to_string();
+    Ok(Sheet { form, name, text, exists })
+}
+
+/// Saves `text` in place of a form that came from [`read_form`]. Refuses another
+/// name, and when the stored form has changed since.
+///
+/// ponytail: another writer can still slip in between, as in [`save`].
+pub fn save_form(
+    cfg: &Config,
+    read: &Sheet,
+    text: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let (word, name) = (read.form.word(), &read.name);
+    let func = read.form.func(name)?;
+    // A field of the window takes no tab, and not every server takes spaces.
+    let text: String = text
+        .lines()
+        .map(|line| match line.strip_prefix(' ') {
+            Some(rest) => format!("\t{}\n", rest.trim_start_matches(' ')),
+            None => format!("{line}\n"),
+        })
+        .collect();
+    let field = match read.form {
+        Form::Label => "Label",
+        Form::Job => "Job",
+    };
+    let named = text.lines().filter(|line| key(line) == Some(field)).count();
+    if named != 1 || values(&text, field) != [name.as_str()] {
+        return Err(format!("The form must keep its line {field}: {name}. Nothing saved"));
+    }
+    if read_form(cfg, read.form, name, cancel, proxy)?.version() != read.version() {
+        return Err(format!(
+            "Someone changed {word} {name} meanwhile. Nothing saved; close it and open it again"
+        ));
+    }
+    let mut cfg = cfg.clone();
+    cfg.input_spec = Some(text);
+    let (_, said) = run(&cfg, func, &["-i"], true, cancel, proxy)?;
+    said.ok_or_else(|| "the server gave no answer".into())
+}
+
+/// Deletes a label or a job. Never forces: the server refuses for a locked label
+/// and for a job that a changelist fixes.
+pub fn delete_form(
+    cfg: &Config,
+    form: Form,
+    name: &str,
+    cancel: &CancelToken,
+    proxy: Option<&ProxyConfig>,
+) -> Result<String, String> {
+    let (_, said) = run(cfg, form.func(name)?, &["-d", name], true, cancel, proxy)?;
+    said.ok_or_else(|| "the server gave no answer".into())
 }
 
 /// A change to a job.

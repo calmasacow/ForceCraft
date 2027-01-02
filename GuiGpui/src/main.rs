@@ -7,6 +7,7 @@
 
 mod act;
 mod editor;
+mod forms;
 mod history;
 mod integrate;
 mod path_input;
@@ -79,6 +80,8 @@ struct Browser {
     editor: Option<editor::Editor>,
     /// Takes the place of the stream list while a stream is edited.
     stream_editor: Option<streams::Editor>,
+    /// Likewise the form of a label or job.
+    form: Option<forms::Editor>,
     /// Branch specification for an integration.
     branch: Entity<PathInput>,
     /// New stream path for the streams list.
@@ -140,6 +143,8 @@ struct Browser {
     /// The files that wait for a label.
     labelling: Option<String>,
     label: Entity<PathInput>,
+    /// The label whose files are listed.
+    in_label: Option<String>,
     /// Which jobs to list, as `jobs -e` takes it.
     find: Entity<PathInput>,
     /// Whose submitted changelists are listed; empty for all.
@@ -192,6 +197,7 @@ impl Browser {
             tree: tree::Tree::new(cx),
             editor: None,
             stream_editor: None,
+            form: None,
             branch,
             stream_new,
             stream_parent,
@@ -225,6 +231,7 @@ impl Browser {
             from: None,
             labelling: None,
             label: Self::new_label(cx),
+            in_label: None,
             find: cx.new(|cx| PathInput::new("find", "Find jobs", String::new(), cx)),
             whose: cx.new(|cx| PathInput::new("whose", "User", String::new(), cx)),
             search: cx.new(|cx| PathInput::new("search", "Search", String::new(), cx)),
@@ -381,6 +388,9 @@ impl Browser {
         if self.stream_editor.is_some() {
             return self.refuse("Save or close the stream first".into(), cx);
         }
+        if self.form.is_some() {
+            return self.refuse("Save or close the form first".into(), cx);
+        }
         let cfg = match self.fields.read(cx).config(&self.cfg) {
             Ok(cfg) => cfg,
             Err(reason) => return self.refuse(reason, cx),
@@ -389,6 +399,7 @@ impl Browser {
         self.source = Connection::of(&cfg);
         self.listed = path.clone();
         self.labelling = None;
+        self.in_label = None;
         self.clear_rows();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let proxy = self.proxy.clone();
@@ -900,6 +911,9 @@ impl Render for Browser {
                             .child(shell::fields(self, cx).px_4().py_3().bg(rgb(PANEL)))
                             .map(|s| {
                                 let busy = self.running.is_some();
+                                if let Some(form) = &self.form {
+                                    return s.child(forms::render(form, busy, cx));
+                                }
                                 match (&self.editor, &self.stream_editor) {
                                     (Some(editor), _) => s.child(editor::render(editor, busy, cx)),
                                     (_, Some(stream)) => s.child(streams::render(stream, busy, cx)),
@@ -2634,6 +2648,219 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_label_is_edited_emptied_and_deleted(cx: &mut TestAppContext) {
+        use forcecraft_client::protocol::decode;
+        use query::tests::{message, serve_all, Reply};
+        let list = |names: &'static [&'static str]| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-labels"));
+                for name in names {
+                    let row = [
+                        ("code0", "335550694"),
+                        ("fmt0", "Label %domainName%"),
+                        ("domainName", name),
+                        ("func", "client-Message"),
+                    ];
+                    send(out, &message(&row));
+                }
+            })
+        };
+        let form = |name: &'static str, update: &'static str, text: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.func(), Some("user-label"));
+                assert_eq!(command.args(), [b"-o", name.as_bytes()]);
+                let form = format!(
+                    "# help\n\nLabel:\t{name}\n\n{update}Owner:\tann\n\nDescription:\n\t{text}\n\n\
+                     Options:\tunlocked noautoreload\n\nView:\n\t//depot/...\n"
+                );
+                let fields = [("data", form.as_str()), ("func", "client-OutputData")];
+                send(out, &message(&fields));
+            })
+        };
+        const STORED: &str = "Update:\t2026/12/31\n\nAccess:\tnow\n\n";
+        let said = |args: &'static [&'static str], error: bool, text: &'static str| -> Reply {
+            Box::new(move |command, out| {
+                let wanted: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), wanted);
+                let code = if error { "822220069" } else { "301996260" };
+                let row = [("code0", code), ("fmt0", text), ("func", "client-Message")];
+                send(out, &message(&row));
+            })
+        };
+        let saved = |parts: &'static [&'static str]| -> Reply {
+            Box::new(move |_, out| {
+                let ask = [
+                    ("confirm", "dm-UpdateLabelSpec"),
+                    ("func", "client-InputData"),
+                ];
+                send(out, &message(&ask));
+                let sent = decode(out).unwrap().unwrap();
+                let text = sent.get_str("data").unwrap();
+                assert!(parts.iter().all(|part| text.contains(part)), "{text}");
+                let said = [
+                    ("code0", "285219082"),
+                    ("fmt0", "Label saved."),
+                    ("func", "client-Message"),
+                ];
+                send(out, &message(&said));
+            })
+        };
+        let files = |some: bool| -> Reply {
+            Box::new(move |command, out| {
+                assert_eq!(command.args().last(), Some(&&b"//...@rel"[..]));
+                if some {
+                    send(out, &file(7));
+                }
+            })
+        };
+        let (port, server) = serve_all(vec![
+            list(&["rel"]),
+            // A new one must not take the place of another.
+            form("rel", STORED, "ours"),
+            form("new", "", "Created by ann."),
+            form("new", "", "Created by ann."),
+            saved(&["Label:\tnew\n", "Created by ann."]),
+            list(&["new", "rel"]),
+            // Someone else was faster, then not.
+            form("rel", STORED, "ours"),
+            form("rel", STORED, "theirs"),
+            list(&["new", "rel"]),
+            // The one with another name.
+            list(&["new", "rel"]),
+            form("rel", "Update:\tlater\n\n", "ours"),
+            saved(&["Options:\tlocked\n", "\n\tours too\n"]),
+            list(&["new", "rel"]),
+            said(&["-d", "rel"], true, "Label 'rel' is locked."),
+            list(&["new", "rel"]),
+            said(&["-d", "new"], false, "Label new deleted."),
+            list(&["rel"]),
+            files(true),
+            said(
+                &["-d", "-l", "rel", "//depot/7.txt"],
+                false,
+                "//depot/7.txt#3 - deleted",
+            ),
+            files(false),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//depot/...".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id}"))
+                .center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let name = |cx: &mut gpui::VisualTestContext, text: &str| {
+            view.update_in(cx, |this, window, cx| {
+                let field = this.label.clone();
+                field.update(cx, |field, cx| field.set_text(text, window, cx));
+            })
+        };
+        let write = |cx: &mut gpui::VisualTestContext, old: &str, new: &str| {
+            view.update_in(cx, |this, window, cx| {
+                let field = this.form.as_ref().expect(&this.status).text().clone();
+                let text = field.read(cx).text().replace(old, new);
+                field.update(cx, |field, cx| field.set_text(&text, window, cx));
+            })
+        };
+        press(cx, "labels");
+        press(cx, "label-new");
+        view.read_with(cx, |this, _| assert!(this.failed && this.form.is_none()));
+        name(cx, "rel");
+        press(cx, "label-new");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status.contains("There is a label rel"),
+                "{}",
+                this.status
+            )
+        });
+        name(cx, "new");
+        press(cx, "label-new");
+        press(cx, "form-save");
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.status, "Label saved.");
+            assert!(this.form.is_none() && this.label.read(cx).text().is_empty());
+        });
+
+        press(cx, "row-1");
+        press(cx, "label-edit");
+        write(cx, "unlocked noautoreload", "locked");
+        // A tab cannot be typed.
+        write(cx, "\tours", " ours too");
+        // Nothing else may take the place of the form, and it does not go by itself.
+        cx.simulate_keystrokes("ctrl-r");
+        press(cx, "form-close");
+        view.read_with(cx, |this, _| {
+            assert!(this.form.is_some() && this.status.contains("not saved"))
+        });
+        press(cx, "form-save");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("meanwhile"),
+                "{}",
+                this.status
+            );
+            assert!(this.form.is_some());
+        });
+        // Another name would make another label.
+        write(cx, "Label:\trel", "Label:\tother");
+        press(cx, "form-save");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("must keep"),
+                "{}",
+                this.status
+            )
+        });
+        write(cx, "Label:\tother", "Label:\trel");
+        press(cx, "form-save");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "Label saved."));
+
+        press(cx, "form-delete");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status.starts_with("Delete label rel?"),
+                "{}",
+                this.status
+            )
+        });
+        press(cx, "form-delete");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("locked"),
+                "{}",
+                this.status
+            )
+        });
+        press(cx, "row-0");
+        press(cx, "form-delete");
+        press(cx, "form-delete");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "Label new deleted."));
+
+        press(cx, "label-files");
+        press(cx, "untag");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status.starts_with("Take //depot/7.txt out"),
+                "{}",
+                this.status
+            )
+        });
+        press(cx, "untag");
+        server.join().unwrap();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file taken out of label rel");
+            assert!(this.listing.rows.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn jobs_are_found_made_and_tied_to_a_changelist(cx: &mut TestAppContext) {
         use forcecraft_client::protocol::decode;
         use query::tests::{message, serve_all, Reply};
@@ -2737,6 +2964,23 @@ mod tests {
             }),
             fixes(&["-c", "7"], false),
             list("status=open one"),
+            // All fields, then gone.
+            list("status=open one"),
+            form(JOB),
+            form(JOB),
+            saved("User:\tbob\n"),
+            list("status=open one"),
+            Box::new(|command, out| {
+                assert_eq!(command.func(), Some("user-job"));
+                assert_eq!(command.args(), [b"-d", b"j1"]);
+                let said = [
+                    ("code0", "301996271"),
+                    ("fmt0", "Job j1 deleted."),
+                    ("func", "client-Message"),
+                ];
+                send(out, &message(&said));
+            }),
+            list("status=open one"),
         ]);
         cx.update(bind_keys);
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -2744,7 +2988,7 @@ mod tests {
         });
         cx.simulate_accessibility_activation();
         let press = |cx: &mut gpui::VisualTestContext, id: &'static str| {
-            let at = cx.debug_bounds(id).unwrap().center();
+            let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).center();
             cx.simulate_click(at, Modifiers::default());
             cx.run_until_parked();
         };
@@ -2792,7 +3036,6 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |this, _| assert_eq!(this.listing.rows[0].rev, "yes"));
         press(cx, "job-fix");
-        server.join().unwrap();
         view.read_with(cx, |this, _| {
             assert!(
                 this.listing.rows[0].rev.is_empty() && !this.failed,
@@ -2800,6 +3043,20 @@ mod tests {
                 this.status
             );
         });
+        view.update_in(cx, |this, _, cx| this.list_jobs(0, cx));
+        cx.run_until_parked();
+        press(cx, "job-form");
+        view.update_in(cx, |this, window, cx| {
+            let field = this.form.as_ref().expect(&this.status).text().clone();
+            let text = field.read(cx).text().replace("\tann", "\tbob");
+            field.update(cx, |field, cx| field.set_text(&text, window, cx));
+        });
+        press(cx, "form-save");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "Job j1 saved."));
+        press(cx, "form-delete");
+        press(cx, "form-delete");
+        server.join().unwrap();
+        view.read_with(cx, |this, _| assert_eq!(this.status, "Job j1 deleted."));
     }
 
     #[gpui::test]

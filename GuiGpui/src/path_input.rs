@@ -38,8 +38,6 @@ actions!(
 pub const CONTEXT: &str = "PathInput";
 /// Also in the context of a field that takes several lines.
 const LINES: &str = "Lines";
-/// How many lines such a field shows; the caret scrolls to the others.
-const SHOWN: std::ops::RangeInclusive<usize> = 2..=6;
 /// Keeps a stray paste from being laid out on every frame.
 pub const MAX_BYTES: usize = 4096;
 const CARET: Pixels = px(2.);
@@ -68,6 +66,8 @@ pub struct PathInput {
     marked: Option<Range<usize>>,
     /// Takes several lines.
     long: bool,
+    /// How many of them it shows at most; the caret scrolls to the others.
+    most: usize,
     /// The lines as last painted, each with the offset of its first byte, and
     /// the window position of the first glyph. Empty once the text has changed.
     // ponytail: long lines scroll instead of wrapping.
@@ -94,6 +94,7 @@ impl PathInput {
             text,
             marked: None,
             long: false,
+            most: 6,
             lines: Vec::new(),
             origin: Point::default(),
             scroll: Point::default(),
@@ -104,6 +105,13 @@ impl PathInput {
     /// Lets the field take several lines.
     pub fn long(mut self) -> Self {
         self.long = true;
+        self
+    }
+
+    /// Lets it take several lines and show a whole form, from the top.
+    pub fn tall(mut self) -> Self {
+        (self.long, self.most) = (true, 24);
+        (self.anchor, self.head) = (0, 0);
         self
     }
 
@@ -447,7 +455,7 @@ impl Render for PathInput {
                 Role::MultilineTextInput,
                 format!("{CONTEXT} {LINES}"),
                 "Control+Enter",
-                rows.clamp(*SHOWN.start(), *SHOWN.end()),
+                rows.clamp(2, self.most),
             ),
             false => (Role::TextInput, CONTEXT.to_string(), "Enter", 1),
         };

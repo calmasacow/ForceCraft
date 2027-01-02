@@ -39394,9 +39394,9 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
                     }
                 } else if text && next.starts_with('\t') {
                     parts.push(next[1..].to_string());
-                } else if key == "Protections" && (next.starts_with('\t') || next.starts_with("    ")) {
+                } else if key == "Protections" && next.starts_with(['\t', ' ']) {
                     parts.push(next.trim_start_matches(['\t', ' ']).to_string());
-                } else if next.starts_with('\t') || next.starts_with("    ") {
+                } else if next.starts_with(['\t', ' ']) {
                     parts.push(next.trim().to_string());
                 } else {
                     break;
