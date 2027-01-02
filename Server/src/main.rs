@@ -51742,6 +51742,8 @@ mod stream_creation_tests {
 
     #[test]
     fn verify_error_rows_missing_content_and_blob_removal_match_reference() {
+        // It loads its state again, which other tests switch to the store.
+        let _env = crate::metadata_read_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (root, state, ws) = case_workspace("verify-error-rows");
         state.write_ok().case_insensitive = false;
         let root_s = root.to_string_lossy().into_owned();

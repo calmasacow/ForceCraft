@@ -1,12 +1,12 @@
 //! Text editor for the depot path, the connection fields and, with several
 //! lines, the description of a changelist.
 
-use crate::{ACCENT, BACKGROUND, BORDER, MUTED, SELECTION, TEXT};
+use crate::{rgb, ACCENT, BACKGROUND, BORDER, MUTED, SELECTION, TEXT};
 use gpui::{
-    actions, canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem,
-    Context, CursorStyle, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ShapedLine,
-    SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, canvas, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context,
+    CursorStyle, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ShapedLine, SharedString,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use std::ops::Range;
 

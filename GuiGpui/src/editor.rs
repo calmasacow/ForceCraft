@@ -3,11 +3,11 @@
 use crate::act::Ask;
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::shell::{button, labelled, Connection};
-use crate::{Browser, Found, BORDER, MUTED, PANEL};
+use crate::{rgb, Browser, Found, BORDER, MUTED, PANEL};
 use forcecraft_client::net::{CancelToken, ProxyConfig};
 use forcecraft_client::session::Config;
 use forcecraft_client::workspace::{self, Spec};
-use gpui::{div, prelude::*, rgb, App, Context, Div, Entity, Role, Stateful, Window};
+use gpui::{div, prelude::*, App, Context, Div, Entity, Role, Stateful, Window};
 
 /// ponytail: every line is its own input and all are laid out. Use a
 /// virtualized list or a multi-line input to lift this.

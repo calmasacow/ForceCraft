@@ -1,0 +1,33 @@
+Fork #180: light, dark and system theme in the native window
+Date: 2027-01-02, Linux x86_64.
+
+1. What it does
+   A button at the right end of the status line goes from dark to light to
+   system. The whole window changes at once. Dark stays the usual choice.
+   The choice is one word in ".forcecraft_gpui_theme" in the home directory,
+   readable by its owner only. egui's settings are neither read nor written.
+   A file that holds anything else is ignored. A link or folder in its place is
+   not written to; the window says that the theme is not kept.
+
+2. Contrast, computed by a test for both themes
+   Normal, second-rank, link, added and error text on every ground: 4.5 to 1 or
+   better. On a chosen row: normal text 4.5 or better, the others 3 or better in
+   dark and 4.5 or better in light.
+
+3. Seen in the real window
+   Scripted key presses and screenshots on Linux: light chosen with the keyboard,
+   file written, window started again in light, open files and a label form in
+   light. All of it can be read.
+
+Not seen in the real window: "system", which depends on what the desktop reports.
+A test covers what it chooses. Windows and macOS were not looked at.
+Not here: egui's separate icon size, other colours, docking.
+
+4. A server test that failed now and then
+   It loaded its state again while other tests switched the storage mode of the
+   same process. It failed 12 of 120 times next to them, and 0 of 120 now that it
+   waits for its turn. Only the test was changed.
+
+Tests: native window 81 passed; server 1076, client and egui 922, 2 ignored.
+parity-server 355 of 355 matched, parity-client 69/69, parity-authz 70/70,
+parity 42/42.
